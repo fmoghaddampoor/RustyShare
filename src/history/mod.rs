@@ -1,0 +1,310 @@
+use crate::config::AppSettings;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use uuid::Uuid;
+
+/// Kind of captured media stored in history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Gif,
+    Video,
+}
+
+impl MediaKind {
+    /// Human-readable label for UI badges.
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaKind::Image => "PNG/JPG",
+            MediaKind::Gif => "GIF",
+            MediaKind::Video => "MP4",
+        }
+    }
+}
+
+/// Filter options for listing or searching history items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFilter {
+    All,
+    Images,
+    Gifs,
+    Videos,
+}
+
+impl MediaFilter {
+    /// Returns true when the given `MediaKind` matches this filter.
+    pub fn matches(self, kind: MediaKind) -> bool {
+        match self {
+            MediaFilter::All => true,
+            MediaFilter::Images => kind == MediaKind::Image,
+            MediaFilter::Gifs => kind == MediaKind::Gif,
+            MediaFilter::Videos => kind == MediaKind::Video,
+        }
+    }
+}
+
+/// Single capture record stored in the persistent history catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub file_path: PathBuf,
+    pub thumbnail_path: Option<PathBuf>,
+    pub file_name: String,
+    pub media_kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: Option<f64>,
+    pub size_bytes: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+impl HistoryEntry {
+    /// Builds a new `HistoryEntry` with a fresh UUID and current file size if present.
+    pub fn new(
+        file_path: PathBuf,
+        thumbnail_path: Option<PathBuf>,
+        media_kind: MediaKind,
+        width: u32,
+        height: u32,
+        duration_secs: Option<f64>,
+    ) -> Self {
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capture")
+            .to_string();
+        let size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            id: Uuid::new_v4().to_string(),
+            file_path,
+            thumbnail_path,
+            file_name,
+            media_kind,
+            width,
+            height,
+            duration_secs,
+            size_bytes,
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Formats duration as `MM:SS` when available.
+    pub fn formatted_duration(&self) -> Option<String> {
+        let secs = self.duration_secs?;
+        let total = secs.max(0.0).round() as u64;
+        let minutes = total / 60;
+        let rem = total % 60;
+        Some(format!("{minutes:02}:{rem:02}"))
+    }
+
+    /// Formats byte count cleanly for UI cards.
+    pub fn formatted_size(&self) -> String {
+        if self.size_bytes < 1024 {
+            format!("{} B", self.size_bytes)
+        } else if self.size_bytes < 1024 * 1024 {
+            format!("{:.1} KB", self.size_bytes as f64 / 1024.0)
+        } else {
+            format!("{:.1} MB", self.size_bytes as f64 / (1024.0 * 1024.0))
+        }
+    }
+}
+
+/// Persistent JSON-backed store of captured images, GIFs, and videos.
+#[derive(Debug, Clone)]
+pub struct HistoryStore {
+    store_path: PathBuf,
+    entries: Vec<HistoryEntry>,
+    last_modified: Option<SystemTime>,
+}
+
+impl HistoryStore {
+    /// Returns the default path to `history.json`.
+    pub fn default_store_path() -> PathBuf {
+        AppSettings::config_directory().join("history.json")
+    }
+
+    /// Loads the history store from `%APPDATA%\RustyShare\history.json`.
+    pub fn load_default() -> Self {
+        Self::load_from_path(Self::default_store_path()).unwrap_or_else(|_| Self {
+            store_path: Self::default_store_path(),
+            entries: Vec::new(),
+            last_modified: None,
+        })
+    }
+
+    /// Loads a history store from an explicit JSON file path.
+    pub fn load_from_path(store_path: PathBuf) -> Result<Self, String> {
+        if !store_path.exists() {
+            return Ok(Self {
+                store_path,
+                entries: Vec::new(),
+                last_modified: None,
+            });
+        }
+        let content = fs::read_to_string(&store_path).map_err(|err| {
+            format!(
+                "Failed to read history file {}: {err}",
+                store_path.display()
+            )
+        })?;
+        let entries: Vec<HistoryEntry> = serde_json::from_str(&content).map_err(|err| {
+            format!(
+                "Failed to parse history file {}: {err}",
+                store_path.display()
+            )
+        })?;
+        let last_modified = fs::metadata(&store_path).and_then(|m| m.modified()).ok();
+        Ok(Self {
+            store_path,
+            entries,
+            last_modified,
+        })
+    }
+
+    /// Reloads entries from disk if another process (such as `rustyshare-mcp`) updated the file.
+    pub fn reload_if_modified(&mut self) -> bool {
+        let current_mod = fs::metadata(&self.store_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if current_mod.is_none() || current_mod == self.last_modified {
+            return false;
+        }
+        if let Ok(reloaded) = Self::load_from_path(self.store_path.clone()) {
+            self.entries = reloaded.entries;
+            self.last_modified = reloaded.last_modified;
+            return true;
+        }
+        false
+    }
+
+    /// Saves the current history entries atomically to disk.
+    pub fn save(&mut self) -> Result<(), String> {
+        if let Some(parent) = self.store_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!("Failed to create history dir {}: {err}", parent.display())
+            })?;
+        }
+        let json = serde_json::to_string_pretty(&self.entries)
+            .map_err(|err| format!("Failed to serialize history: {err}"))?;
+        let tmp_path = self.store_path.with_extension("json.tmp");
+        fs::write(&tmp_path, json.as_bytes()).map_err(|err| {
+            format!(
+                "Failed to write temp history {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+        fs::rename(&tmp_path, &self.store_path).map_err(|err| {
+            format!(
+                "Failed to commit history {}: {err}",
+                self.store_path.display()
+            )
+        })?;
+        self.last_modified = fs::metadata(&self.store_path)
+            .and_then(|m| m.modified())
+            .ok();
+        Ok(())
+    }
+
+    /// Returns all entries ordered newest first.
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
+    }
+
+    /// Finds an entry by its UUID string.
+    pub fn find_by_id(&self, id: &str) -> Option<&HistoryEntry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// Finds an entry matching a file path.
+    pub fn find_by_path(&self, path: &Path) -> Option<&HistoryEntry> {
+        self.entries.iter().find(|entry| entry.file_path == path)
+    }
+
+    /// Returns the most recent image entry.
+    pub fn latest_image(&self) -> Option<&HistoryEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.media_kind == MediaKind::Image && entry.file_path.exists())
+    }
+
+    /// Prepends a new entry (newest first) and persists to disk.
+    pub fn add_entry(&mut self, entry: HistoryEntry) -> Result<HistoryEntry, String> {
+        self.entries.insert(0, entry.clone());
+        self.save()?;
+        Ok(entry)
+    }
+
+    /// Updates dimensions/size/thumbnail for an existing entry by ID or path.
+    pub fn refresh_entry_file(
+        &mut self,
+        file_path: &Path,
+        width: u32,
+        height: u32,
+        thumbnail_path: Option<PathBuf>,
+    ) -> Result<Option<HistoryEntry>, String> {
+        let size_bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+        let mut updated = None;
+        for entry in &mut self.entries {
+            if entry.file_path == file_path {
+                entry.width = width;
+                entry.height = height;
+                entry.size_bytes = size_bytes;
+                if let Some(thumb) = thumbnail_path.clone() {
+                    entry.thumbnail_path = Some(thumb);
+                }
+                updated = Some(entry.clone());
+                break;
+            }
+        }
+        if updated.is_some() {
+            self.save()?;
+        }
+        Ok(updated)
+    }
+
+    /// Removes an entry by ID and optionally deletes its media and thumbnail files from disk.
+    pub fn remove_entry(&mut self, id: &str, delete_file: bool) -> Result<bool, String> {
+        let Some(pos) = self.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        let removed = self.entries.remove(pos);
+        if delete_file {
+            if removed.file_path.exists() {
+                let _ = fs::remove_file(&removed.file_path);
+            }
+            if let Some(thumb) = removed.thumbnail_path {
+                if thumb.exists() {
+                    let _ = fs::remove_file(&thumb);
+                }
+            }
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Returns references to entries matching the filter and case-insensitive search query.
+    pub fn filter(&self, filter: MediaFilter, search_query: &str) -> Vec<&HistoryEntry> {
+        let query = search_query.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|entry| {
+                if !filter.matches(entry.media_kind) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                entry.file_name.to_ascii_lowercase().contains(&query)
+                    || entry
+                        .file_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .collect()
+    }
+}

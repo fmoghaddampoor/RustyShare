@@ -1,0 +1,186 @@
+use crate::capture::copy_text_to_clipboard;
+use crate::logging::current_session_log_path;
+use crate::ui::icons::paint_rustyshare_emblem;
+use crate::ui::theme::AppPalette;
+use crate::ui::win32_window;
+use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
+
+/// Renders a crisp 3-line diagonal resize grip in the bottom-right corner of an in-app dialog.
+pub fn paint_bottom_right_resize_grip(ui: &egui::Ui, palette: &AppPalette) {
+    let rect = ui.max_rect();
+    let br = Pos2::new(rect.max.x + 12.0, rect.max.y + 12.0);
+    let grip_stroke = Stroke::new(1.4_f32, palette.text_secondary);
+    let painter = ui.painter();
+    for offset in [4.0_f32, 8.0_f32, 12.0_f32] {
+        painter.line_segment(
+            [
+                Pos2::new(br.x - offset, br.y - 2.0),
+                Pos2::new(br.x - 2.0, br.y - offset),
+            ],
+            grip_stroke,
+        );
+    }
+}
+
+/// Applies visual grab/grabbing and resize cursor icons over dialog titlebar and bottom-right grip.
+pub fn apply_dialog_drag_cursor(ctx: &egui::Context, win_rect: egui::Rect) {
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+    let resize_grip = egui::Rect::from_min_max(
+        Pos2::new(win_rect.max.x - 20.0, win_rect.max.y - 20.0),
+        win_rect.max,
+    );
+    let title_bar = egui::Rect::from_min_max(
+        win_rect.min,
+        Pos2::new((win_rect.max.x - 36.0).max(win_rect.min.x), win_rect.min.y + 36.0),
+    );
+    if resize_grip.contains(pos) {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    } else if title_bar.contains(pos) {
+        ctx.set_cursor_icon(if primary_down {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    }
+}
+
+/// Computes a centered default position inside `bounds` for a dialog of `size`.
+pub fn centered_pos_in_bounds(bounds: egui::Rect, size: Vec2) -> Pos2 {
+    Pos2::new(
+        (bounds.center().x - size.x * 0.5).max(bounds.min.x + 8.0),
+        (bounds.center().y - size.y * 0.5).max(bounds.min.y + 8.0),
+    )
+}
+
+/// Renders the clean RustyShare About dialog (movable & resizable inside the app window).
+pub fn render_about_dialog(
+    ctx: &egui::Context,
+    palette: &AppPalette,
+    open: &mut bool,
+) -> Option<&'static str> {
+    if !*open {
+        return None;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return None;
+    }
+
+    let mut toast: Option<&'static str> = None;
+    let mut is_open = *open;
+    let app_bounds = ctx.screen_rect();
+    let default_size = Vec2::new(560.0, 340.0);
+    let default_pos = centered_pos_in_bounds(app_bounds, default_size);
+
+    let win_resp = egui::Window::new("RustyShare - About")
+        .open(&mut is_open)
+        .collapsible(false)
+        .movable(true)
+        .resizable(true)
+        .default_pos(default_pos)
+        .default_size(default_size)
+        .min_size(Vec2::new(420.0, 290.0))
+        .constrain_to(app_bounds)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.card_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                let (logo_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(88.0, 88.0), egui::Sense::hover());
+                paint_rustyshare_emblem(ui.painter(), logo_rect.center(), 38.0);
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("RustyShare")
+                        .size(23.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .size(13.5)
+                        .color(palette.text_secondary),
+                );
+            });
+
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            let log_path = current_session_log_path();
+            let log_str = log_path.to_string_lossy().to_string();
+
+            ui.label(
+                RichText::new("Session Log File (AppData)")
+                    .size(12.5)
+                    .strong()
+                    .color(palette.text_secondary),
+            );
+            ui.add_space(4.0);
+
+            // `&mut &str` is natively read-only and fully selectable for mouse + Ctrl+C + context menu
+            let mut readonly_slice = log_str.as_str();
+            let path_resp = ui.add(
+                egui::TextEdit::singleline(&mut readonly_slice)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(ui.available_width()),
+            );
+            path_resp.context_menu(|ui| {
+                ui.set_min_width(170.0);
+                if ui.button("Copy Log Path").clicked() {
+                    let _ = copy_text_to_clipboard(&log_str);
+                    toast = Some("Copied session log path to clipboard");
+                    ui.close_menu();
+                }
+                if ui.button("Open Log").clicked() {
+                    toast = Some(win32_window::open_log_in_text_editor(&log_path));
+                    ui.close_menu();
+                }
+                if ui.button("Reveal Log in Explorer").clicked() {
+                    win32_window::reveal_file_in_explorer(&log_path);
+                    ui.close_menu();
+                }
+            });
+
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Open Log").color(Color32::WHITE))
+                            .fill(palette.accent),
+                    )
+                    .on_hover_text("Open in Notepad++ if installed, otherwise Notepad")
+                    .clicked()
+                {
+                    toast = Some(win32_window::open_log_in_text_editor(&log_path));
+                }
+
+                if ui.button("Reveal Log").clicked() {
+                    win32_window::reveal_file_in_explorer(&log_path);
+                }
+
+                if ui.button("Copy Log Path").clicked() {
+                    let _ = copy_text_to_clipboard(&log_str);
+                    toast = Some("Copied session log path to clipboard");
+                }
+            });
+
+            paint_bottom_right_resize_grip(ui, palette);
+        });
+
+    if let Some(ref resp) = win_resp {
+        apply_dialog_drag_cursor(ctx, resp.response.rect);
+    }
+    *open = is_open;
+    toast
+}

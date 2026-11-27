@@ -1,0 +1,15 @@
+pub mod app;
+pub mod audio;
+pub mod capture;
+pub mod config;
+pub mod editor;
+pub mod history;
+pub mod hotkeys;
+pub mod ipc;
+pub mod logging;
+pub mod mcp;
+pub mod ocr;
+pub mod playback;
+pub mod recording;
+pub mod tray;
+pub mod ui;

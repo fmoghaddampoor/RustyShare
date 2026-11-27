@@ -1,0 +1,26 @@
+use arboard::{Clipboard, ImageData};
+use image::RgbaImage;
+use std::borrow::Cow;
+
+/// Copies an `RgbaImage` onto the Windows clipboard.
+pub fn copy_image_to_clipboard(image: &RgbaImage) -> Result<(), String> {
+    let mut clipboard =
+        Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+    let data = ImageData {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        bytes: Cow::Borrowed(image.as_raw()),
+    };
+    clipboard
+        .set_image(data)
+        .map_err(|err| format!("Failed to copy image to clipboard: {err}"))
+}
+
+/// Copies a plain text string onto the Windows clipboard.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard =
+        Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|err| format!("Failed to copy text to clipboard: {err}"))
+}
