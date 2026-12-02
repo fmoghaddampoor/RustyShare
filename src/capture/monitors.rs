@@ -309,3 +309,73 @@ pub fn enumerate_visible_windows(exclude_hwnd: Option<isize>) -> Vec<WindowInfo>
     }
     state.windows
 }
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowThreadProcessId(hWnd: *mut std::ffi::c_void, lpdwProcessId: *mut u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+    fn QueryFullProcessImageNameW(
+        hProcess: *mut std::ffi::c_void,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> i32;
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+}
+
+/// Returns `(foreground_window_title, foreground_process_name)` for filename template tokens `%t` and `%pn`.
+pub fn get_foreground_window_meta() -> (Option<String>, Option<String>) {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (None, None);
+        }
+
+        let mut title_buf = [0u16; 256];
+        let t_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if t_len > 0 {
+            let s = String::from_utf16_lossy(&title_buf[..t_len as usize])
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd.0, &mut pid);
+        let proc_name = if pid != 0 {
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !hproc.is_null() {
+                let mut path_buf = [0u16; 512];
+                let mut sz = path_buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(hproc, 0, path_buf.as_mut_ptr(), &mut sz);
+                let _ = CloseHandle(hproc);
+                if ok != 0 && sz > 0 {
+                    let full = String::from_utf16_lossy(&path_buf[..sz as usize]);
+                    std::path::Path::new(&full)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (title, proc_name)
+    }
+}

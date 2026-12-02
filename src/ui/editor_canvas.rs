@@ -1,14 +1,18 @@
-use crate::capture::CaptureRect;
+use crate::capture::{read_image_from_clipboard, CaptureRect};
 use crate::config::ThemeMode;
 use crate::editor::model::AnnotationHandle;
-use crate::editor::{Annotation, AnnotationStyle, AnnotationTool, EditorDocument};
-use crate::ui::icons::paint_tool_icon;
-use crate::ui::theme::{styled_checkbox, AppPalette};
+use crate::editor::{
+    blur_region_patch, magnify_circle_patch, pixelate_region_patch, Annotation, AnnotationStyle,
+    AnnotationTool, EditorDocument,
+};
+use crate::ui::icons::{icon_text_chevron_button, paint_tool_icon, SidebarIcon};
+use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Shadow,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::RgbaImage;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Actions returned by the floating ShareX annotation toolbar or standalone editor.
@@ -18,6 +22,7 @@ pub enum EditorAction {
     Save,
     SaveAs,
     CopyToClipboard,
+    Pin,
     Ocr,
     Cancel,
 }
@@ -31,6 +36,7 @@ pub struct AnnotationEditorState {
     pub zoom: f32,
     pub fit_to_window: bool,
     texture: TextureHandle,
+    effect_cache: HashMap<String, TextureHandle>,
     drag_start: Option<[f32; 2]>,
     drag_current: Option<[f32; 2]>,
     freehand_points: Vec<[f32; 2]>,
@@ -39,6 +45,12 @@ pub struct AnnotationEditorState {
     move_last_pos: Option<[f32; 2]>,
     crop_selection: Option<CaptureRect>,
     pending_text: Option<PendingTextBox>,
+    pub show_canvas_ops: bool,
+    resize_w_buf: String,
+    resize_h_buf: String,
+    watermark_text: String,
+    selected_undo_armed: bool,
+    last_selected_index: Option<usize>,
 }
 
 /// Pending inline text prompt for `Text` or `SpeechBalloon` placement.
@@ -70,6 +82,8 @@ impl AnnotationEditorState {
         source_file_path: Option<PathBuf>,
     ) -> Self {
         let texture = upload_doc_texture(ctx, "editor_base", &image);
+        let rw = image.width().to_string();
+        let rh = image.height().to_string();
         Self {
             document: EditorDocument::new(image),
             source_file_path,
@@ -78,6 +92,7 @@ impl AnnotationEditorState {
             zoom: 1.0,
             fit_to_window: true,
             texture,
+            effect_cache: HashMap::new(),
             drag_start: None,
             drag_current: None,
             freehand_points: Vec::new(),
@@ -86,11 +101,52 @@ impl AnnotationEditorState {
             move_last_pos: None,
             crop_selection: None,
             pending_text: None,
+            show_canvas_ops: false,
+            resize_w_buf: rw,
+            resize_h_buf: rh,
+            watermark_text: "RustyShare".to_string(),
+            selected_undo_armed: false,
+            last_selected_index: None,
         }
+    }
+
+    /// Replaces the current editor document with a newly loaded or pasted image.
+    pub fn load_image(&mut self, ctx: &egui::Context, image: RgbaImage, path: Option<PathBuf>) {
+        self.resize_w_buf = image.width().to_string();
+        self.resize_h_buf = image.height().to_string();
+        self.document = EditorDocument::new(image);
+        self.source_file_path = path;
+        self.crop_selection = None;
+        self.pending_text = None;
+        self.fit_to_window = true;
+        self.refresh_texture(ctx);
     }
 
     fn refresh_texture(&mut self, ctx: &egui::Context) {
         self.texture = upload_doc_texture(ctx, "editor_base", &self.document.base_image);
+        self.effect_cache.clear();
+        self.resize_w_buf = self.document.base_image.width().to_string();
+        self.resize_h_buf = self.document.base_image.height().to_string();
+    }
+
+    fn insert_overlay_image(&mut self, img: RgbaImage) {
+        let iw = img.width().max(1);
+        let ih = img.height().max(1);
+        let scale = (420.0 / iw as f32).min(320.0 / ih as f32).min(1.0);
+        let disp_w = (iw as f32 * scale).max(24.0);
+        let disp_h = (ih as f32 * scale).max(24.0);
+        let x = ((self.document.base_image.width() as f32 - disp_w) * 0.5).max(8.0);
+        let y = ((self.document.base_image.height() as f32 - disp_h) * 0.5).max(8.0);
+        self.document.push_annotation(Annotation::ImageOverlay {
+            x,
+            y,
+            width: disp_w,
+            height: disp_h,
+            image_width: iw,
+            image_height: ih,
+            rgba_pixels: img.into_raw(),
+        });
+        self.active_tool = AnnotationTool::Select;
     }
 
     /// Renders the full standalone ShareX Image Editor view.
@@ -102,15 +158,16 @@ impl AnnotationEditorState {
     ) -> EditorAction {
         let mut out_action = EditorAction::None;
 
-        // Keyboard shortcuts: Ctrl+Z, Ctrl+Y, Delete, Ctrl+Wheel zoom, and single-key tool switching
-        let (undo_key, redo_key, del_key, scroll_y) = ctx.input(|i| {
+        // Keyboard shortcuts: Ctrl+Z, Ctrl+Y, Ctrl+V, Delete, Ctrl+Wheel zoom, and single-key tool switching
+        let wants_keyboard_input = ctx.wants_keyboard_input();
+        let (undo_key, redo_key, paste_key, del_key, scroll_y, dropped_files) = ctx.input(|i| {
             let mut wheel_y = 0.0f32;
             if i.modifiers.ctrl && i.raw_scroll_delta.y.abs() > 0.1 {
                 wheel_y = i.raw_scroll_delta.y;
             }
             if !i.modifiers.ctrl
                 && !i.modifiers.alt
-                && !ctx.wants_keyboard_input()
+                && !wants_keyboard_input
                 && self.pending_text.is_none()
             {
                 let mappings = [
@@ -124,6 +181,9 @@ impl AnnotationEditorState {
                     (egui::Key::T, AnnotationTool::Text),
                     (egui::Key::B, AnnotationTool::Blur),
                     (egui::Key::X, AnnotationTool::Pixelate),
+                    (egui::Key::S, AnnotationTool::Spotlight),
+                    (egui::Key::M, AnnotationTool::Magnifier),
+                    (egui::Key::K, AnnotationTool::SmartEraser),
                     (egui::Key::N, AnnotationTool::StepBadge),
                     (egui::Key::C, AnnotationTool::Crop),
                 ];
@@ -138,10 +198,25 @@ impl AnnotationEditorState {
                 i.modifiers.ctrl
                     && (i.key_pressed(egui::Key::Y)
                         || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
-                i.key_pressed(egui::Key::Delete),
+                i.modifiers.ctrl && !wants_keyboard_input && i.key_pressed(egui::Key::V),
+                i.key_pressed(egui::Key::Delete) && !wants_keyboard_input,
                 wheel_y,
+                i.raw.dropped_files.clone(),
             )
         });
+        for file in dropped_files {
+            if let Some(path) = file.path {
+                if let Ok(img) = image::open(&path) {
+                    self.load_image(ctx, img.to_rgba8(), Some(path));
+                    break;
+                }
+            }
+        }
+        if paste_key {
+            if let Ok(img) = read_image_from_clipboard() {
+                self.insert_overlay_image(img);
+            }
+        }
         if scroll_y.abs() > 0.1 {
             self.fit_to_window = false;
             if scroll_y > 0.0 {
@@ -150,14 +225,18 @@ impl AnnotationEditorState {
                 self.zoom = (self.zoom * 0.89).max(0.15);
             }
         }
-        if undo_key {
-            self.document.undo();
+        if undo_key && self.document.undo() {
+            self.refresh_texture(ctx);
         }
-        if redo_key {
-            self.document.redo();
+        if redo_key && self.document.redo() {
+            self.refresh_texture(ctx);
         }
         if del_key && self.pending_text.is_none() {
             self.document.delete_selected();
+        }
+        if self.document.selected_index != self.last_selected_index {
+            self.last_selected_index = self.document.selected_index;
+            self.selected_undo_armed = true;
         }
 
         // Top chrome: Save bar (top-left) + Edit tools dock (horizontally centered at top)
@@ -245,10 +324,14 @@ impl AnnotationEditorState {
         match toolbar_cmd {
             ToolbarCommand::None => {}
             ToolbarCommand::Undo => {
-                self.document.undo();
+                if self.document.undo() {
+                    self.refresh_texture(ctx);
+                }
             }
             ToolbarCommand::Redo => {
-                self.document.redo();
+                if self.document.redo() {
+                    self.refresh_texture(ctx);
+                }
             }
             ToolbarCommand::DeleteSelected => {
                 self.document.delete_selected();
@@ -265,6 +348,7 @@ impl AnnotationEditorState {
             ToolbarCommand::Save => out_action = EditorAction::Save,
             ToolbarCommand::SaveAs => out_action = EditorAction::SaveAs,
             ToolbarCommand::Copy => out_action = EditorAction::CopyToClipboard,
+            ToolbarCommand::Pin => out_action = EditorAction::Pin,
             ToolbarCommand::Ocr => out_action = EditorAction::Ocr,
             ToolbarCommand::Cancel => out_action = EditorAction::Cancel,
         }
@@ -279,6 +363,8 @@ impl AnnotationEditorState {
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let fit_btn = egui::Button::new(
                         RichText::new("Fit").color(if self.fit_to_window {
                             Color32::WHITE
@@ -300,7 +386,13 @@ impl AnnotationEditorState {
                         },
                     ))
                     .min_size(Vec2::new(42.0, 24.0));
-                    if ui.add(fit_btn).clicked() {
+                    if with_usage_tip(
+                        ui.add(fit_btn),
+                        "Fit Image to Window",
+                        "Scale canvas automatically so the entire image stays visible.",
+                    )
+                    .clicked()
+                    {
                         self.fit_to_window = true;
                     }
 
@@ -326,18 +418,27 @@ impl AnnotationEditorState {
                         },
                     ))
                     .min_size(Vec2::new(50.0, 24.0));
-                    if ui.add(z100_btn).clicked() {
+                    if with_usage_tip(
+                        ui.add(z100_btn),
+                        "Actual Pixel Size (100%)",
+                        "View image at 1:1 native pixel resolution for crisp detail editing.",
+                    )
+                    .clicked()
+                    {
                         self.fit_to_window = false;
                         self.zoom = 1.0;
                     }
 
-                    if ui
-                        .add(
+                    if with_usage_tip(
+                        ui.add(
                             egui::Button::new("−")
                                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                                 .min_size(Vec2::new(26.0, 24.0)),
-                        )
-                        .clicked()
+                        ),
+                        "Zoom Out",
+                        "Reduce canvas magnification (or hold Ctrl + scroll down).",
+                    )
+                    .clicked()
                     {
                         self.fit_to_window = false;
                         self.zoom = (self.zoom * 0.8).max(0.15);
@@ -348,13 +449,16 @@ impl AnnotationEditorState {
                             .size(12.5)
                             .color(palette.text_primary),
                     );
-                    if ui
-                        .add(
+                    if with_usage_tip(
+                        ui.add(
                             egui::Button::new("+")
                                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                                 .min_size(Vec2::new(26.0, 24.0)),
-                        )
-                        .clicked()
+                        ),
+                        "Zoom In",
+                        "Magnify canvas up to 600% (or hold Ctrl + scroll up).",
+                    )
+                    .clicked()
                     {
                         self.fit_to_window = false;
                         self.zoom = (self.zoom * 1.25).min(6.0);
@@ -370,8 +474,495 @@ impl AnnotationEditorState {
                         .size(12.5)
                         .color(palette.text_secondary),
                     );
+                    ui.separator();
+                    if with_usage_tip(
+                        ui.add(egui::Button::new("Open...").min_size(Vec2::new(0.0, 26.0))),
+                        "Open Image File into Editor",
+                        "Browse any PNG, JPG, GIF, BMP, or WebP file (or drag-and-drop onto window).",
+                    )
+                    .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp"])
+                            .pick_file()
+                        {
+                            if let Ok(img) = image::open(&path) {
+                                self.load_image(ctx, img.to_rgba8(), Some(path));
+                            }
+                        }
+                    }
+                    if with_usage_tip(
+                        ui.add(egui::Button::new("Paste Overlay").min_size(Vec2::new(0.0, 26.0))),
+                        "Paste Clipboard Image Layer",
+                        "Inserts current clipboard image as a movable/resizable overlay (shortcut: Ctrl+V).",
+                    )
+                    .clicked()
+                    {
+                        if let Ok(img) = read_image_from_clipboard() {
+                            self.insert_overlay_image(img);
+                        }
+                    }
+                    let chev_icon = if self.show_canvas_ops {
+                        SidebarIcon::ChevronUp
+                    } else {
+                        SidebarIcon::ChevronDown
+                    };
+                    if with_usage_tip(
+                        icon_text_chevron_button(
+                            ui,
+                            palette,
+                            SidebarIcon::CanvasOps,
+                            "Canvas",
+                            Some(chev_icon),
+                            self.show_canvas_ops,
+                            26.0,
+                            6,
+                        ),
+                        "Canvas Transform & Effects Panel",
+                        "Toggle controls for Rotate, Flip, Resize, Frame & Drop Shadow, and Watermark.",
+                    )
+                    .clicked()
+                    {
+                        self.show_canvas_ops = !self.show_canvas_ops;
+                    }
                 });
             });
+
+        // Optional Canvas Transformations bar
+        if self.show_canvas_ops {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.card_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if with_usage_tip(
+                            ui.button("Rot -90°"),
+                            "Rotate Counter-Clockwise 90°",
+                            "Rotates canvas and image 90 degrees left.",
+                        )
+                        .clicked()
+                        {
+                            self.document.rotate_90_ccw();
+                            self.refresh_texture(ctx);
+                        }
+                        if with_usage_tip(
+                            ui.button("Rot +90°"),
+                            "Rotate Clockwise 90°",
+                            "Rotates canvas and image 90 degrees right.",
+                        )
+                        .clicked()
+                        {
+                            self.document.rotate_90_cw();
+                            self.refresh_texture(ctx);
+                        }
+                        if with_usage_tip(
+                            ui.button("Flip H"),
+                            "Mirror Horizontally",
+                            "Flips image left-to-right.",
+                        )
+                        .clicked()
+                        {
+                            self.document.flip_horizontal();
+                            self.refresh_texture(ctx);
+                        }
+                        if with_usage_tip(
+                            ui.button("Flip V"),
+                            "Mirror Vertically",
+                            "Flips image top-to-bottom.",
+                        )
+                        .clicked()
+                        {
+                            self.document.flip_vertical();
+                            self.refresh_texture(ctx);
+                        }
+                        ui.separator();
+                        ui.label("Resize:");
+                        with_usage_tip(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.resize_w_buf).desired_width(48.0),
+                            ),
+                            "Target Width (px)",
+                            "Enter new pixel width (8..8192), then click Apply.",
+                        );
+                        ui.label("×");
+                        with_usage_tip(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.resize_h_buf).desired_width(48.0),
+                            ),
+                            "Target Height (px)",
+                            "Enter new pixel height (8..8192), then click Apply.",
+                        );
+                        if with_usage_tip(
+                            ui.button("Apply"),
+                            "Resize Canvas",
+                            "Scales the canvas to the entered Width × Height dimensions.",
+                        )
+                        .clicked()
+                        {
+                            if let (Ok(nw), Ok(nh)) = (
+                                self.resize_w_buf.trim().parse::<u32>(),
+                                self.resize_h_buf.trim().parse::<u32>(),
+                            ) {
+                                self.document.resize_canvas(nw.clamp(8, 8192), nh.clamp(8, 8192));
+                                self.refresh_texture(ctx);
+                            }
+                        }
+                        ui.separator();
+                        if with_usage_tip(
+                            ui.button("Frame & Shadow"),
+                            "Add Border, Padding & Drop Shadow",
+                            "Wraps canvas in ShareX-style 20px frame, 2px accent border, and soft drop shadow.",
+                        )
+                        .clicked()
+                        {
+                            self.document.apply_border_and_shadow(
+                                20,
+                                2,
+                                self.style.stroke_color,
+                                12,
+                                if palette.mode == ThemeMode::Dark {
+                                    [24, 26, 34, 255]
+                                } else {
+                                    [238, 241, 246, 255]
+                                },
+                            );
+                            self.refresh_texture(ctx);
+                        }
+                        ui.separator();
+                        ui.label("Watermark:");
+                        with_usage_tip(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.watermark_text)
+                                    .desired_width(110.0),
+                            ),
+                            "Watermark Label Text",
+                            "Type branding or author text, then click Stamp to burn it at bottom-right.",
+                        );
+                        if with_usage_tip(
+                            ui.button("Stamp"),
+                            "Stamp Watermark onto Image",
+                            "Places semi-transparent watermark text onto the bottom-right corner.",
+                        )
+                        .clicked()
+                        {
+                            let wm = self.watermark_text.clone();
+                            self.document.apply_watermark(
+                                &wm,
+                                self.style.font_size.max(16.0),
+                                self.style.stroke_color,
+                            );
+                            self.refresh_texture(ctx);
+                        }
+                    });
+                });
+        }
+
+        // Live Selected-Annotation Re-Edit bar (text, color, stroke width, blur/pixel/zoom)
+        if let Some(sel_idx) = self.document.selected_index {
+            if sel_idx < self.document.annotations.len() {
+                ui.add_space(4.0);
+                let arm_undo = self.selected_undo_armed;
+                let mut mutated = false;
+                egui::Frame::new()
+                    .fill(palette.card_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.accent))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Selected:").strong().color(palette.accent));
+                            let mut ann_clone = self.document.annotations[sel_idx].clone();
+                            match &mut ann_clone {
+                                Annotation::Text {
+                                    text,
+                                    color,
+                                    font_size,
+                                    ..
+                                } => {
+                                    ui.label("Text:");
+                                    if with_usage_tip(
+                                        ui.add(egui::TextEdit::singleline(text).desired_width(220.0)),
+                                        "Edit Selected Text Label",
+                                        "Type to update the placed text annotation live.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(color),
+                                        "Change Text Color",
+                                        "Pick a new foreground color for this selected label.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(font_size, 10.0..=64.0)
+                                                .text("Font")
+                                                .max_decimals(0),
+                                        ),
+                                        "Resize Selected Text",
+                                        "Drag slider to scale font height live.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::SpeechBalloon {
+                                    text,
+                                    stroke_color,
+                                    stroke_width,
+                                    font_size,
+                                    ..
+                                } => {
+                                    ui.label("Balloon:");
+                                    if with_usage_tip(
+                                        ui.add(egui::TextEdit::singleline(text).desired_width(200.0)),
+                                        "Edit Callout Balloon Text",
+                                        "Update message text inside the selected speech balloon.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(stroke_color),
+                                        "Change Balloon Outline Color",
+                                        "Set border accent color for this balloon.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(stroke_width, 1.0..=16.0)
+                                                .text("Border")
+                                                .max_decimals(0),
+                                        ),
+                                        "Balloon Border Width",
+                                        "Adjust thickness of speech balloon outline.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(font_size, 10.0..=56.0)
+                                                .text("Font")
+                                                .max_decimals(0),
+                                        ),
+                                        "Balloon Font Size",
+                                        "Resize caption text inside this speech balloon.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Rectangle {
+                                    stroke_color,
+                                    stroke_width,
+                                    ..
+                                }
+                                | Annotation::Ellipse {
+                                    stroke_color,
+                                    stroke_width,
+                                    ..
+                                } => {
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(stroke_color),
+                                        "Shape Border Color",
+                                        "Change stroke color of selected shape.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(stroke_width, 1.0..=24.0)
+                                                .text("Width")
+                                                .max_decimals(0),
+                                        ),
+                                        "Shape Stroke Thickness",
+                                        "Drag to adjust border pixel thickness.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Line {
+                                    color,
+                                    stroke_width,
+                                    ..
+                                }
+                                | Annotation::Arrow {
+                                    color,
+                                    stroke_width,
+                                    ..
+                                }
+                                | Annotation::Freehand {
+                                    color,
+                                    stroke_width,
+                                    ..
+                                }
+                                | Annotation::Highlighter {
+                                    color,
+                                    stroke_width,
+                                    ..
+                                } => {
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(color),
+                                        "Stroke Color",
+                                        "Change color of this selected line, arrow, or ink stroke.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(stroke_width, 1.0..=28.0)
+                                                .text("Width")
+                                                .max_decimals(0),
+                                        ),
+                                        "Stroke Width",
+                                        "Adjust thickness of selected line, arrow, or pen stroke.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Blur { radius, .. } => {
+                                    if with_usage_tip(
+                                        ui.add(egui::Slider::new(radius, 2..=24).text("Blur Radius")),
+                                        "Blur Strength",
+                                        "Controls live Gaussian blur intensity across the selected region.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Pixelate { block_size, .. } => {
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(block_size, 4..=36)
+                                                .text("Pixel Size"),
+                                        ),
+                                        "Mosaic Block Size",
+                                        "Adjusts live mosaic square dimensions for the selected pixelate box.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Magnifier { radius, zoom, .. } => {
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(radius, 24.0..=220.0)
+                                                .text("Radius")
+                                                .max_decimals(0),
+                                        ),
+                                        "Magnifier Lens Radius",
+                                        "Resize circular magnifying glass area.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(egui::Slider::new(zoom, 1.5..=5.0).text("Zoom")),
+                                        "Magnifier Zoom Factor",
+                                        "Set live optical magnification (1.5× to 5×).",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::Spotlight { dim_alpha, .. } => {
+                                    if with_usage_tip(
+                                        ui.add(egui::Slider::new(dim_alpha, 40..=220).text("Dim")),
+                                        "Spotlight Surround Dimming",
+                                        "Darkens everything outside this spotlight box to focus viewer attention.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::StepBadge {
+                                    fill_color,
+                                    radius,
+                                    number,
+                                    ..
+                                } => {
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(fill_color),
+                                        "Badge Fill Color",
+                                        "Change background color of this numbered step badge.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    if with_usage_tip(
+                                        ui.add(
+                                            egui::Slider::new(radius, 10.0..=40.0)
+                                                .text("Size")
+                                                .max_decimals(0),
+                                        ),
+                                        "Step Badge Radius",
+                                        "Resize the numbered callout badge circle.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    ui.label(format!("#{number}"));
+                                }
+                                Annotation::SmartEraser { fill_color, .. } => {
+                                    ui.label("Fill:");
+                                    if with_usage_tip(
+                                        ui.color_edit_button_srgba_unmultiplied(fill_color),
+                                        "Smart Eraser Color",
+                                        "Adjust matched patch color used to cleanly cover unwanted elements.",
+                                    )
+                                    .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                }
+                                Annotation::ImageOverlay { .. } => {
+                                    ui.label("Image Overlay (Drag box or corner handles)");
+                                }
+                            }
+                            if mutated {
+                                if arm_undo {
+                                    self.document.checkpoint_undo();
+                                    self.selected_undo_armed = false;
+                                }
+                                self.document.annotations[sel_idx] = ann_clone;
+                            }
+                        });
+                    });
+            }
+        }
         ui.add_space(6.0);
 
         // Inline text input popup when placing Text or SpeechBalloon
@@ -391,16 +982,28 @@ impl AnnotationEditorState {
                             "Annotation Text:"
                         };
                         ui.label(RichText::new(label).strong().color(palette.text_primary));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut pending.text).desired_width(260.0),
+                        let resp = with_usage_tip(
+                            ui.add(egui::TextEdit::singleline(&mut pending.text).desired_width(260.0)),
+                            "Annotation Label Text",
+                            "Enter label text, then press Enter or click Add.",
                         );
                         resp.request_focus();
-                        if ui.button("Add").clicked()
+                        if with_usage_tip(
+                            ui.button("Add"),
+                            "Place Annotation",
+                            "Inserts this text onto the image (shortcut: Enter).",
+                        )
+                        .clicked()
                             || ctx.input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             commit = true;
                         }
-                        if ui.button("Cancel").clicked()
+                        if with_usage_tip(
+                            ui.button("Cancel"),
+                            "Cancel Text Input",
+                            "Discard pending label (shortcut: Esc).",
+                        )
+                        .clicked()
                             || ctx.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             cancel = true;
@@ -517,14 +1120,42 @@ impl AnnotationEditorState {
                             &self.freehand_points,
                         );
                         let canvas_painter = ui.painter_at(canvas_rect);
-                        paint_annotations_preview(
+                        paint_annotations_preview_with_effects(
                             &canvas_painter,
                             &to_screen,
                             zoom,
                             &self.document.annotations,
                             self.document.selected_index,
                             preview.as_ref(),
+                            Some((&self.document.base_image, &mut self.effect_cache, ctx)),
                         );
+
+                        if self.active_tool == AnnotationTool::CutOut {
+                            if let (Some(s), Some(c)) = (self.drag_start, self.drag_current) {
+                                let dx = (c[0] - s[0]).abs();
+                                let dy = (c[1] - s[1]).abs();
+                                let band = if dy >= dx {
+                                    let p0 = to_screen(0.0, s[1].min(c[1]));
+                                    let p1 = to_screen(img_w, s[1].max(c[1]));
+                                    Rect::from_min_max(p0, p1)
+                                } else {
+                                    let p0 = to_screen(s[0].min(c[0]), 0.0);
+                                    let p1 = to_screen(s[0].max(c[0]), img_h);
+                                    Rect::from_min_max(p0, p1)
+                                };
+                                canvas_painter.rect_filled(
+                                    band,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(239, 68, 68, 95),
+                                );
+                                canvas_painter.rect_stroke(
+                                    band,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
 
                         if let Some(crop) = self.crop_selection {
                             let r = Rect::from_min_max(
@@ -600,6 +1231,38 @@ impl AnnotationEditorState {
                             is_balloon: true,
                             text: String::new(),
                         });
+                    }
+                    AnnotationTool::Magnifier => {
+                        self.document.push_annotation(Annotation::Magnifier {
+                            x: p[0],
+                            y: p[1],
+                            radius: 72.0,
+                            zoom: self.style.magnifier_zoom,
+                        });
+                    }
+                    AnnotationTool::ImageOverlay => {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "webp"])
+                            .pick_file()
+                        {
+                            if let Ok(img) = image::open(&path) {
+                                let rgba = img.to_rgba8();
+                                let iw = rgba.width().max(1);
+                                let ih = rgba.height().max(1);
+                                let scale = (360.0 / iw as f32).min(280.0 / ih as f32).min(1.0);
+                                let dw = (iw as f32 * scale).max(24.0);
+                                let dh = (ih as f32 * scale).max(24.0);
+                                self.document.push_annotation(Annotation::ImageOverlay {
+                                    x: p[0] - dw * 0.5,
+                                    y: p[1] - dh * 0.5,
+                                    width: dw,
+                                    height: dh,
+                                    image_width: iw,
+                                    image_height: ih,
+                                    rgba_pixels: rgba.into_raw(),
+                                });
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -685,13 +1348,43 @@ impl AnnotationEditorState {
             self.moving_selected = false;
             self.active_handle = None;
             self.move_last_pos = None;
-            if let Some(ann) = build_in_progress_annotation(
+            if self.active_tool == AnnotationTool::CutOut {
+                if let (Some(s), Some(c)) = (self.drag_start, self.drag_current) {
+                    let dx = (c[0] - s[0]).abs();
+                    let dy = (c[1] - s[1]).abs();
+                    if dx >= 6.0 || dy >= 6.0 {
+                        let is_horizontal = dy >= dx;
+                        let (start_v, end_v) = if is_horizontal {
+                            (s[1].round() as i32, c[1].round() as i32)
+                        } else {
+                            (s[0].round() as i32, c[0].round() as i32)
+                        };
+                        self.document.apply_cutout(is_horizontal, start_v, end_v);
+                        self.refresh_texture(&resp.ctx);
+                    }
+                }
+            } else if let Some(mut ann) = build_in_progress_annotation(
                 self.active_tool,
                 &self.style,
                 self.drag_start,
                 self.drag_current,
                 &self.freehand_points,
             ) {
+                if let Annotation::SmartEraser {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ref mut fill_color,
+                } = ann
+                {
+                    *fill_color = self.document.sample_smart_eraser_color(
+                        x.round() as i32,
+                        y.round() as i32,
+                        width.round().max(1.0) as u32,
+                        height.round().max(1.0) as u32,
+                    );
+                }
                 self.document.push_annotation(ann);
             }
             self.drag_start = None;
@@ -721,6 +1414,7 @@ pub enum ToolbarCommand {
     Save,
     SaveAs,
     Copy,
+    Pin,
     Ocr,
     Cancel,
 }
@@ -772,7 +1466,13 @@ pub fn render_editor_save_bar(
                 .stroke(Stroke::new(1.0_f32, save_border))
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(68.0, 30.0));
-            if ui.add(save_btn).on_hover_text("Save capture & copy to clipboard (Enter)").clicked() {
+            if with_usage_tip(
+                ui.add(save_btn),
+                "Save & Flatten Image",
+                "Flattens annotations onto image, saves to file, updates History (Enter / Ctrl+S).",
+            )
+            .clicked()
+            {
                 cmd = ToolbarCommand::Save;
             }
 
@@ -781,8 +1481,28 @@ pub fn render_editor_save_bar(
                 .stroke(Stroke::new(1.0_f32, palette.accent))
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(56.0, 30.0));
-            if ui.add(copy_btn).on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+            if with_usage_tip(
+                ui.add(copy_btn),
+                "Copy Annotated Image to Clipboard",
+                "Copies flattened image with all effects/annotations (shortcut: Ctrl+C).",
+            )
+            .clicked()
+            {
                 cmd = ToolbarCommand::Copy;
+            }
+
+            let pin_btn = egui::Button::new("Pin")
+                .stroke(Stroke::new(1.0_f32, palette.card_border))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(42.0, 30.0));
+            if with_usage_tip(
+                ui.add(pin_btn),
+                "Pin Annotated Image to Screen",
+                "Opens a floating always-on-top window (scroll to zoom, Ctrl+scroll opacity).",
+            )
+            .clicked()
+            {
+                cmd = ToolbarCommand::Pin;
             }
 
             if show_save_as {
@@ -790,7 +1510,13 @@ pub fn render_editor_save_bar(
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(74.0, 30.0));
-                if ui.add(save_as_btn).clicked() {
+                if with_usage_tip(
+                    ui.add(save_as_btn),
+                    "Export As PNG or JPEG...",
+                    "Choose a custom destination folder and filename to save flattened image.",
+                )
+                .clicked()
+                {
                     cmd = ToolbarCommand::SaveAs;
                 }
             }
@@ -802,7 +1528,13 @@ pub fn render_editor_save_bar(
                         .stroke(Stroke::new(1.0_f32, save_border))
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(86.0, 30.0));
-                if ui.add(crop_btn).clicked() {
+                if with_usage_tip(
+                    ui.add(crop_btn),
+                    "Commit Crop Selection",
+                    "Trims the image to the drawn crop rectangle (Undo preserves original).",
+                )
+                .clicked()
+                {
                     cmd = ToolbarCommand::ApplyCrop;
                 }
             }
@@ -811,7 +1543,13 @@ pub fn render_editor_save_bar(
                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(46.0, 30.0));
-            if ui.add(ocr_btn).on_hover_text("Extract text via Windows OCR").clicked() {
+            if with_usage_tip(
+                ui.add(ocr_btn),
+                "Extract Text via Windows OCR",
+                "Reads visible text from the current annotated canvas.",
+            )
+            .clicked()
+            {
                 cmd = ToolbarCommand::Ocr;
             }
 
@@ -819,7 +1557,13 @@ pub fn render_editor_save_bar(
                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(58.0, 30.0));
-            if ui.add(cancel_btn).on_hover_text("Cancel (Esc)").clicked() {
+            if with_usage_tip(
+                ui.add(cancel_btn),
+                "Discard & Close Editor",
+                "Exit without saving unsaved changes (shortcut: Esc).",
+            )
+            .clicked()
+            {
                 cmd = ToolbarCommand::Cancel;
             }
         });
@@ -859,9 +1603,19 @@ pub fn render_editor_tools_bar(
                         AnnotationTool::SpeechBalloon,
                         AnnotationTool::StepBadge,
                     ],
-                    &[AnnotationTool::Blur, AnnotationTool::Pixelate],
+                    &[
+                        AnnotationTool::Blur,
+                        AnnotationTool::Pixelate,
+                        AnnotationTool::Spotlight,
+                        AnnotationTool::Magnifier,
+                        AnnotationTool::SmartEraser,
+                    ],
                 ];
-                let crop_group = [AnnotationTool::Crop];
+                let crop_group = [
+                    AnnotationTool::Crop,
+                    AnnotationTool::CutOut,
+                    AnnotationTool::ImageOverlay,
+                ];
                 if show_crop {
                     groups.push(&crop_group);
                 }
@@ -873,7 +1627,7 @@ pub fn render_editor_tools_bar(
                     for &tool in *group {
                         let selected = *active_tool == tool;
                         let (btn_rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
                         let fill = if selected {
                             palette.accent
                         } else if resp.hovered() {
@@ -901,7 +1655,8 @@ pub fn render_editor_tools_bar(
                             StrokeKind::Inside,
                         );
                         paint_tool_icon(ui.painter(), btn_rect, tool, fg);
-                        if resp.on_hover_text(tool.label()).clicked() {
+                        let (t_summary, t_usage) = tool_usage_tip(tool);
+                        if with_usage_tip(resp, t_summary, t_usage).clicked() {
                             *active_tool = tool;
                         }
                     }
@@ -912,10 +1667,12 @@ pub fn render_editor_tools_bar(
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(48.0, 30.0));
-                if ui
-                    .add_enabled(can_undo, undo_btn)
-                    .on_hover_text("Ctrl+Z")
-                    .clicked()
+                if with_usage_tip(
+                    ui.add_enabled(can_undo, undo_btn),
+                    "Undo Last Action",
+                    "Revert the most recent annotation, crop, or canvas edit (Ctrl+Z).",
+                )
+                .clicked()
                 {
                     cmd = ToolbarCommand::Undo;
                 }
@@ -924,10 +1681,12 @@ pub fn render_editor_tools_bar(
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(48.0, 30.0));
-                if ui
-                    .add_enabled(can_redo, redo_btn)
-                    .on_hover_text("Ctrl+Y")
-                    .clicked()
+                if with_usage_tip(
+                    ui.add_enabled(can_redo, redo_btn),
+                    "Redo Reverted Action",
+                    "Re-apply previously undone edit (Ctrl+Y).",
+                )
+                .clicked()
                 {
                     cmd = ToolbarCommand::Redo;
                 }
@@ -936,7 +1695,13 @@ pub fn render_editor_tools_bar(
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(40.0, 30.0));
-                if ui.add(del_btn).on_hover_text("Delete selected (Del)").clicked() {
+                if with_usage_tip(
+                    ui.add(del_btn),
+                    "Delete Selected Annotation",
+                    "Removes the active shape/text selection (shortcut: Del or Backspace).",
+                )
+                .clicked()
+                {
                     cmd = ToolbarCommand::DeleteSelected;
                 }
 
@@ -944,10 +1709,12 @@ pub fn render_editor_tools_bar(
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(46.0, 30.0));
-                if ui
-                    .add_enabled(can_undo, clear_btn)
-                    .on_hover_text("Clear all annotations")
-                    .clicked()
+                if with_usage_tip(
+                    ui.add_enabled(can_undo, clear_btn),
+                    "Clear All Annotations",
+                    "Removes every annotation layer from the image (Undo restores them).",
+                )
+                .clicked()
                 {
                     cmd = ToolbarCommand::ClearAll;
                 }
@@ -976,21 +1743,41 @@ pub fn render_editor_tools_bar(
                             Stroke::new(2.0_f32, palette.accent),
                         );
                     }
-                    if resp.clicked() {
+                    if with_usage_tip(
+                        resp,
+                        "Select Preset Stroke Color",
+                        "Sets foreground color for new strokes, arrows, shapes, text & badges.",
+                    )
+                    .clicked()
+                    {
                         style.stroke_color = swatch;
                     }
                 }
-                ui.color_edit_button_srgba_unmultiplied(&mut style.stroke_color);
+                with_usage_tip(
+                    ui.color_edit_button_srgba_unmultiplied(&mut style.stroke_color),
+                    "Custom RGBA Color Picker",
+                    "Click to choose any custom RGBA color and transparency.",
+                );
 
                 ui.separator();
-                ui.add(
-                    egui::Slider::new(&mut style.stroke_width, 1.0..=20.0)
-                        .text("Width")
-                        .max_decimals(0),
+                with_usage_tip(
+                    ui.add(
+                        egui::Slider::new(&mut style.stroke_width, 1.0..=20.0)
+                            .text("Width")
+                            .max_decimals(0),
+                    ),
+                    "Tool Stroke Width",
+                    "Controls line thickness for Rectangle, Ellipse, Line, Arrow, Freehand & Highlighter.",
                 );
 
                 let mut fill_enabled = style.fill_color.is_some();
-                if styled_checkbox(ui, palette, &mut fill_enabled, "Fill").changed() {
+                if with_usage_tip(
+                    styled_checkbox(ui, palette, &mut fill_enabled, "Fill"),
+                    "Translucent Shape Fill",
+                    "Fills Rectangles, Ellipses & Text boxes with a 27% tinted background.",
+                )
+                .changed()
+                {
                     style.fill_color = if fill_enabled {
                         Some([
                             style.stroke_color[0],
@@ -1008,20 +1795,42 @@ pub fn render_editor_tools_bar(
                     AnnotationTool::Text | AnnotationTool::SpeechBalloon
                 ) {
                     ui.separator();
-                    ui.add(
-                        egui::Slider::new(&mut style.font_size, 10.0..=56.0)
-                            .text("Font")
-                            .max_decimals(0),
+                    with_usage_tip(
+                        ui.add(
+                            egui::Slider::new(&mut style.font_size, 10.0..=56.0)
+                                .text("Font")
+                                .max_decimals(0),
+                        ),
+                        "Annotation Font Size",
+                        "Sets default pixel font size for new Text and Speech Balloon labels.",
                     );
                 }
                 if *active_tool == AnnotationTool::Blur {
                     ui.separator();
-                    ui.add(egui::Slider::new(&mut style.blur_radius, 2..=24).text("Blur Radius"));
+                    with_usage_tip(
+                        ui.add(egui::Slider::new(&mut style.blur_radius, 2..=24).text("Blur Radius")),
+                        "Live Blur Radius",
+                        "Controls smoothness intensity when dragging new Blur redaction boxes.",
+                    );
                 }
                 if *active_tool == AnnotationTool::Pixelate {
                     ui.separator();
-                    ui.add(
-                        egui::Slider::new(&mut style.pixelate_block_size, 4..=36).text("Pixel Size"),
+                    with_usage_tip(
+                        ui.add(
+                            egui::Slider::new(&mut style.pixelate_block_size, 4..=36).text("Pixel Size"),
+                        ),
+                        "Live Pixelate Block Size",
+                        "Sets mosaic cell pixel size when dragging new Pixelate redaction boxes.",
+                    );
+                }
+                if *active_tool == AnnotationTool::Magnifier {
+                    ui.separator();
+                    with_usage_tip(
+                        ui.add(
+                            egui::Slider::new(&mut style.magnifier_zoom, 1.5..=5.0).text("Zoom"),
+                        ),
+                        "Magnifier Lens Factor",
+                        "Sets magnification level inside new circular Magnifier lenses.",
                     );
                 }
             });
@@ -1029,6 +1838,83 @@ pub fn render_editor_tools_bar(
     });
 
     cmd
+}
+
+fn tool_usage_tip(tool: AnnotationTool) -> (&'static str, &'static str) {
+    match tool {
+        AnnotationTool::Select => (
+            "Select / Move / Resize (V)",
+            "Click an annotation to re-edit its style above, or drag body/handles to move/resize.",
+        ),
+        AnnotationTool::Rectangle => (
+            "Rectangle Outline (R)",
+            "Drag on canvas to frame a rectangular area. Enable Fill for tinted boxes.",
+        ),
+        AnnotationTool::Ellipse => (
+            "Ellipse / Circle (E)",
+            "Drag to draw an oval or circle around a UI element.",
+        ),
+        AnnotationTool::Line => (
+            "Straight Line (L)",
+            "Drag from start to end point to draw a crisp straight line.",
+        ),
+        AnnotationTool::Arrow => (
+            "Directional Arrow (A)",
+            "Drag from tail to head to point toward important screen details.",
+        ),
+        AnnotationTool::Freehand => (
+            "Freehand Pen (P)",
+            "Drag freely to sketch ink annotations directly on the screenshot.",
+        ),
+        AnnotationTool::Highlighter => (
+            "Translucent Highlighter (H)",
+            "Drag over text or regions to apply a semi-transparent marker highlight.",
+        ),
+        AnnotationTool::Text => (
+            "Text Callout (T)",
+            "Click on canvas, type label text, and press Enter or Add.",
+        ),
+        AnnotationTool::SpeechBalloon => (
+            "Speech Balloon Callout (B)",
+            "Click on canvas to place a comic speech bubble with draggable tail handle.",
+        ),
+        AnnotationTool::StepBadge => (
+            "Auto-Numbered Step Badge (N)",
+            "Click sequentially (1, 2, 3...) to label tutorial steps automatically.",
+        ),
+        AnnotationTool::Blur => (
+            "Live Privacy Blur (U)",
+            "Drag over passwords/names to blur them live in real time.",
+        ),
+        AnnotationTool::Pixelate => (
+            "Live Mosaic Pixelate (X)",
+            "Drag over sensitive regions to obfuscate pixels live.",
+        ),
+        AnnotationTool::Spotlight => (
+            "Spotlight Focus Box (S)",
+            "Drag around a highlight zone; dims surrounding area cleanly.",
+        ),
+        AnnotationTool::Magnifier => (
+            "Magnifier Loupe Lens (M)",
+            "Drag to place a circular zoomed-in lens over fine details.",
+        ),
+        AnnotationTool::SmartEraser => (
+            "Smart Content Eraser (K)",
+            "Drag over blemishes or labels; auto-samples edge color to blend cleanly.",
+        ),
+        AnnotationTool::CutOut => (
+            "Cut-Out Slice Strip (Z)",
+            "Drag vertically or horizontally across an unwanted band to splice it out cleanly.",
+        ),
+        AnnotationTool::ImageOverlay => (
+            "Insert Sticker / Image Overlay (I)",
+            "Drag or pick a file / Paste (Ctrl+V) to composite another image on top.",
+        ),
+        AnnotationTool::Crop => (
+            "Crop Canvas (C)",
+            "Drag rectangle and click Apply Crop to trim the image.",
+        ),
+    }
 }
 
 /// Constructs an annotation from active drag geometry when creating shapes.
@@ -1109,6 +1995,29 @@ pub fn build_in_progress_annotation(
             height: rh,
             block_size: style.pixelate_block_size,
         }),
+        AnnotationTool::Spotlight => Some(Annotation::Spotlight {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+            dim_alpha: 145,
+        }),
+        AnnotationTool::Magnifier => {
+            let r = (dx.hypot(dy)).max(32.0);
+            Some(Annotation::Magnifier {
+                x: s[0],
+                y: s[1],
+                radius: r,
+                zoom: style.magnifier_zoom,
+            })
+        }
+        AnnotationTool::SmartEraser => Some(Annotation::SmartEraser {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+            fill_color: style.stroke_color,
+        }),
         _ => None,
     }
 }
@@ -1124,8 +2033,34 @@ pub fn paint_annotations_preview<F>(
 ) where
     F: Fn(f32, f32) -> Pos2,
 {
+    paint_annotations_preview_with_effects(
+        painter,
+        to_screen,
+        zoom,
+        annotations,
+        selected_index,
+        in_progress,
+        None,
+    );
+}
+
+/// Paints interactive GPU previews including live pixel Blur, Pixelate, Magnifier, Spotlight, and Overlay textures.
+pub fn paint_annotations_preview_with_effects<F>(
+    painter: &egui::Painter,
+    to_screen: &F,
+    zoom: f32,
+    annotations: &[Annotation],
+    selected_index: Option<usize>,
+    in_progress: Option<&Annotation>,
+    mut effect_ctx: Option<(&RgbaImage, &mut HashMap<String, TextureHandle>, &egui::Context)>,
+) where
+    F: Fn(f32, f32) -> Pos2,
+{
     for (idx, ann) in annotations.iter().enumerate() {
-        paint_single_annotation(painter, to_screen, zoom, ann);
+        let fx_ref = effect_ctx
+            .as_mut()
+            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx));
+        paint_single_annotation(painter, to_screen, zoom, ann, idx, fx_ref);
         if selected_index == Some(idx) {
             let accent = Color32::from_rgb(56, 189, 248);
             match ann {
@@ -1170,7 +2105,10 @@ pub fn paint_annotations_preview<F>(
         }
     }
     if let Some(ann) = in_progress {
-        paint_single_annotation(painter, to_screen, zoom, ann);
+        let fx_ref = effect_ctx
+            .as_mut()
+            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx));
+        paint_single_annotation(painter, to_screen, zoom, ann, usize::MAX, fx_ref);
     }
 }
 
@@ -1183,6 +2121,8 @@ fn paint_single_annotation<F>(
     to_screen: &F,
     zoom: f32,
     ann: &Annotation,
+    ann_idx: usize,
+    effect_ctx: Option<(&RgbaImage, &mut HashMap<String, TextureHandle>, &egui::Context)>,
 ) where
     F: Fn(f32, f32) -> Pos2,
 {
@@ -1286,7 +2226,7 @@ fn paint_single_annotation<F>(
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
             let ux = dx / len;
             let uy = dy / len;
-            let head_len = (sw * 4.6).clamp(14.0, len * 0.55);
+            let head_len = (sw * 4.6).max(14.0).min(len * 0.55).max(1.0);
             let head_half_w = head_len * 0.42;
             let notch_len = head_len * 0.78;
             let shaft_end = Pos2::new(p2.x - ux * notch_len, p2.y - uy * notch_len);
@@ -1432,26 +2372,44 @@ fn paint_single_annotation<F>(
             y,
             width,
             height,
-            ..
+            radius,
         } => {
             let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
-            painter.rect_filled(
-                r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(120, 140, 170, 110),
-            );
+            let mut drew_live = false;
+            if let Some((base, cache, ctx)) = effect_ctx {
+                let key = format!(
+                    "blur_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.0}_{}",
+                    x, y, width, height, radius
+                );
+                let tex = cache.entry(key.clone()).or_insert_with(|| {
+                    let patch = blur_region_patch(base, *x, *y, *width, *height, *radius)
+                        .unwrap_or_else(|| RgbaImage::new(1, 1));
+                    let cimg = ColorImage::from_rgba_unmultiplied(
+                        [patch.width() as usize, patch.height() as usize],
+                        patch.as_raw(),
+                    );
+                    ctx.load_texture(key, cimg, TextureOptions::LINEAR)
+                });
+                painter.image(
+                    tex.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                drew_live = true;
+            }
+            if !drew_live {
+                painter.rect_filled(
+                    r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(120, 140, 170, 110),
+                );
+            }
             painter.rect_stroke(
                 r,
                 CornerRadius::ZERO,
-                Stroke::new(1.5_f32, Color32::from_rgb(120, 180, 255)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 180, 255, 180)),
                 StrokeKind::Inside,
-            );
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                "BLUR",
-                FontId::proportional(11.0),
-                Color32::WHITE,
             );
         }
         Annotation::Pixelate {
@@ -1459,27 +2417,170 @@ fn paint_single_annotation<F>(
             y,
             width,
             height,
-            ..
+            block_size,
         } => {
             let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
-            painter.rect_filled(
-                r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(90, 90, 105, 125),
-            );
+            let mut drew_live = false;
+            if let Some((base, cache, ctx)) = effect_ctx {
+                let key = format!(
+                    "pix_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.0}_{}",
+                    x, y, width, height, block_size
+                );
+                let tex = cache.entry(key.clone()).or_insert_with(|| {
+                    let patch = pixelate_region_patch(base, *x, *y, *width, *height, *block_size)
+                        .unwrap_or_else(|| RgbaImage::new(1, 1));
+                    let cimg = ColorImage::from_rgba_unmultiplied(
+                        [patch.width() as usize, patch.height() as usize],
+                        patch.as_raw(),
+                    );
+                    ctx.load_texture(key, cimg, TextureOptions::NEAREST)
+                });
+                painter.image(
+                    tex.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                drew_live = true;
+            }
+            if !drew_live {
+                painter.rect_filled(
+                    r,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(90, 90, 105, 125),
+                );
+            }
             painter.rect_stroke(
                 r,
                 CornerRadius::ZERO,
-                Stroke::new(1.5_f32, Color32::from_rgb(250, 204, 21)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(250, 204, 21, 180)),
                 StrokeKind::Inside,
             );
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                "PIXELATE",
-                FontId::proportional(11.0),
-                Color32::WHITE,
+        }
+        Annotation::Spotlight {
+            x,
+            y,
+            width,
+            height,
+            dim_alpha,
+        } => {
+            let inner = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
+            let clip = painter.clip_rect();
+            let dim = Color32::from_rgba_unmultiplied(0, 0, 0, *dim_alpha);
+            if inner.min.y > clip.min.y {
+                painter.rect_filled(
+                    Rect::from_min_max(clip.min, Pos2::new(clip.max.x, inner.min.y)),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+            }
+            if inner.max.y < clip.max.y {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(clip.min.x, inner.max.y), clip.max),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+            }
+            if inner.min.x > clip.min.x {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(clip.min.x, inner.min.y),
+                        Pos2::new(inner.min.x, inner.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+            }
+            if inner.max.x < clip.max.x {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(inner.max.x, inner.min.y),
+                        Pos2::new(clip.max.x, inner.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+            }
+            painter.rect_stroke(
+                inner,
+                CornerRadius::ZERO,
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                StrokeKind::Outside,
             );
+        }
+        Annotation::Magnifier {
+            x,
+            y,
+            radius,
+            zoom: mag_zoom,
+        } => {
+            let r = Rect::from_min_max(
+                to_screen(*x - *radius, *y - *radius),
+                to_screen(*x + *radius, *y + *radius),
+            );
+            if let Some((base, cache, ctx)) = effect_ctx {
+                let key = format!(
+                    "mag_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.2}",
+                    x, y, radius, mag_zoom
+                );
+                let tex = cache.entry(key.clone()).or_insert_with(|| {
+                    let patch = magnify_circle_patch(base, *x, *y, *radius, *mag_zoom);
+                    let cimg = ColorImage::from_rgba_unmultiplied(
+                        [patch.width() as usize, patch.height() as usize],
+                        patch.as_raw(),
+                    );
+                    ctx.load_texture(key, cimg, TextureOptions::LINEAR)
+                });
+                painter.image(
+                    tex.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.circle_stroke(
+                    r.center(),
+                    *radius * zoom,
+                    Stroke::new(2.0_f32, Color32::WHITE),
+                );
+            }
+        }
+        Annotation::SmartEraser {
+            x,
+            y,
+            width,
+            height,
+            fill_color,
+        } => {
+            let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
+            painter.rect_filled(r, CornerRadius::ZERO, to_color32(*fill_color));
+        }
+        Annotation::ImageOverlay {
+            x,
+            y,
+            width,
+            height,
+            image_width,
+            image_height,
+            rgba_pixels,
+        } => {
+            let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
+            if let Some((_, cache, ctx)) = effect_ctx {
+                let key = format!("ovl_{ann_idx}_{}_{}_{}", image_width, image_height, rgba_pixels.len());
+                let tex = cache.entry(key.clone()).or_insert_with(|| {
+                    let cimg = ColorImage::from_rgba_unmultiplied(
+                        [*image_width as usize, *image_height as usize],
+                        rgba_pixels,
+                    );
+                    ctx.load_texture(key, cimg, TextureOptions::LINEAR)
+                });
+                painter.image(
+                    tex.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         }
     }
 }

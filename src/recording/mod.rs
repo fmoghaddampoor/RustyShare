@@ -1,11 +1,21 @@
+pub mod audio_only;
 pub mod gif_recorder;
+pub mod overlays;
+pub mod postprocess;
 pub mod video_mp4;
+pub mod webcam;
 
 use crate::audio::AudioControlCmd;
 use crate::capture::CaptureRect;
 use crate::config::AppSettings;
+use crate::recording::audio_only::{build_audio_thread_state, run_audio_only_recording_thread};
 use crate::recording::gif_recorder::run_gif_recording_thread;
+pub use crate::recording::overlays::{
+    paint_webcam_pip_on_bgra_bottom_up, InputOverlayTracker, LiveDrawingStroke,
+};
+pub use crate::recording::postprocess::{convert_mp4_to_gif, trim_mp4_clip, PostProcessResult};
 use crate::recording::video_mp4::{build_video_thread_state, run_video_recording_thread};
+pub use crate::recording::webcam::{list_webcam_devices, WebcamCapturer, WebcamDeviceInfo};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,6 +29,7 @@ use std::thread::JoinHandle;
 pub enum RecordingMode {
     Video,
     Gif,
+    Audio,
 }
 
 /// Summary of a finalized video or GIF recording.
@@ -49,6 +60,11 @@ pub struct RecordingState {
     pub mic_available: Arc<AtomicBool>,
     pub desktop_wave: Arc<Mutex<[f32; 16]>>,
     pub mic_wave: Arc<Mutex<[f32; 16]>>,
+    pub live_strokes: Arc<Mutex<Vec<LiveDrawingStroke>>>,
+    pub drawing_enabled: Arc<AtomicBool>,
+    pub draw_color_rgba: Arc<Mutex<[u8; 4]>>,
+    pub highlight_clicks: Arc<AtomicBool>,
+    pub show_keystrokes: Arc<AtomicBool>,
     audio_cmd_tx: Option<Sender<AudioControlCmd>>,
 }
 
@@ -70,6 +86,11 @@ impl RecordingState {
             mic_available: Arc::new(AtomicBool::new(false)),
             desktop_wave: Arc::new(Mutex::new([0.0f32; 16])),
             mic_wave: Arc::new(Mutex::new([0.0f32; 16])),
+            live_strokes: Arc::new(Mutex::new(Vec::new())),
+            drawing_enabled: Arc::new(AtomicBool::new(false)),
+            draw_color_rgba: Arc::new(Mutex::new([239, 68, 68, 255])),
+            highlight_clicks: Arc::new(AtomicBool::new(true)),
+            show_keystrokes: Arc::new(AtomicBool::new(false)),
             audio_cmd_tx,
         }
     }
@@ -193,7 +214,7 @@ impl RecordingManager {
         self.active.as_ref().map(|s| &s.state)
     }
 
-    /// Starts an MP4 video+audio recording for `rect`.
+    /// Starts a video+audio recording for `rect` using the configured container/codec and overlays.
     pub fn start_video(
         &mut self,
         rect: CaptureRect,
@@ -203,7 +224,8 @@ impl RecordingManager {
         if self.active.is_some() {
             return Err("A recording is already in progress".to_string());
         }
-        let output_path = settings.generate_output_path("mp4")?;
+        let ext = settings.video.container.extension();
+        let output_path = settings.generate_output_path(ext)?;
         let thumb_name = format!(
             "{}_thumb.png",
             output_path
@@ -225,11 +247,58 @@ impl RecordingManager {
         state
             .mic_muted
             .store(!settings.video.record_microphone, Ordering::Relaxed);
+        state
+            .highlight_clicks
+            .store(settings.video.highlight_mouse_clicks, Ordering::Relaxed);
+        state
+            .show_keystrokes
+            .store(settings.video.show_keystrokes_overlay, Ordering::Relaxed);
         let thread_state = build_video_thread_state(&state, audio_cmd_rx);
         let handle = run_video_recording_thread(
             rect,
             output_path.clone(),
             thumbnail_path,
+            settings.video.clone(),
+            max_duration_secs,
+            thread_state,
+        );
+        self.active = Some(ActiveSession { state, handle });
+        Ok(output_path)
+    }
+
+    /// Starts an audio-only (`.wav` or `.m4a`) recording of desktop + microphone audio.
+    pub fn start_audio_only(
+        &mut self,
+        settings: &AppSettings,
+        max_duration_secs: Option<f64>,
+    ) -> Result<PathBuf, String> {
+        if self.active.is_some() {
+            return Err("A recording is already in progress".to_string());
+        }
+        let ext = settings.video.audio_only_format.extension();
+        let output_path = settings.generate_output_path(ext)?;
+        let (audio_cmd_tx, audio_cmd_rx): (Sender<AudioControlCmd>, Receiver<AudioControlCmd>) =
+            crossbeam_channel::unbounded();
+        let rect = CaptureRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let state = Arc::new(RecordingState::new(
+            RecordingMode::Audio,
+            rect,
+            Some(audio_cmd_tx),
+        ));
+        state
+            .desktop_muted
+            .store(!settings.video.record_desktop_audio, Ordering::Relaxed);
+        state
+            .mic_muted
+            .store(!settings.video.record_microphone, Ordering::Relaxed);
+        let thread_state = build_audio_thread_state(&state, audio_cmd_rx);
+        let handle = run_audio_only_recording_thread(
+            output_path.clone(),
             settings.video.clone(),
             max_duration_secs,
             thread_state,

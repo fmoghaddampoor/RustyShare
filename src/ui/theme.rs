@@ -229,12 +229,29 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> AppPalette {
     );
     style.spacing.item_spacing = Vec2::new(8.0_f32, 6.0_f32);
     style.spacing.button_padding = Vec2::new(10.0_f32, 5.0_f32);
+    style.interaction.tooltip_delay = 0.25;
 
     ctx.set_style_of(Theme::Dark, style.clone());
     ctx.set_style_of(Theme::Light, style.clone());
     ctx.set_style(style);
 
     palette
+}
+
+/// Attaches a structured hover tooltip showing what a control does and how to use it.
+pub fn with_usage_tip(resp: Response, summary: &str, usage: &str) -> Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(320.0);
+        ui.label(egui::RichText::new(summary).strong());
+        if !usage.is_empty() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(format!("Usage: {usage}"))
+                    .size(11.5)
+                    .weak(),
+            );
+        }
+    })
 }
 
 /// Renders a crisp modern rounded accent-filled checkbox matching Windows 11 styling.

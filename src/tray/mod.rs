@@ -10,11 +10,16 @@ pub enum TrayAction {
     CaptureRegion,
     CaptureFullscreen,
     CaptureActiveWindow,
+    ScrollingCapture,
+    ScreenRuler,
+    ScanQr,
     OcrRegion,
     ColorPicker,
+    OpenTools,
     RecordVideoRegion,
     RecordVideoFullscreen,
     RecordGifRegion,
+    RecordAudio,
     StopRecording,
     OpenEditor,
     OpenScreenshotsFolder,
@@ -36,11 +41,16 @@ pub struct TrayController {
     id_capture_region: MenuId,
     id_capture_fullscreen: MenuId,
     id_capture_active_window: MenuId,
+    id_scrolling_capture: MenuId,
+    id_screen_ruler: MenuId,
+    id_scan_qr: MenuId,
     id_ocr_region: MenuId,
     id_color_picker: MenuId,
+    id_open_tools: MenuId,
     id_record_video_region: MenuId,
     id_record_video_fullscreen: MenuId,
     id_record_gif_region: MenuId,
+    id_record_audio: MenuId,
     id_stop_recording: MenuId,
     id_open_editor: MenuId,
     id_open_folder: MenuId,
@@ -60,11 +70,16 @@ impl TrayController {
         let capture_region = MenuItem::new("Capture Region (Annotate)", true, None);
         let capture_fullscreen = MenuItem::new("Capture Fullscreen", true, None);
         let capture_active_window = MenuItem::new("Capture Active Window", true, None);
+        let scrolling_capture = MenuItem::new("Scrolling Capture (Region)", true, None);
+        let screen_ruler = MenuItem::new("Screen Ruler", true, None);
+        let scan_qr = MenuItem::new("Scan QR Code (Region)", true, None);
         let ocr_region = MenuItem::new("OCR Text (Region)", true, None);
         let color_picker = MenuItem::new("Screen Color Picker", true, None);
+        let open_tools = MenuItem::new("Tools & Utilities...", true, None);
         let record_video_region = MenuItem::new("Record Video (Region)", true, None);
         let record_video_fullscreen = MenuItem::new("Record Video (Fullscreen)", true, None);
         let record_gif_region = MenuItem::new("Record GIF (Region)", true, None);
+        let record_audio = MenuItem::new("Record Audio Only (WAV/M4A)", true, None);
         let stop_recording = MenuItem::new("Stop Recording", false, None);
         let open_editor = MenuItem::new("Open Image Editor...", true, None);
         let open_folder = MenuItem::new("Screenshots Folder", true, None);
@@ -111,15 +126,20 @@ impl TrayController {
         menu.append(&capture_region).map_err(menu_err)?;
         menu.append(&capture_fullscreen).map_err(menu_err)?;
         menu.append(&capture_active_window).map_err(menu_err)?;
+        menu.append(&scrolling_capture).map_err(menu_err)?;
+        menu.append(&screen_ruler).map_err(menu_err)?;
+        menu.append(&scan_qr).map_err(menu_err)?;
         menu.append(&ocr_region).map_err(menu_err)?;
         menu.append(&color_picker).map_err(menu_err)?;
         menu.append(&PredefinedMenuItem::separator()).map_err(menu_err)?;
         menu.append(&record_video_region).map_err(menu_err)?;
         menu.append(&record_video_fullscreen).map_err(menu_err)?;
         menu.append(&record_gif_region).map_err(menu_err)?;
+        menu.append(&record_audio).map_err(menu_err)?;
         menu.append(&stop_recording).map_err(menu_err)?;
         menu.append(&PredefinedMenuItem::separator()).map_err(menu_err)?;
         menu.append(&open_editor).map_err(menu_err)?;
+        menu.append(&open_tools).map_err(menu_err)?;
         menu.append(&open_folder).map_err(menu_err)?;
         menu.append(&open_hotkeys).map_err(menu_err)?;
         menu.append(&open_settings).map_err(menu_err)?;
@@ -146,11 +166,16 @@ impl TrayController {
             id_capture_region: capture_region.id().clone(),
             id_capture_fullscreen: capture_fullscreen.id().clone(),
             id_capture_active_window: capture_active_window.id().clone(),
+            id_scrolling_capture: scrolling_capture.id().clone(),
+            id_screen_ruler: screen_ruler.id().clone(),
+            id_scan_qr: scan_qr.id().clone(),
             id_ocr_region: ocr_region.id().clone(),
             id_color_picker: color_picker.id().clone(),
+            id_open_tools: open_tools.id().clone(),
             id_record_video_region: record_video_region.id().clone(),
             id_record_video_fullscreen: record_video_fullscreen.id().clone(),
             id_record_gif_region: record_gif_region.id().clone(),
+            id_record_audio: record_audio.id().clone(),
             id_stop_recording,
             id_open_editor: open_editor.id().clone(),
             id_open_folder: open_folder.id().clone(),
@@ -181,8 +206,12 @@ impl TrayController {
     /// Polls any pending tray click or context menu item events.
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
+        let mut queued_open_dashboard = false;
         while let Ok(event) = self.menu_rx.try_recv() {
             if let Some(action) = self.map_menu_id(&event.id) {
+                if action == TrayAction::OpenDashboard {
+                    queued_open_dashboard = true;
+                }
                 actions.push(action);
             }
         }
@@ -197,7 +226,10 @@ impl TrayController {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    actions.push(TrayAction::OpenDashboard);
+                    if !queued_open_dashboard {
+                        queued_open_dashboard = true;
+                        actions.push(TrayAction::OpenDashboard);
+                    }
                 }
                 _ => {}
             }
@@ -214,6 +246,14 @@ impl TrayController {
             Some(TrayAction::CaptureFullscreen)
         } else if *id == self.id_capture_active_window {
             Some(TrayAction::CaptureActiveWindow)
+        } else if *id == self.id_scrolling_capture {
+            Some(TrayAction::ScrollingCapture)
+        } else if *id == self.id_screen_ruler {
+            Some(TrayAction::ScreenRuler)
+        } else if *id == self.id_scan_qr {
+            Some(TrayAction::ScanQr)
+        } else if *id == self.id_open_tools {
+            Some(TrayAction::OpenTools)
         } else if *id == self.id_ocr_region {
             Some(TrayAction::OcrRegion)
         } else if *id == self.id_color_picker {
@@ -224,6 +264,8 @@ impl TrayController {
             Some(TrayAction::RecordVideoFullscreen)
         } else if *id == self.id_record_gif_region {
             Some(TrayAction::RecordGifRegion)
+        } else if *id == self.id_record_audio {
+            Some(TrayAction::RecordAudio)
         } else if *id == self.id_stop_recording {
             Some(TrayAction::StopRecording)
         } else if *id == self.id_open_editor {

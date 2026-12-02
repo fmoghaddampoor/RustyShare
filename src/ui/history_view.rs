@@ -1,13 +1,15 @@
 use crate::config::ThemeMode;
 use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
-use crate::ui::theme::AppPalette;
+use crate::ui::icons::{icon_square_button, icon_text_chevron_button, SidebarIcon};
+use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
+use chrono::{Duration as ChronoDuration, Utc};
 use egui::{
     Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Ui, Vec2,
 };
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 /// Maximum number of thumbnails decoded concurrently on background threads.
@@ -21,11 +23,36 @@ type ThumbnailMessage = (String, Option<ColorImage>);
 pub enum HistoryGridEvent {
     OpenViewer(String),
     OpenEditor(String),
+    PinImage(String),
+    DecodeQr(String),
     OcrItem(String),
     CopyImage(String),
     CopyPath(String),
     RevealInExplorer(String),
+    ToggleFavorite(String),
+    UpdateTags { id: String, tags: Vec<String> },
+    DragOutFile(PathBuf),
+    UploadEntry(String),
+    CopyUploadedUrl(String),
     DeleteItem { id: String, delete_file: bool },
+    BatchDelete(Vec<String>),
+    BatchCombine { ids: Vec<String>, vertical: bool },
+}
+
+/// View mode for History browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryViewMode {
+    Grid,
+    List,
+}
+
+/// Date range filter for History browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateRangeFilter {
+    AllTime,
+    Today,
+    Last7Days,
+    Last30Days,
 }
 
 /// Sort order for the History thumbnail grid.
@@ -36,11 +63,16 @@ pub enum HistorySortOrder {
     Largest,
 }
 
-/// Caches thumbnail GPU textures and renders the ShareX 22.4-style card grid.
+/// Caches thumbnail GPU textures and renders the ShareX 22.4-style card grid + list browser.
 pub struct HistoryGridState {
     pub search_query: String,
     pub active_filter: MediaFilter,
     pub sort_order: HistorySortOrder,
+    pub favorites_only: bool,
+    pub date_filter: DateRangeFilter,
+    pub view_mode: HistoryViewMode,
+    pub selected_ids: HashSet<String>,
+    editing_tags_for: Option<(String, String)>,
     textures: HashMap<String, Option<TextureHandle>>,
     pending_thumbnails: HashSet<String>,
     thumbnail_tx: Sender<ThumbnailMessage>,
@@ -61,6 +93,11 @@ impl HistoryGridState {
             search_query: String::new(),
             active_filter: MediaFilter::All,
             sort_order: HistorySortOrder::Newest,
+            favorites_only: false,
+            date_filter: DateRangeFilter::AllTime,
+            view_mode: HistoryViewMode::Grid,
+            selected_ids: HashSet::new(),
+            editing_tags_for: None,
             textures: HashMap::new(),
             pending_thumbnails: HashSet::new(),
             thumbnail_tx,
@@ -84,60 +121,316 @@ impl HistoryGridState {
         let mut event: Option<HistoryGridEvent> = None;
 
         self.poll_thumbnails(ctx);
-        if !self.pending_thumbnails.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+
+        // Filter & search bar (fixed 28px centered row so filter pills, search, combos, and List View align flush)
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 26.0;
+                filter_chip(
+                    ui,
+                    palette,
+                    &mut self.active_filter,
+                    MediaFilter::All,
+                    "All",
+                    "Show all captures",
+                    "Click to display Images, GIFs, Videos, and Audio clips together.",
+                );
+                filter_chip(
+                    ui,
+                    palette,
+                    &mut self.active_filter,
+                    MediaFilter::Images,
+                    "Images",
+                    "Filter to screenshots",
+                    "Click to display only PNG/JPG image captures.",
+                );
+                filter_chip(
+                    ui,
+                    palette,
+                    &mut self.active_filter,
+                    MediaFilter::Gifs,
+                    "GIFs",
+                    "Filter to animated GIFs",
+                    "Click to display only recorded animated GIF captures.",
+                );
+                filter_chip(
+                    ui,
+                    palette,
+                    &mut self.active_filter,
+                    MediaFilter::Videos,
+                    "Videos",
+                    "Filter to video recordings",
+                    "Click to display only MP4/WebM screen recordings.",
+                );
+                filter_chip(
+                    ui,
+                    palette,
+                    &mut self.active_filter,
+                    MediaFilter::Audio,
+                    "Audio",
+                    "Filter to audio recordings",
+                    "Click to display only audio-only WAV/M4A recordings.",
+                );
+                if with_usage_tip(
+                    icon_text_chevron_button(
+                        ui,
+                        palette,
+                        SidebarIcon::StarFilled,
+                        "Favorites",
+                        None,
+                        self.favorites_only,
+                        26.0,
+                        12,
+                    ),
+                    "Toggle Favorites filter",
+                    "Click to show only items starred as Favorites.",
+                )
+                .clicked()
+                {
+                    self.favorites_only = !self.favorites_only;
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Search:").color(palette.text_secondary));
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Filter by filename or tag...")
+                        .desired_width(185.0),
+                );
+                with_usage_tip(
+                    search_resp,
+                    "Search History by name or tag",
+                    "Type any part of a filename or tag (e.g. 'bug' or '2026-11') to filter immediately.",
+                );
+                if !self.search_query.is_empty()
+                    && with_usage_tip(
+                        ui.add(egui::Button::new("Clear").min_size(Vec2::new(0.0, 26.0))),
+                        "Clear search text",
+                        "Click to reset the search filter box.",
+                    )
+                    .clicked()
+                {
+                    self.search_query.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    let grid_lbl = if self.view_mode == HistoryViewMode::Grid {
+                        "List View"
+                    } else {
+                        "Grid View"
+                    };
+                    let view_btn = egui::Button::new(grid_lbl).min_size(Vec2::new(78.0, 26.0));
+                    if with_usage_tip(
+                        ui.add(view_btn),
+                        "Switch between Grid and List views",
+                        "Click to toggle thumbnail card grid vs compact details rows.",
+                    )
+                    .clicked()
+                    {
+                        self.view_mode = match self.view_mode {
+                            HistoryViewMode::Grid => HistoryViewMode::List,
+                            HistoryViewMode::List => HistoryViewMode::Grid,
+                        };
+                    }
+                    let sort_label = match self.sort_order {
+                        HistorySortOrder::Newest => "Newest",
+                        HistorySortOrder::Oldest => "Oldest",
+                        HistorySortOrder::Largest => "Largest",
+                    };
+                    let sort_resp = egui::ComboBox::from_id_salt("history_sort_combo")
+                        .selected_text(sort_label)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.sort_order,
+                                HistorySortOrder::Newest,
+                                "Newest",
+                            );
+                            ui.selectable_value(
+                                &mut self.sort_order,
+                                HistorySortOrder::Oldest,
+                                "Oldest",
+                            );
+                            ui.selectable_value(
+                                &mut self.sort_order,
+                                HistorySortOrder::Largest,
+                                "Largest",
+                            );
+                        });
+                    with_usage_tip(
+                        sort_resp.response,
+                        "Sort captures",
+                        "Click to order History by Newest first, Oldest first, or Largest file size.",
+                    );
+                    let date_label = match self.date_filter {
+                        DateRangeFilter::AllTime => "All Time",
+                        DateRangeFilter::Today => "Today",
+                        DateRangeFilter::Last7Days => "Last 7 Days",
+                        DateRangeFilter::Last30Days => "Last 30 Days",
+                    };
+                    let date_resp = egui::ComboBox::from_id_salt("history_date_combo")
+                        .selected_text(date_label)
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.date_filter,
+                                DateRangeFilter::AllTime,
+                                "All Time",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_filter,
+                                DateRangeFilter::Today,
+                                "Today",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_filter,
+                                DateRangeFilter::Last7Days,
+                                "Last 7 Days",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_filter,
+                                DateRangeFilter::Last30Days,
+                                "Last 30 Days",
+                            );
+                        });
+                    with_usage_tip(
+                        date_resp.response,
+                        "Filter by capture date",
+                        "Click to narrow History to Today, Last 7 Days, Last 30 Days, or All Time.",
+                    );
+                });
+            },
+        );
+
+        // Batch actions & Tag editor strips
+        if !self.selected_ids.is_empty() {
+            ui.add_space(6.0);
+            let sel_vec: Vec<String> = self.selected_ids.iter().cloned().collect();
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.accent))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} selected", sel_vec.len()))
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        if sel_vec.len() >= 2 {
+                            if with_usage_tip(
+                                ui.button("Combine Vertical"),
+                                "Stitch selected images vertically",
+                                "Click to stack all checked images top-to-bottom into one combined PNG.",
+                            )
+                            .clicked()
+                            {
+                                event = Some(HistoryGridEvent::BatchCombine {
+                                    ids: sel_vec.clone(),
+                                    vertical: true,
+                                });
+                            }
+                            if with_usage_tip(
+                                ui.button("Combine Horizontal"),
+                                "Stitch selected images horizontally",
+                                "Click to join all checked images side-by-side into one wide PNG.",
+                            )
+                            .clicked()
+                            {
+                                event = Some(HistoryGridEvent::BatchCombine {
+                                    ids: sel_vec.clone(),
+                                    vertical: false,
+                                });
+                            }
+                        }
+                        if with_usage_tip(
+                            ui.button(RichText::new("Delete Selected").color(palette.danger)),
+                            "Delete all selected captures",
+                            "Click to permanently remove all checked items and delete their files from disk.",
+                        )
+                        .clicked()
+                        {
+                            event = Some(HistoryGridEvent::BatchDelete(sel_vec.clone()));
+                            self.selected_ids.clear();
+                        }
+                        if with_usage_tip(
+                            ui.button("Clear Selection"),
+                            "Uncheck all selected items",
+                            "Click to deselect every item without deleting anything.",
+                        )
+                        .clicked()
+                        {
+                            self.selected_ids.clear();
+                        }
+                    });
+                });
         }
 
-        // Filter & search bar
-        ui.horizontal(|ui| {
-            filter_chip(ui, palette, &mut self.active_filter, MediaFilter::All, "All");
-            filter_chip(ui, palette, &mut self.active_filter, MediaFilter::Images, "Images");
-            filter_chip(ui, palette, &mut self.active_filter, MediaFilter::Gifs, "GIFs");
-            filter_chip(ui, palette, &mut self.active_filter, MediaFilter::Videos, "Videos");
-            ui.add_space(12.0);
-            ui.label(RichText::new("Search:").color(palette.text_secondary));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Filter by filename...")
-                    .desired_width(220.0),
-            );
-            if !self.search_query.is_empty() && ui.button("Clear").clicked() {
-                self.search_query.clear();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let sort_label = match self.sort_order {
-                    HistorySortOrder::Newest => "Newest first",
-                    HistorySortOrder::Oldest => "Oldest first",
-                    HistorySortOrder::Largest => "Largest file",
-                };
-                egui::ComboBox::from_id_salt("history_sort_combo")
-                    .selected_text(sort_label)
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.sort_order,
-                            HistorySortOrder::Newest,
-                            "Newest first",
+        if let Some((tag_id, mut tag_buf)) = self.editing_tags_for.take() {
+            let mut keep_open = true;
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.accent))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Tags (comma-separated):");
+                        let tag_input = ui.add(egui::TextEdit::singleline(&mut tag_buf).desired_width(260.0));
+                        with_usage_tip(
+                            tag_input,
+                            "Edit item tags",
+                            "Type comma-separated labels (e.g. 'bug, billing, ui') to organize and search later.",
                         );
-                        ui.selectable_value(
-                            &mut self.sort_order,
-                            HistorySortOrder::Oldest,
-                            "Oldest first",
-                        );
-                        ui.selectable_value(
-                            &mut self.sort_order,
-                            HistorySortOrder::Largest,
-                            "Largest file",
-                        );
+                        if with_usage_tip(
+                            ui.button("Save Tags"),
+                            "Apply tags to capture",
+                            "Click to save these comma-separated tags into History.",
+                        )
+                        .clicked()
+                        {
+                            let parsed: Vec<String> = tag_buf
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            event = Some(HistoryGridEvent::UpdateTags {
+                                id: tag_id.clone(),
+                                tags: parsed,
+                            });
+                            keep_open = false;
+                        }
+                        if with_usage_tip(
+                            ui.button("Cancel"),
+                            "Cancel tag editing",
+                            "Click to close the tag editor without saving changes.",
+                        )
+                        .clicked()
+                        {
+                            keep_open = false;
+                        }
                     });
-                ui.label(RichText::new("Sort:").color(palette.text_secondary));
-            });
-        });
+                });
+            if keep_open {
+                self.editing_tags_for = Some((tag_id, tag_buf));
+            }
+        }
         ui.add_space(8.0);
 
+        let now = Utc::now();
         let mut filtered: Vec<HistoryEntry> = history
             .filter(self.active_filter, &self.search_query)
             .into_iter()
+            .filter(|e| !self.favorites_only || e.favorite)
+            .filter(|e| match self.date_filter {
+                DateRangeFilter::AllTime => true,
+                DateRangeFilter::Today => now.signed_duration_since(e.created_at) <= ChronoDuration::hours(24),
+                DateRangeFilter::Last7Days => now.signed_duration_since(e.created_at) <= ChronoDuration::days(7),
+                DateRangeFilter::Last30Days => now.signed_duration_since(e.created_at) <= ChronoDuration::days(30),
+            })
             .cloned()
             .collect();
         match self.sort_order {
@@ -153,7 +446,7 @@ impl HistoryGridState {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
                     ui.label(
-                        RichText::new("No captures yet")
+                        RichText::new("No matching captures")
                             .size(18.0)
                             .strong()
                             .color(palette.text_primary),
@@ -165,7 +458,149 @@ impl HistoryGridState {
                     );
                 });
             });
-            return None;
+            return event;
+        }
+
+        if self.view_mode == HistoryViewMode::List {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for entry in &filtered {
+                        let mut selected = self.selected_ids.contains(&entry.id);
+                        egui::Frame::new()
+                            .fill(palette.card_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.card_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.spacing_mut().interact_size.y = 24.0;
+                                        let chk_resp =
+                                            styled_checkbox(ui, palette, &mut selected, "");
+                                        if with_usage_tip(
+                                            chk_resp,
+                                            "Select item for batch actions",
+                                            "Check two or more items to Combine Images or Delete Selected.",
+                                        )
+                                        .changed()
+                                        {
+                                            if selected {
+                                                self.selected_ids.insert(entry.id.clone());
+                                            } else {
+                                                self.selected_ids.remove(&entry.id);
+                                            }
+                                        }
+                                        let (star_icon, star_tint) = if entry.favorite {
+                                            (SidebarIcon::StarFilled, Some(palette.warning))
+                                        } else {
+                                            (SidebarIcon::StarOutline, Some(palette.text_secondary))
+                                        };
+                                        if with_usage_tip(
+                                            icon_square_button(
+                                                ui,
+                                                palette,
+                                                star_icon,
+                                                Vec2::new(24.0, 22.0),
+                                                egui::Sense::click(),
+                                                false,
+                                                star_tint,
+                                            ),
+                                            "Toggle Favorite star",
+                                            "Click to pin/unpin this item in the Favorites filter.",
+                                        )
+                                        .clicked()
+                                        {
+                                            event = Some(HistoryGridEvent::ToggleFavorite(
+                                                entry.id.clone(),
+                                            ));
+                                        }
+                                        ui.label(
+                                            RichText::new(&entry.file_name)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}×{} · {}",
+                                                entry.media_kind.label(),
+                                                entry.width,
+                                                entry.height,
+                                                entry.formatted_size()
+                                            ))
+                                            .size(12.0)
+                                            .color(palette.text_secondary),
+                                        );
+                                        if !entry.tags.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("[{}]", entry.tags.join(", ")))
+                                                    .size(11.5)
+                                                    .color(palette.accent),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if with_usage_tip(
+                                                    ui.add(
+                                                        egui::Button::new("View")
+                                                            .min_size(Vec2::new(54.0, 24.0)),
+                                                    ),
+                                                    "Open in Media Viewer",
+                                                    "Click to inspect image or replay GIF/video/audio.",
+                                                )
+                                                .clicked()
+                                                {
+                                                    event = Some(HistoryGridEvent::OpenViewer(
+                                                        entry.id.clone(),
+                                                    ));
+                                                }
+                                                if entry.media_kind == MediaKind::Image
+                                                    && with_usage_tip(
+                                                        ui.add(
+                                                            egui::Button::new("Edit")
+                                                                .min_size(Vec2::new(54.0, 24.0)),
+                                                        ),
+                                                        "Open in Image Editor",
+                                                        "Click to annotate, crop, blur, or add effects to this screenshot.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    event = Some(HistoryGridEvent::OpenEditor(
+                                                        entry.id.clone(),
+                                                    ));
+                                                }
+                                                let drag_resp = with_usage_tip(
+                                                    icon_square_button(
+                                                        ui,
+                                                        palette,
+                                                        SidebarIcon::DragOut,
+                                                        Vec2::new(26.0, 24.0),
+                                                        egui::Sense::drag(),
+                                                        false,
+                                                        None,
+                                                    ),
+                                                    "Drag capture to another app",
+                                                    "Click and drag onto Explorer, Teams, Slack, or a browser to drop this file.",
+                                                );
+                                                if drag_resp.drag_started() {
+                                                    event = Some(HistoryGridEvent::DragOutFile(
+                                                        entry.file_path.clone(),
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            return event;
         }
 
         let avail_w = ui.available_width().max(260.0);
@@ -178,6 +613,8 @@ impl HistoryGridState {
         let thumb_h = (card_w * 0.62).clamp(150.0, 210.0);
 
         let show_type_badge = self.active_filter == MediaFilter::All;
+        let mut toggle_sel_id: Option<String> = None;
+        let mut open_tag_editor: Option<(String, String)> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -187,6 +624,7 @@ impl HistoryGridState {
                         ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
                         for entry in row {
                             let (tex, is_loading) = self.ensure_thumbnail_texture(ctx, entry);
+                            let is_sel = self.selected_ids.contains(&entry.id);
                             if let Some(ev) = render_card(
                                 ui,
                                 palette,
@@ -196,6 +634,9 @@ impl HistoryGridState {
                                 card_w,
                                 thumb_h,
                                 show_type_badge,
+                                is_sel,
+                                &mut toggle_sel_id,
+                                &mut open_tag_editor,
                             ) {
                                 event = Some(ev);
                             }
@@ -204,6 +645,19 @@ impl HistoryGridState {
                     ui.add_space(spacing);
                 }
             });
+
+        if let Some(id) = toggle_sel_id {
+            if !self.selected_ids.remove(&id) {
+                self.selected_ids.insert(id);
+            }
+        }
+        if let Some(pair) = open_tag_editor {
+            self.editing_tags_for = Some(pair);
+        }
+
+        if !self.pending_thumbnails.is_empty() {
+            ctx.request_repaint();
+        }
 
         event
     }
@@ -225,7 +679,9 @@ impl HistoryGridState {
             .as_ref()
             .filter(|p| p.exists())
             .or_else(|| {
-                if entry.media_kind != MediaKind::Video && entry.file_path.exists() {
+                if !matches!(entry.media_kind, MediaKind::Video | MediaKind::Audio)
+                    && entry.file_path.exists()
+                {
                     Some(&entry.file_path)
                 } else {
                     None
@@ -276,6 +732,8 @@ fn filter_chip(
     current: &mut MediaFilter,
     target: MediaFilter,
     label: &str,
+    tip_summary: &str,
+    tip_usage: &str,
 ) {
     let active = *current == target;
     let fill = if active {
@@ -291,8 +749,9 @@ fn filter_chip(
     let btn = egui::Button::new(RichText::new(label).color(fg).size(12.5))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, if active { palette.accent } else { palette.card_border }))
-        .corner_radius(CornerRadius::same(12));
-    if ui.add(btn).clicked() {
+        .corner_radius(CornerRadius::same(12))
+        .min_size(Vec2::new(0.0, 26.0));
+    if with_usage_tip(ui.add(btn), tip_summary, tip_usage).clicked() {
         *current = target;
     }
 }
@@ -306,34 +765,110 @@ fn render_card(
     card_w: f32,
     thumb_h: f32,
     show_type_badge: bool,
+    is_selected: bool,
+    toggle_sel_id: &mut Option<String>,
+    open_tag_editor: &mut Option<(String, String)>,
 ) -> Option<HistoryGridEvent> {
     let mut event: Option<HistoryGridEvent> = None;
 
     let frame = egui::Frame::new()
         .fill(palette.card_bg)
-        .stroke(Stroke::new(1.0_f32, palette.card_border))
+        .stroke(Stroke::new(
+            if is_selected { 1.8_f32 } else { 1.0_f32 },
+            if is_selected {
+                palette.accent
+            } else {
+                palette.card_border
+            },
+        ))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(0));
 
     let resp = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(card_w);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Compact header bar with filename
+            // Balanced card header with padded checkbox, truncated filename, star button, and Drag-Out icon button
             egui::Frame::new()
                 .fill(palette.card_header_bg)
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.set_width(card_w - 16.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(truncate_name(&entry.file_name, 30))
-                                .size(12.0)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                    });
+                    let inner_w = (card_w - 20.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().interact_size.y = 22.0;
+                            let mut chk = is_selected;
+                            if with_usage_tip(
+                                styled_checkbox(ui, palette, &mut chk, ""),
+                                "Select item for batch actions",
+                                "Check multiple captures to Combine Images or Delete Selected.",
+                            )
+                            .changed()
+                            {
+                                *toggle_sel_id = Some(entry.id.clone());
+                            }
+                            let label_w = (inner_w - 17.0 - 8.0 - 54.0 - 12.0).max(60.0);
+                            ui.add_sized(
+                                Vec2::new(label_w, 22.0),
+                                egui::Label::new(
+                                    RichText::new(&entry.file_name)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let drag_btn = with_usage_tip(
+                                    icon_square_button(
+                                        ui,
+                                        palette,
+                                        SidebarIcon::DragOut,
+                                        Vec2::new(24.0, 22.0),
+                                        egui::Sense::drag(),
+                                        false,
+                                        None,
+                                    ),
+                                    "Drag capture out to another app",
+                                    "Click and drag onto Explorer, Teams, Slack, or a browser to drop this file.",
+                                );
+                                if drag_btn.drag_started() {
+                                    event = Some(HistoryGridEvent::DragOutFile(
+                                        entry.file_path.clone(),
+                                    ));
+                                }
+                                let (star_icon, star_tint) = if entry.favorite {
+                                    (SidebarIcon::StarFilled, Some(palette.warning))
+                                } else {
+                                    (SidebarIcon::StarOutline, Some(palette.text_secondary))
+                                };
+                                if with_usage_tip(
+                                    icon_square_button(
+                                        ui,
+                                        palette,
+                                        star_icon,
+                                        Vec2::new(24.0, 22.0),
+                                        egui::Sense::click(),
+                                        false,
+                                        star_tint,
+                                    ),
+                                    "Toggle Favorite star",
+                                    "Click to mark or unmark this capture as a Favorite.",
+                                )
+                                .clicked()
+                                {
+                                    event = Some(HistoryGridEvent::ToggleFavorite(
+                                        entry.id.clone(),
+                                    ));
+                                }
+                            });
+                        },
+                    );
                 });
 
             // Thumbnail preview area
@@ -381,6 +916,7 @@ fn render_card(
                             MediaKind::Image => palette.accent,
                             MediaKind::Gif => palette.warning,
                             MediaKind::Video => palette.danger,
+                            MediaKind::Audio => palette.success,
                         };
                         let badge_rect = egui::Rect::from_min_size(
                             egui::pos2(right_edge - type_w, thumb_rect.max.y - 24.0),
@@ -419,10 +955,21 @@ fn render_card(
             }
 
             if texture.is_none() && is_loading {
-                let spinner_rect = egui::Rect::from_center_size(thumb_rect.center(), Vec2::splat(28.0));
+                let center = thumb_rect.center();
+                let spinner_rect = egui::Rect::from_center_size(
+                    egui::pos2(center.x, center.y - 10.0),
+                    Vec2::splat(28.0),
+                );
                 ui.put(
                     spinner_rect,
                     egui::Spinner::new().size(28.0).color(palette.accent),
+                );
+                ui.painter().text(
+                    egui::pos2(center.x, center.y + 16.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Loading...",
+                    egui::FontId::proportional(11.5),
+                    palette.text_secondary,
                 );
             }
 
@@ -476,33 +1023,45 @@ fn render_card(
                                     .min_size(Vec2::new(0.0, 22.0))
                                 };
 
-                                if ui.add(glass_btn("Del")).on_hover_text("Delete").clicked() {
+                                if with_usage_tip(
+                                    ui.add(glass_btn("Del")),
+                                    "Delete capture",
+                                    "Click to remove from History and delete the file from disk.",
+                                )
+                                .clicked()
+                                {
                                     event = Some(HistoryGridEvent::DeleteItem {
                                         id: entry.id.clone(),
                                         delete_file: true,
                                     });
                                 }
                                 if entry.media_kind == MediaKind::Image
-                                    && ui
-                                        .add(glass_btn("OCR"))
-                                        .on_hover_text("Extract text via OCR")
-                                        .clicked()
+                                    && with_usage_tip(
+                                        ui.add(glass_btn("OCR")),
+                                        "Recognize text (OCR)",
+                                        "Click to extract readable text from this image using Windows OCR.",
+                                    )
+                                    .clicked()
                                 {
                                     event = Some(HistoryGridEvent::OcrItem(entry.id.clone()));
                                 }
                                 if entry.media_kind == MediaKind::Image
-                                    && ui
-                                        .add(glass_btn("Copy"))
-                                        .on_hover_text("Copy image to clipboard")
-                                        .clicked()
+                                    && with_usage_tip(
+                                        ui.add(glass_btn("Copy")),
+                                        "Copy image to clipboard",
+                                        "Click to place this image on your clipboard for pasting.",
+                                    )
+                                    .clicked()
                                 {
                                     event = Some(HistoryGridEvent::CopyImage(entry.id.clone()));
                                 }
                                 if entry.media_kind == MediaKind::Image
-                                    && ui
-                                        .add(glass_btn("Edit"))
-                                        .on_hover_text("Open in Image Editor")
-                                        .clicked()
+                                    && with_usage_tip(
+                                        ui.add(glass_btn("Edit")),
+                                        "Open in Image Editor",
+                                        "Click to annotate, crop, blur, or add effects.",
+                                    )
+                                    .clicked()
                                 {
                                     event = Some(HistoryGridEvent::OpenEditor(entry.id.clone()));
                                 }
@@ -511,7 +1070,13 @@ fn render_card(
                                 } else {
                                     "Play"
                                 };
-                                if ui.add(glass_btn(view_label)).clicked() {
+                                if with_usage_tip(
+                                    ui.add(glass_btn(view_label)),
+                                    "Open in Media Viewer",
+                                    "Click (or click anywhere on the thumbnail) to view or replay.",
+                                )
+                                .clicked()
+                                {
                                     event = Some(HistoryGridEvent::OpenViewer(entry.id.clone()));
                                 }
                             });
@@ -520,40 +1085,154 @@ fn render_card(
                 );
             }
 
+            let thumb_resp = with_usage_tip(
+                thumb_resp,
+                "Capture thumbnail",
+                "Click to open/replay in Viewer; right-click for Pin, OCR, Tags, Upload, Copy, or Delete.",
+            );
             if (thumb_resp.clicked() || thumb_resp.double_clicked()) && !pointer_in_overlay {
                 event = Some(HistoryGridEvent::OpenViewer(entry.id.clone()));
             }
 
             thumb_resp.context_menu(|ui| {
                 ui.set_min_width(190.0);
-                if ui.button("View / Replay").clicked() {
+                if with_usage_tip(
+                    ui.button("View / Replay"),
+                    "Open in Media Viewer",
+                    "Click to view full resolution or play GIF/video/audio.",
+                )
+                .clicked()
+                {
                     event = Some(HistoryGridEvent::OpenViewer(entry.id.clone()));
                     ui.close_menu();
                 }
-                if entry.media_kind == MediaKind::Image && ui.button("Edit Image").clicked() {
+                if entry.media_kind == MediaKind::Image
+                    && with_usage_tip(
+                        ui.button("Edit Image"),
+                        "Open in Image Editor",
+                        "Click to draw annotations, crop, blur, or add canvas effects.",
+                    )
+                    .clicked()
+                {
                     event = Some(HistoryGridEvent::OpenEditor(entry.id.clone()));
                     ui.close_menu();
                 }
-                if entry.media_kind == MediaKind::Image && ui.button("OCR Text").clicked() {
+                if entry.media_kind == MediaKind::Image
+                    && with_usage_tip(
+                        ui.button("Pin to Screen"),
+                        "Pin floating reference window",
+                        "Click to float this screenshot always-on-top over any app.",
+                    )
+                    .clicked()
+                {
+                    event = Some(HistoryGridEvent::PinImage(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if entry.media_kind == MediaKind::Image
+                    && with_usage_tip(
+                        ui.button("Decode QR Code"),
+                        "Scan QR code in image",
+                        "Click to extract URL or text from a QR code inside this image.",
+                    )
+                    .clicked()
+                {
+                    event = Some(HistoryGridEvent::DecodeQr(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if with_usage_tip(
+                    ui.button(if entry.favorite {
+                        "Remove Favorite ★"
+                    } else {
+                        "Add to Favorites ★"
+                    }),
+                    "Toggle Favorite status",
+                    "Click to include or remove this item from ★ Favorites.",
+                )
+                .clicked()
+                {
+                    event = Some(HistoryGridEvent::ToggleFavorite(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if with_usage_tip(
+                    ui.button("Edit Tags..."),
+                    "Edit searchable tags",
+                    "Click to add comma-separated tags for filtering this capture.",
+                )
+                .clicked()
+                {
+                    *open_tag_editor = Some((entry.id.clone(), entry.tags.join(", ")));
+                    ui.close_menu();
+                }
+                if entry.media_kind == MediaKind::Image
+                    && with_usage_tip(
+                        ui.button("OCR Text"),
+                        "Extract text via OCR",
+                        "Click to recognize text in this image using Windows OCR.",
+                    )
+                    .clicked()
+                {
                     event = Some(HistoryGridEvent::OcrItem(entry.id.clone()));
                     ui.close_menu();
                 }
-                if entry.media_kind == MediaKind::Image && ui.button("Copy Image").clicked() {
+                if entry.media_kind == MediaKind::Image
+                    && with_usage_tip(
+                        ui.button("Copy Image"),
+                        "Copy image to clipboard",
+                        "Click to copy image pixels for pasting anywhere.",
+                    )
+                    .clicked()
+                {
                     event = Some(HistoryGridEvent::CopyImage(entry.id.clone()));
                     ui.close_menu();
                 }
-                if ui.button("Copy File Path").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy File Path"),
+                    "Copy full file path",
+                    "Click to copy the Windows path on disk to your clipboard.",
+                )
+                .clicked()
+                {
                     event = Some(HistoryGridEvent::CopyPath(entry.id.clone()));
                     ui.close_menu();
                 }
-                if ui.button("Open Containing Folder").clicked() {
+                if with_usage_tip(
+                    ui.button("Upload to Cloud / Custom..."),
+                    "Upload file now",
+                    "Click to send this capture via your configured uploader in Settings.",
+                )
+                .clicked()
+                {
+                    event = Some(HistoryGridEvent::UploadEntry(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if entry.uploaded_url.is_some()
+                    && with_usage_tip(
+                        ui.button("Copy Uploaded URL"),
+                        "Copy public link",
+                        "Click to copy the previously uploaded URL to your clipboard.",
+                    )
+                    .clicked()
+                {
+                    event = Some(HistoryGridEvent::CopyUploadedUrl(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if with_usage_tip(
+                    ui.button("Open Containing Folder"),
+                    "Reveal in Windows Explorer",
+                    "Click to open the folder containing this capture file.",
+                )
+                .clicked()
+                {
                     event = Some(HistoryGridEvent::RevealInExplorer(entry.id.clone()));
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui
-                    .button(RichText::new("Delete (Remove + Delete File)").color(palette.danger))
-                    .clicked()
+                if with_usage_tip(
+                    ui.button(RichText::new("Delete (Remove + Delete File)").color(palette.danger)),
+                    "Delete capture permanently",
+                    "Click to remove from History and delete the file from disk.",
+                )
+                .clicked()
                 {
                     event = Some(HistoryGridEvent::DeleteItem {
                         id: entry.id.clone(),
@@ -575,15 +1254,4 @@ fn render_card(
     }
 
     event
-}
-
-fn truncate_name(name: &str, max_chars: usize) -> String {
-    let count = name.chars().count();
-    if count <= max_chars {
-        name.to_string()
-    } else {
-        let mut s: String = name.chars().take(max_chars.saturating_sub(3)).collect();
-        s.push_str("...");
-        s
-    }
 }

@@ -11,5 +11,7 @@ pub mod mcp;
 pub mod ocr;
 pub mod playback;
 pub mod recording;
+pub mod tools;
 pub mod tray;
 pub mod ui;
+pub mod uploader;

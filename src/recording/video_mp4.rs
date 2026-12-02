@@ -3,7 +3,11 @@ use crate::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, CHUNK_SAMPLES_20MS,
 };
 use crate::capture::{generate_thumbnail, get_cursor_screen_pos, CaptureRect, GdiRegionCapturer};
-use crate::config::{AppSettings, VideoSettings};
+use crate::config::{AppSettings, VideoCodec, VideoContainer, VideoSettings};
+use crate::recording::overlays::{
+    paint_webcam_pip_on_bgra_bottom_up, InputOverlayTracker, LiveDrawingStroke,
+};
+use crate::recording::webcam::WebcamCapturer;
 use crate::recording::{CompletedRecording, RecordingMode, RecordingState};
 use crossbeam_channel::Receiver;
 use image::{ImageBuffer, Rgba};
@@ -27,13 +31,15 @@ use windows::Win32::Media::MediaFoundation::{
 };
 
 const HNS_PER_SEC: i64 = 10_000_000;
+const MF_VIDEO_FORMAT_HEVC: GUID = GUID::from_u128(0x43564548_0000_0010_8000_00aa00389b71);
+const MF_VIDEO_FORMAT_VP90: GUID = GUID::from_u128(0x30395056_0000_0010_8000_00aa00389b71);
 
 /// Packs two 32-bit values into a Media Foundation `UINT64` attribute (e.g. frame size or rate).
 fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
-/// Windows Media Foundation `IMFSinkWriter` wrapper encoding H.264 video + AAC audio into MP4.
+/// Windows Media Foundation `IMFSinkWriter` wrapper encoding H.264/HEVC/VP9 video + AAC audio.
 pub struct Mp4SinkWriter {
     writer: IMFSinkWriter,
     video_stream_index: u32,
@@ -52,6 +58,30 @@ impl Mp4SinkWriter {
         bitrate_kbps: u32,
         with_audio: bool,
     ) -> Result<Self, String> {
+        Self::create_with_codec(
+            output_path,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            with_audio,
+            VideoContainer::Mp4,
+            VideoCodec::H264,
+        )
+    }
+
+    /// Creates a sink writer with explicit container (`Mp4`/`Webm`) and codec (`H264`/`Hevc`/`Vp9`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_codec(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        with_audio: bool,
+        container: VideoContainer,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
         ensure_com_initialized()?;
         let even_w = (width.max(2) / 2) * 2;
         let even_h = (height.max(2) / 2) * 2;
@@ -64,7 +94,16 @@ impl Mp4SinkWriter {
         }
 
         let init_result = unsafe {
-            Self::init_writer(output_path, even_w, even_h, clamped_fps, bitrate_bps, with_audio)
+            Self::init_writer(
+                output_path,
+                even_w,
+                even_h,
+                clamped_fps,
+                bitrate_bps,
+                with_audio,
+                container,
+                codec,
+            )
         };
         match init_result {
             Ok((writer, video_stream_index, audio_stream_index)) => Ok(Self {
@@ -83,6 +122,7 @@ impl Mp4SinkWriter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn init_writer(
         output_path: &Path,
         width: u32,
@@ -90,6 +130,8 @@ impl Mp4SinkWriter {
         fps: u32,
         bitrate_bps: u32,
         with_audio: bool,
+        container: VideoContainer,
+        codec: VideoCodec,
     ) -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
         if let Some(parent) = output_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -100,16 +142,30 @@ impl Mp4SinkWriter {
         let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
         // Disable hardware MFT transforms so software H.264/AAC encoders work reliably across GPUs and VMs.
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
-        let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+        if container == VideoContainer::Mp4 {
+            let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+        }
 
         let wide_path = HSTRING::from(output_path.as_os_str());
-        let writer = MFCreateSinkWriterFromURL(&wide_path, None, Some(&attrs))
-            .map_err(|err| format!("MFCreateSinkWriterFromURL failed: {err}"))?;
+        let writer = MFCreateSinkWriterFromURL(&wide_path, None, Some(&attrs)).map_err(|err| {
+            format!(
+                "MFCreateSinkWriterFromURL ({}) failed: {err}. If WebM/VP9 is selected and not installed on Windows, switch container to MP4.",
+                container.label()
+            )
+        })?;
 
-        let video_out = create_video_type(&MFVideoFormat_H264, width, height, fps, Some(bitrate_bps))?;
-        let video_stream_index = writer
-            .AddStream(&video_out)
-            .map_err(|err| format!("AddStream(H.264) failed: {err}"))?;
+        let subtype = match (container, codec) {
+            (VideoContainer::Webm, _) | (_, VideoCodec::Vp9) => MF_VIDEO_FORMAT_VP90,
+            (_, VideoCodec::Hevc) => MF_VIDEO_FORMAT_HEVC,
+            (_, VideoCodec::H264) => MFVideoFormat_H264,
+        };
+        let video_out = create_video_type(&subtype, width, height, fps, Some(bitrate_bps))?;
+        let video_stream_index = writer.AddStream(&video_out).map_err(|err| {
+            format!(
+                "AddStream({}) failed: {err}. Install Windows HEVC/VP9 extension or use H.264.",
+                codec.label()
+            )
+        })?;
 
         let video_in = create_video_type(&MFVideoFormat_RGB32, width, height, fps, None)?;
         writer
@@ -369,6 +425,9 @@ pub struct VideoThreadState {
     pub mic_available: Arc<AtomicBool>,
     pub desktop_wave: Arc<Mutex<[f32; 16]>>,
     pub mic_wave: Arc<Mutex<[f32; 16]>>,
+    pub live_strokes: Arc<Mutex<Vec<LiveDrawingStroke>>>,
+    pub highlight_clicks: Arc<AtomicBool>,
+    pub show_keystrokes: Arc<AtomicBool>,
     pub audio_cmd_rx: Receiver<AudioControlCmd>,
 }
 
@@ -382,6 +441,18 @@ fn record_video_loop(
 ) -> Result<CompletedRecording, String> {
     let even_rect = rect.clamp_to_even();
     let mut capturer = GdiRegionCapturer::new(even_rect)?;
+    let mut input_tracker = InputOverlayTracker::new();
+    let webcam_capturer = if video_settings.webcam_pip_enabled {
+        match WebcamCapturer::start(video_settings.webcam_device_index) {
+            Ok(cam) => Some(cam),
+            Err(err) => {
+                log::warn!("Webcam PiP unavailable, continuing without webcam: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut audio_mixer = AudioCaptureMixer::start_monitored(
         video_settings.desktop_audio_device.as_deref(),
@@ -402,20 +473,24 @@ fn record_video_loop(
     let with_audio = true;
     let fps = video_settings.fps.clamp(5, 60);
     log::info!(
-        "Starting MP4 recording: {}x{} @ {}fps, desktop_avail={}, mic_avail={}",
+        "Starting {} recording ({}): {}x{} @ {}fps, desktop_avail={}, mic_avail={}",
+        video_settings.container.label(),
+        video_settings.codec.label(),
         even_rect.width,
         even_rect.height,
         fps,
         audio_mixer.has_desktop(),
         audio_mixer.has_microphone()
     );
-    let writer = Mp4SinkWriter::create(
+    let writer = Mp4SinkWriter::create_with_codec(
         &output_path,
         even_rect.width,
         even_rect.height,
         fps,
         video_settings.bitrate_kbps,
         with_audio,
+        video_settings.container,
+        video_settings.codec,
     )?;
 
     let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
@@ -497,10 +572,38 @@ fn record_video_loop(
         }
 
         if active_elapsed >= next_video_at {
+            input_tracker.poll();
             let ts_hns = (next_video_at.as_nanos() / 100) as i64;
             let bgra = capturer.capture_bgra_bottom_up()?;
             last_bgra.clear();
             last_bgra.extend_from_slice(bgra);
+            let show_clicks = state.highlight_clicks.load(Ordering::Relaxed);
+            let show_keys = state.show_keystrokes.load(Ordering::Relaxed);
+            let strokes_snapshot = state
+                .live_strokes
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if show_clicks || show_keys || !strokes_snapshot.is_empty() {
+                input_tracker.paint_on_bgra_bottom_up(
+                    &mut last_bgra,
+                    even_rect,
+                    show_clicks,
+                    show_keys,
+                    &strokes_snapshot,
+                );
+            }
+            if let Some(ref cam) = webcam_capturer {
+                if let Some(cam_img) = cam.latest_frame() {
+                    paint_webcam_pip_on_bgra_bottom_up(
+                        &mut last_bgra,
+                        even_rect,
+                        &cam_img,
+                        video_settings.webcam_corner,
+                        video_settings.webcam_width_px,
+                    );
+                }
+            }
             if video_settings.show_cursor {
                 paint_cursor_on_bgra_bottom_up(&mut last_bgra, even_rect);
             }
@@ -545,6 +648,7 @@ fn record_video_loop(
         audio_chunks_written,
         output_path.display()
     );
+    drop(webcam_capturer);
     audio_mixer.stop();
     writer.finalize()?;
 
@@ -670,6 +774,9 @@ pub fn build_video_thread_state(
         mic_available: Arc::clone(&shared.mic_available),
         desktop_wave: Arc::clone(&shared.desktop_wave),
         mic_wave: Arc::clone(&shared.mic_wave),
+        live_strokes: Arc::clone(&shared.live_strokes),
+        highlight_clicks: Arc::clone(&shared.highlight_clicks),
+        show_keystrokes: Arc::clone(&shared.show_keystrokes),
         audio_cmd_rx,
     })
 }

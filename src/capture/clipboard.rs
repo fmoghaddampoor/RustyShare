@@ -16,6 +16,17 @@ pub fn copy_image_to_clipboard(image: &RgbaImage) -> Result<(), String> {
         .map_err(|err| format!("Failed to copy image to clipboard: {err}"))
 }
 
+/// Reads an `RgbaImage` currently stored on the Windows clipboard, if any.
+pub fn read_image_from_clipboard() -> Result<RgbaImage, String> {
+    let mut clipboard =
+        Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+    let img = clipboard
+        .get_image()
+        .map_err(|err| format!("No image on clipboard: {err}"))?;
+    RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+        .ok_or_else(|| "Clipboard image dimensions did not match pixel buffer".to_string())
+}
+
 /// Copies a plain text string onto the Windows clipboard.
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let mut clipboard =

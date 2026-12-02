@@ -1,8 +1,8 @@
+use crate::capture::save_image_to_file;
 use crate::config::ImageFormatSetting;
 use crate::editor::model::Annotation;
-use crate::capture::save_image_to_file;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use image::{Rgba, RgbaImage};
+use image::{imageops, Rgba, RgbaImage};
 use std::path::Path;
 use std::sync::OnceLock;
 use tiny_skia::{
@@ -54,6 +54,47 @@ pub fn rasterize_annotations(base_image: &RgbaImage, annotations: &[Annotation])
                 block_size,
             } => {
                 apply_pixelate(&mut output, *x, *y, *width, *height, *block_size);
+            }
+            Annotation::Spotlight {
+                x,
+                y,
+                width,
+                height,
+                dim_alpha,
+            } => {
+                apply_spotlight(&mut output, *x, *y, *width, *height, *dim_alpha);
+            }
+            Annotation::Magnifier { x, y, radius, zoom } => {
+                apply_magnifier(&mut output, *x, *y, *radius, *zoom);
+            }
+            Annotation::SmartEraser {
+                x,
+                y,
+                width,
+                height,
+                fill_color,
+            } => {
+                apply_smart_eraser(&mut output, *x, *y, *width, *height, *fill_color);
+            }
+            Annotation::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                image_width,
+                image_height,
+                rgba_pixels,
+            } => {
+                apply_image_overlay(
+                    &mut output,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    *image_width,
+                    *image_height,
+                    rgba_pixels,
+                );
             }
             _ => {
                 rasterize_vector_or_text(&mut output, annotation);
@@ -200,6 +241,136 @@ pub fn apply_pixelate(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, block
     }
 }
 
+/// Computes a blurred sub-image patch for live UI preview at `(x, y, w, h)`.
+pub fn blur_region_patch(base: &RgbaImage, x: f32, y: f32, w: f32, h: f32, radius: u32) -> Option<RgbaImage> {
+    let (x0, y0, x1, y1) = clamp_region(base.width(), base.height(), x, y, w, h)?;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let mut patch = imageops::crop_imm(base, x0, y0, rw, rh).to_image();
+    apply_box_blur(&mut patch, 0.0, 0.0, rw as f32, rh as f32, radius);
+    Some(patch)
+}
+
+/// Computes a pixelated sub-image patch for live UI preview at `(x, y, w, h)`.
+pub fn pixelate_region_patch(
+    base: &RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    block_size: u32,
+) -> Option<RgbaImage> {
+    let (x0, y0, x1, y1) = clamp_region(base.width(), base.height(), x, y, w, h)?;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let mut patch = imageops::crop_imm(base, x0, y0, rw, rh).to_image();
+    apply_pixelate(&mut patch, 0.0, 0.0, rw as f32, rh as f32, block_size);
+    Some(patch)
+}
+
+/// Computes a circular magnified patch around `(cx, cy)` for live UI preview and final flattening.
+pub fn magnify_circle_patch(base: &RgbaImage, cx: f32, cy: f32, radius: f32, zoom: f32) -> RgbaImage {
+    let r = radius.max(12.0).round() as i32;
+    let dim = (r * 2 + 1) as u32;
+    let mut out = RgbaImage::new(dim, dim);
+    let z = zoom.max(1.25);
+    let iw = base.width().max(1) as i32;
+    let ih = base.height().max(1) as i32;
+
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            if dist <= r as f32 {
+                let ox = (dx + r) as u32;
+                let oy = (dy + r) as u32;
+                if dist >= r as f32 - 2.2 {
+                    out.put_pixel(ox, oy, Rgba([255, 255, 255, 245]));
+                } else {
+                    let sx = (cx + dx as f32 / z).round().clamp(0.0, (iw - 1) as f32) as u32;
+                    let sy = (cy + dy as f32 / z).round().clamp(0.0, (ih - 1) as f32) as u32;
+                    let mut px = base.get_pixel(sx, sy).0;
+                    px[3] = 255;
+                    out.put_pixel(ox, oy, Rgba(px));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Dims everything outside the spotlight rectangle `(x, y, w, h)`.
+pub fn apply_spotlight(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, dim_alpha: u8) {
+    let Some((x0, y0, x1, y1)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
+        return;
+    };
+    let factor = 1.0 - (dim_alpha as f32 / 255.0).clamp(0.0, 0.92);
+    for py in 0..img.height() {
+        for px in 0..img.width() {
+            if px < x0 || px >= x1 || py < y0 || py >= y1 {
+                let p = img.get_pixel_mut(px, py);
+                p.0[0] = (p.0[0] as f32 * factor).round() as u8;
+                p.0[1] = (p.0[1] as f32 * factor).round() as u8;
+                p.0[2] = (p.0[2] as f32 * factor).round() as u8;
+            }
+        }
+    }
+}
+
+/// Renders a circular magnifier lens centered at `(cx, cy)`.
+pub fn apply_magnifier(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, zoom: f32) {
+    let patch = magnify_circle_patch(img, cx, cy, radius, zoom);
+    let r = (patch.width() as i32) / 2;
+    let start_x = cx.round() as i32 - r;
+    let start_y = cy.round() as i32 - r;
+    for py in 0..patch.height() {
+        for px in 0..patch.width() {
+            let p = patch.get_pixel(px, py).0;
+            if p[3] == 0 {
+                continue;
+            }
+            let dx = start_x + px as i32;
+            let dy = start_y + py as i32;
+            if dx >= 0 && dy >= 0 && (dx as u32) < img.width() && (dy as u32) < img.height() {
+                img.put_pixel(dx as u32, dy as u32, Rgba(p));
+            }
+        }
+    }
+}
+
+/// Fills a rectangular smart-eraser patch using the sampled background color.
+pub fn apply_smart_eraser(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, fill_color: [u8; 4]) {
+    let Some((x0, y0, x1, y1)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
+        return;
+    };
+    for py in y0..y1 {
+        for px in x0..x1 {
+            img.put_pixel(px, py, Rgba(fill_color));
+        }
+    }
+}
+
+/// Scales and alpha-blends an embedded overlay image onto `img`.
+pub fn apply_image_overlay(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    src_w: u32,
+    src_h: u32,
+    rgba_pixels: &[u8],
+) {
+    let Some(src_img) = RgbaImage::from_raw(src_w.max(1), src_h.max(1), rgba_pixels.to_vec()) else {
+        return;
+    };
+    let rx = x.min(x + w).round() as i32;
+    let ry = y.min(y + h).round() as i32;
+    let rw = w.abs().round().max(1.0) as u32;
+    let rh = h.abs().round().max(1.0) as u32;
+    let scaled = imageops::resize(&src_img, rw, rh, imageops::FilterType::Lanczos3);
+    imageops::overlay(img, &scaled, rx as i64, ry as i64);
+}
+
 fn to_skia_color(rgba: [u8; 4]) -> Color {
     Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
 }
@@ -313,7 +484,7 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
             let ux = dx / len;
             let uy = dy / len;
-            let head_len = (stroke_width * 4.6).clamp(14.0, len * 0.55);
+            let head_len = (stroke_width * 4.6).max(14.0).min(len * 0.55).max(1.0);
             let head_half_w = head_len * 0.42;
             let notch_len = head_len * 0.76;
             let shaft_end_x = *x2 - ux * notch_len;
@@ -448,7 +619,12 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
             }
             deferred_text = Some((*x, *y, number.to_string(), *text_color, *radius * 1.15, true));
         }
-        Annotation::Blur { .. } | Annotation::Pixelate { .. } => {}
+        Annotation::Blur { .. }
+        | Annotation::Pixelate { .. }
+        | Annotation::Spotlight { .. }
+        | Annotation::Magnifier { .. }
+        | Annotation::SmartEraser { .. }
+        | Annotation::ImageOverlay { .. } => {}
     }
 
     // Un-premultiply back into img
@@ -504,7 +680,7 @@ fn stroke_polyline(pixmap: &mut Pixmap, points: &[[f32; 2]], color: [u8; 4], str
     }
 }
 
-fn draw_text_onto_rgba(
+pub fn draw_text_onto_rgba(
     img: &mut RgbaImage,
     x: f32,
     y: f32,

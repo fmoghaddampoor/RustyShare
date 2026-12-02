@@ -1,4 +1,6 @@
 param(
+    [ValidateSet("patch", "minor", "major", "none")]
+    [string]$Bump = "patch",
     [switch]$SkipBuild,
     [int]$KeepCount = 5,
     [string]$PublishRoot = (Join-Path $PSScriptRoot "publish")
@@ -16,9 +18,39 @@ if (-not (Test-Path $cargoTomlPath)) {
     throw "Cargo.toml not found at $cargoTomlPath"
 }
 
-$cargoContent = Get-Content -Path $cargoTomlPath -Raw
-$versionMatch = [regex]::Match($cargoContent, '(?m)^version\s*=\s*"([^"]+)"')
-$version = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { "0.1.0" }
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$cargoContent = [System.IO.File]::ReadAllText($cargoTomlPath, $utf8NoBom)
+$versionMatch = [regex]::Match($cargoContent, '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
+if (-not $versionMatch.Success) {
+    throw "Cargo.toml must declare a X.Y.Z semver version"
+}
+
+[int]$major = $versionMatch.Groups[1].Value
+[int]$minor = $versionMatch.Groups[2].Value
+[int]$patch = $versionMatch.Groups[3].Value
+$oldVersion = "$major.$minor.$patch"
+
+if (-not (Test-Path $PublishRoot)) {
+    New-Item -ItemType Directory -Path $PublishRoot -Force | Out-Null
+}
+
+if ($Bump -ne "none") {
+    switch ($Bump) {
+        "patch" { $patch++ }
+        "minor" { $minor++; $patch = 0 }
+        "major" { $major++; $minor = 0; $patch = 0 }
+    }
+    while (Test-Path (Join-Path $PublishRoot "RustyShare_v$major.$minor.$patch")) {
+        $patch++
+    }
+    $version = "$major.$minor.$patch"
+    $pkgRegex = New-Object System.Text.RegularExpressions.Regex('(?m)^version\s*=\s*"\d+\.\d+\.\d+"')
+    $updatedCargo = $pkgRegex.Replace($cargoContent, "version = `"$version`"", 1).TrimEnd("`r", "`n")
+    [System.IO.File]::WriteAllText($cargoTomlPath, $updatedCargo, $utf8NoBom)
+    Write-Host "Bumped RustyShare version: $oldVersion -> $version" -ForegroundColor Cyan
+} else {
+    $version = $oldVersion
+}
 
 $releaseDir = Join-Path $repoRoot "target\release"
 
@@ -45,7 +77,7 @@ if (-not $SkipBuild) {
         }
     }
 
-    Write-Host "Building RustyShare release binaries..." -ForegroundColor Cyan
+    Write-Host "Building RustyShare v$version release binaries..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
         & cargo build --release
@@ -66,10 +98,6 @@ if (-not (Test-Path $guiExe)) {
 }
 if (-not (Test-Path $mcpExe)) {
     throw "Missing release binary: $mcpExe"
-}
-
-if (-not (Test-Path $PublishRoot)) {
-    New-Item -ItemType Directory -Path $PublishRoot -Force | Out-Null
 }
 
 $folderName = "RustyShare_v$version"
@@ -101,8 +129,6 @@ $destMcp = Join-Path $publishDir "rustyshare-mcp.exe"
 Copy-Item -Path $guiExe -Destination $destGui -Force
 Copy-Item -Path $mcpExe -Destination $destMcp -Force
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
 $mcpConfigObj = @{
     mcpServers = @{
         rustyshare = @{
@@ -128,11 +154,23 @@ $buildInfoLines = @(
 )
 $buildInfoText = ($buildInfoLines -join "`r`n").TrimEnd("`r", "`n")
 [System.IO.File]::WriteAllText((Join-Path $publishDir "BUILD_INFO.txt"), $buildInfoText, $utf8NoBom)
-(Get-Item $publishDir).LastWriteTime = Get-Date
+try { (Get-Item $publishDir).LastWriteTime = Get-Date } catch {}
 
-# Retention: keep only the newest $KeepCount publish folders
+# Clean up any legacy date-stamped folders (e.g. RustyShare_v0.1.0_2026-11-27_...)
+Get-ChildItem -Path $PublishRoot -Directory -Filter "RustyShare_v*_*" | ForEach-Object {
+    try {
+        Remove-Item -Path $_.FullName -Recurse -Force
+        Write-Host "Removed legacy date-stamped folder: $($_.Name)" -ForegroundColor Yellow
+    }
+    catch {
+        Write-Host "Skipped locked legacy folder: $($_.Name)" -ForegroundColor Yellow
+    }
+}
+
+# Retention: keep only the newest $KeepCount clean semver publish folders
 $allPublishes = Get-ChildItem -Path $PublishRoot -Directory -Filter "RustyShare_v*" |
-    Sort-Object -Property LastWriteTime -Descending
+    Where-Object { $_.Name -match '^RustyShare_v(\d+)\.(\d+)\.(\d+)$' } |
+    Sort-Object -Property { [version]($_.Name -replace '^RustyShare_v', '') } -Descending
 
 $kept = @($allPublishes | Select-Object -First $KeepCount)
 $pruned = @($allPublishes | Select-Object -Skip $KeepCount)

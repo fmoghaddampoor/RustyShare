@@ -1,19 +1,28 @@
-use crate::audio::AudioControlCmd;
+use crate::audio::{sounds, AudioControlCmd};
 use crate::capture::{
     capture_active_window, capture_monitor, capture_primary_monitor, capture_rect,
-    capture_virtual_screen, copy_image_to_clipboard, copy_text_to_clipboard, enumerate_monitors,
-    enumerate_visible_windows, get_cursor_screen_pos, get_primary_monitor_rect,
-    get_virtual_screen_rect, save_image_to_file, CaptureRect,
+    capture_scrolling_region_async, capture_virtual_screen, copy_image_to_clipboard,
+    copy_text_to_clipboard, enumerate_monitors, enumerate_visible_windows, get_cursor_screen_pos,
+    get_foreground_window_meta, get_primary_monitor_rect, get_virtual_screen_rect,
+    save_image_to_file, CaptureRect, ScrollingCaptureUpdate,
 };
-use crate::config::{AppSettings, HotkeyAction, ThemeMode};
+use crate::config::{
+    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ThemeMode,
+};
 use crate::editor::rasterize_annotations;
 use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
 use crate::hotkeys::HotkeyManager;
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, PendingIpcCommand};
-use crate::recording::{CompletedRecording, RecordingManager, RecordingMode};
+use crate::logging::set_crash_breadcrumb;
+use crate::recording::{
+    convert_mp4_to_gif, trim_mp4_clip, CompletedRecording, LiveDrawingStroke, PostProcessResult,
+    RecordingManager, RecordingMode,
+};
+use crate::tools::{apply_effect_preset, combine_images, decode_qr_from_image, CombineDirection};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::about_dialog::render_about_dialog;
 use crate::ui::capture_overlay::{CaptureOverlayPurpose, CaptureOverlayState, OverlayOutcome};
+use crate::ui::capture_toast::{CaptureToastEvent, CaptureToastManager};
 use crate::ui::editor_canvas::{AnnotationEditorState, EditorAction};
 use crate::ui::history_view::{HistoryGridEvent, HistoryGridState};
 use crate::ui::home_view::{render_home_shortcuts_card, HomeViewEvent};
@@ -21,23 +30,40 @@ use crate::ui::hotkeys_view::HotkeysViewState;
 use crate::ui::icons::{paint_rustyshare_emblem, paint_sidebar_icon, SidebarIcon};
 use crate::ui::media_viewer::{MediaViewerEvent, MediaViewerState};
 use crate::ui::ocr_dialog::OcrDialogState;
+use crate::ui::pinned_window::{PinnedManagerEvent, PinnedSnipManager};
 use crate::ui::recording_border::RecordingBorderOverlay;
 use crate::ui::recording_hud::{
-    render_recording_countdown, render_recording_hud, CountdownEvent, RecordingHudEvent,
-    RecordingHudUiState,
+    render_live_drawing_overlay, render_recording_countdown, render_recording_hud, CountdownEvent,
+    RecordingHudEvent, RecordingHudUiState,
 };
 use crate::ui::settings_view::{SettingsEvent, SettingsViewState};
 use crate::ui::sidebar::{render_sidebar, DashboardPage, SidebarEvent};
+use crate::ui::tools_view::{ToolsTab, ToolsViewEvent, ToolsViewState};
+use crate::ui::win32_dragdrop;
 use crate::ui::win32_window;
 use crate::ui::{apply_theme, configure_fonts, AppPalette};
+use crate::ui::theme::with_usage_tip;
+use crate::uploader::{
+    run_external_cli_action, upload_file_with_settings, UploadOutcome, WatchFolderTracker,
+};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText, ViewportCommand, WindowLevel};
 use image::RgbaImage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+enum BackgroundJobResult {
+    Uploaded {
+        entry_id: String,
+        copy_url: bool,
+        outcome: Result<UploadOutcome, String>,
+    },
+    TrimmedMp4(Result<PostProcessResult, String>),
+    ExportedGif(Result<PostProcessResult, String>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowMode {
@@ -55,6 +81,17 @@ struct PendingVideoCountdown {
     start_at: Instant,
 }
 
+struct ViewDumpState {
+    out_dir: PathBuf,
+    step_idx: usize,
+    frames_in_step: u32,
+    waiting_screenshot: bool,
+    requested_at: Instant,
+    sample_id: String,
+    sample_img_path: PathBuf,
+    sample_img: RgbaImage,
+}
+
 /// Main RustyShare desktop application managing Tray, Hotkeys, IPC, Recording, Editor, and History UI.
 pub struct RustyShareApp {
     hwnd: Option<isize>,
@@ -69,7 +106,14 @@ pub struct RustyShareApp {
     overlay: Option<CaptureOverlayState>,
     settings_view: SettingsViewState,
     hotkeys_view: HotkeysViewState,
+    tools_view: ToolsViewState,
     ocr_dialog: OcrDialogState,
+    pinned_snips: PinnedSnipManager,
+    capture_toast: CaptureToastManager,
+    scrolling_rx: Option<Receiver<ScrollingCaptureUpdate>>,
+    auto_capture_region: Option<CaptureRect>,
+    auto_capture_next_at: Option<Instant>,
+    auto_capture_count: u32,
     show_about_dialog: bool,
     tray: Option<TrayController>,
     hotkey_mgr: Option<HotkeyManager>,
@@ -84,14 +128,22 @@ pub struct RustyShareApp {
     wake_stop: Arc<AtomicBool>,
     is_hidden_in_tray: Arc<AtomicBool>,
     force_exit_requested: Arc<AtomicBool>,
+    show_window_event: Option<win32_window::ShowWindowEvent>,
     status_message: Option<(String, Instant)>,
     capture_delay_secs: u64,
     pending_delayed_capture: Option<(Instant, CaptureOverlayPurpose)>,
     last_capture_region: Option<CaptureRect>,
+    active_live_draw_stroke: Arc<Mutex<Option<LiveDrawingStroke>>>,
+    active_hotkey_override: Option<HotkeyTaskOverride>,
+    bg_job_tx: Sender<BackgroundJobResult>,
+    bg_job_rx: Receiver<BackgroundJobResult>,
+    watch_tracker: WatchFolderTracker,
+    next_watch_poll_at: Instant,
     exiting: bool,
     initial_hide_applied: bool,
     initial_maximize_applied: bool,
     is_dashboard_maximized: bool,
+    dump_views: Option<ViewDumpState>,
 }
 
 impl RustyShareApp {
@@ -107,6 +159,7 @@ impl RustyShareApp {
 
         let is_hidden_in_tray = Arc::new(AtomicBool::new(settings.start_minimized_to_tray));
         let force_exit_requested = Arc::new(AtomicBool::new(false));
+        let show_window_event = win32_window::ShowWindowEvent::create_default();
         let hidden_flag_for_tray = Arc::clone(&is_hidden_in_tray);
         let exit_flag_for_tray = Arc::clone(&force_exit_requested);
         let ctx_for_tray = cc.egui_ctx.clone();
@@ -114,11 +167,20 @@ impl RustyShareApp {
             if is_exit {
                 exit_flag_for_tray.store(true, Ordering::SeqCst);
                 if let Some(raw) = hwnd {
+                    if hidden_flag_for_tray.load(Ordering::Relaxed) {
+                        win32_window::wake_hidden_window_offscreen(raw);
+                    }
                     win32_window::post_close_message(raw);
                 }
+                ctx_for_tray.request_repaint();
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(650));
+                    log::warn!("Tray Exit watchdog forcing clean exit");
+                    std::process::exit(0);
+                });
             } else if hidden_flag_for_tray.load(Ordering::Relaxed) {
                 if let Some(raw) = hwnd {
-                    win32_window::wake_window_no_activate(raw);
+                    win32_window::wake_hidden_window_offscreen(raw);
                 }
             }
             ctx_for_tray.request_repaint();
@@ -169,9 +231,19 @@ impl RustyShareApp {
         } else {
             WindowMode::MainDashboard
         };
+        log::info!(
+            "RustyShareApp initialized: hwnd={:?}, initial_mode={:?}, tray_ok={}, hotkeys_ok={}, ipc_ok={}, history_count={}",
+            hwnd,
+            initial_mode,
+            tray.is_some(),
+            hotkey_mgr.is_some(),
+            ipc_server.is_some(),
+            0usize
+        );
 
         let mut ocr_dialog = OcrDialogState::new();
         ocr_dialog.set_preferred_language(settings.ocr_language.clone());
+        let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
 
         Self {
             hwnd,
@@ -186,7 +258,14 @@ impl RustyShareApp {
             overlay: None,
             settings_view: SettingsViewState::new(),
             hotkeys_view: HotkeysViewState::new(),
+            tools_view: ToolsViewState::new(),
             ocr_dialog,
+            pinned_snips: PinnedSnipManager::new(),
+            capture_toast: CaptureToastManager::new(),
+            scrolling_rx: None,
+            auto_capture_region: None,
+            auto_capture_next_at: None,
+            auto_capture_count: 0,
             show_about_dialog: false,
             tray,
             hotkey_mgr,
@@ -201,14 +280,152 @@ impl RustyShareApp {
             wake_stop,
             is_hidden_in_tray,
             force_exit_requested,
+            show_window_event,
             status_message: None,
             capture_delay_secs: 0,
             pending_delayed_capture: None,
             last_capture_region: None,
+            active_live_draw_stroke: Arc::new(Mutex::new(None)),
+            active_hotkey_override: None,
+            bg_job_tx,
+            bg_job_rx,
+            watch_tracker: WatchFolderTracker::new(),
+            next_watch_poll_at: Instant::now() + Duration::from_secs(2),
             exiting: false,
             initial_hide_applied: false,
             initial_maximize_applied: false,
             is_dashboard_maximized: true,
+            dump_views: None,
+        }
+    }
+
+    /// Initializes an isolated RustyShare instance used solely for `--dump-views` screenshot visual QA.
+    pub fn new_for_view_dump(cc: &eframe::CreationContext<'_>, out_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&out_dir);
+        let samples_dir = out_dir.join("_samples");
+        let _ = std::fs::create_dir_all(&samples_dir);
+
+        let settings = AppSettings::default();
+        configure_fonts(&cc.egui_ctx);
+        let palette = apply_theme(&cc.egui_ctx, settings.theme);
+        let hwnd = win32_window::extract_hwnd(cc);
+
+        let mut history = HistoryStore::load_from_path(out_dir.join("_dump_history.json"))
+            .unwrap_or_else(|_| HistoryStore::load_default());
+
+        let specs: [(&str, [u8; 3], [u8; 3], bool, Vec<&str>); 4] = [
+            ("Sample_Dashboard_01.png", [30, 41, 59], [56, 189, 248], true, vec!["ui", "v0.1.8"]),
+            ("Sample_Editor_Shot_02.png", [24, 34, 48], [242, 100, 25], false, vec!["editor"]),
+            ("Sample_Terminal_Trace_03.png", [17, 24, 39], [48, 164, 108], false, vec!["logs"]),
+            ("Sample_Dialog_Check_04.png", [39, 39, 42], [245, 166, 35], true, vec!["ocr", "qa"]),
+        ];
+        let mut first_id = String::new();
+        let mut first_path = PathBuf::new();
+        let mut first_img = RgbaImage::new(640, 360);
+
+        for (idx, (name, bg, fg, fav, tags)) in specs.iter().enumerate() {
+            let mut img = RgbaImage::new(640, 360);
+            for y in 0..360u32 {
+                for x in 0..640u32 {
+                    let stripe = ((x + y) / 48) % 2 == 0;
+                    let border = x < 4 || x >= 636 || y < 4 || y >= 356;
+                    let card = (48..592).contains(&x) && (42..318).contains(&y);
+                    let header = (48..592).contains(&x) && (42..86).contains(&y);
+                    let px = if border || header {
+                        image::Rgba([fg[0], fg[1], fg[2], 255])
+                    } else if card {
+                        let tone = if stripe { 12u8 } else { 0u8 };
+                        image::Rgba([
+                            bg[0].saturating_add(tone + 16),
+                            bg[1].saturating_add(tone + 18),
+                            bg[2].saturating_add(tone + 20),
+                            255,
+                        ])
+                    } else {
+                        image::Rgba([bg[0], bg[1], bg[2], 255])
+                    };
+                    img.put_pixel(x, y, px);
+                }
+            }
+            let p = samples_dir.join(name);
+            let _ = img.save(&p);
+            let mut entry = HistoryEntry::new(p.clone(), Some(p.clone()), MediaKind::Image, 640, 360, None);
+            entry.favorite = *fav;
+            entry.tags = tags.iter().map(|s| s.to_string()).collect();
+            let id = entry.id.clone();
+            let _ = history.add_entry(entry);
+            if idx == 0 {
+                first_id = id;
+                first_path = p;
+                first_img = img;
+            }
+        }
+
+        let (_ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<PendingIpcCommand>();
+        let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
+        let mut ocr_dialog = OcrDialogState::new();
+        ocr_dialog.set_preferred_language(settings.ocr_language.clone());
+
+        Self {
+            hwnd,
+            mode: WindowMode::MainDashboard,
+            dashboard_page: DashboardPage::Home,
+            settings,
+            palette,
+            history,
+            history_grid: HistoryGridState::new(),
+            viewer: None,
+            editor: None,
+            overlay: None,
+            settings_view: SettingsViewState::new(),
+            hotkeys_view: HotkeysViewState::new(),
+            tools_view: ToolsViewState::new(),
+            ocr_dialog,
+            pinned_snips: PinnedSnipManager::new(),
+            capture_toast: CaptureToastManager::new(),
+            scrolling_rx: None,
+            auto_capture_region: None,
+            auto_capture_next_at: None,
+            auto_capture_count: 0,
+            show_about_dialog: false,
+            tray: None,
+            hotkey_mgr: None,
+            recorder: RecordingManager::new(),
+            recording_border: None,
+            recording_hud_ui: RecordingHudUiState::new(),
+            pending_video_countdown: None,
+            last_hud_size: (0, 0),
+            ipc_server: None,
+            ipc_tx: _ipc_tx,
+            ipc_rx,
+            wake_stop: Arc::new(AtomicBool::new(true)),
+            is_hidden_in_tray: Arc::new(AtomicBool::new(false)),
+            force_exit_requested: Arc::new(AtomicBool::new(false)),
+            show_window_event: None,
+            status_message: None,
+            capture_delay_secs: 0,
+            pending_delayed_capture: None,
+            last_capture_region: None,
+            active_live_draw_stroke: Arc::new(Mutex::new(None)),
+            active_hotkey_override: None,
+            bg_job_tx,
+            bg_job_rx,
+            watch_tracker: WatchFolderTracker::new(),
+            next_watch_poll_at: Instant::now() + Duration::from_secs(60),
+            exiting: false,
+            initial_hide_applied: true,
+            initial_maximize_applied: true,
+            is_dashboard_maximized: false,
+            dump_views: Some(ViewDumpState {
+                out_dir,
+                step_idx: 0,
+                frames_in_step: 0,
+                waiting_screenshot: false,
+                requested_at: Instant::now(),
+                sample_id: first_id,
+                sample_img_path: first_path,
+                sample_img: first_img,
+            }),
         }
     }
 
@@ -234,8 +451,162 @@ impl RustyShareApp {
             ctx.request_repaint();
         }
 
+        if self
+            .show_window_event
+            .as_ref()
+            .is_some_and(|ev| ev.poll_signaled())
+        {
+            self.show_dashboard(ctx, self.dashboard_page.clone());
+            if let Some(hwnd) = self.hwnd {
+                win32_window::bring_to_foreground(hwnd);
+            }
+        }
+
+        if let (Some(region), Some(next_at)) = (self.auto_capture_region, self.auto_capture_next_at) {
+            if Instant::now() >= next_at {
+                let interval = Duration::from_secs(self.settings.auto_capture_interval_secs.max(1));
+                self.auto_capture_next_at = Some(Instant::now() + interval);
+                if let Ok((entry, _img)) = self.capture_snapshot_with_image(
+                    "region",
+                    Some(region),
+                    None,
+                    false,
+                    &[],
+                ) {
+                    self.auto_capture_count += 1;
+                    self.set_status(format!(
+                        "Auto Capture #{}: {}",
+                        self.auto_capture_count, entry.file_name
+                    ));
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        if let Some(rx) = self.scrolling_rx.take() {
+            let mut completed_img = None;
+            let mut failed_msg = None;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    ScrollingCaptureUpdate::Progress { frames } => {
+                        self.set_status(format!(
+                            "Scrolling capture: {frames} frame(s)... (Esc to finish)"
+                        ));
+                    }
+                    ScrollingCaptureUpdate::Completed(img) => {
+                        completed_img = Some(img);
+                    }
+                    ScrollingCaptureUpdate::Failed(err) => {
+                        failed_msg = Some(err);
+                    }
+                }
+            }
+            if let Some(img) = completed_img {
+                match self.save_snapshot_image(
+                    &img,
+                    self.settings.after_capture.copy_image_to_clipboard,
+                    self.settings.after_capture.save_image_to_file,
+                ) {
+                    Ok(entry) => {
+                        self.notify_snapshot_completed(&entry, &img);
+                        self.set_status(format!("Saved scrolling capture {}", entry.file_name));
+                        if self.settings.after_capture.open_in_editor {
+                            self.open_image_file_in_editor(ctx, &entry.file_path);
+                        } else {
+                            self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+                            self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
+                        }
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Scrolling save failed: {err}"));
+                        self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+                    }
+                }
+            } else if let Some(err) = failed_msg {
+                self.set_status(format!("Scrolling capture failed: {err}"));
+                self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+            } else {
+                self.scrolling_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+
         if let Some(finished) = self.recorder.poll_finished() {
             self.on_recording_finished(ctx, finished);
+        }
+
+        while let Ok(job) = self.bg_job_rx.try_recv() {
+            match job {
+                BackgroundJobResult::Uploaded {
+                    entry_id,
+                    copy_url,
+                    outcome,
+                } => match outcome {
+                    Ok(res) => {
+                        let _ = self.history.set_uploaded_url(&entry_id, res.final_url.clone());
+                        if let Some(ref mut v) = self.viewer {
+                            if v.entry.id == entry_id {
+                                v.entry.uploaded_url = Some(res.final_url.clone());
+                            }
+                        }
+                        if copy_url {
+                            let _ = copy_text_to_clipboard(&res.final_url);
+                            self.set_status(format!(
+                                "Uploaded via {} (URL copied): {}",
+                                res.provider_name, res.final_url
+                            ));
+                        } else {
+                            self.set_status(format!(
+                                "Uploaded via {}: {}",
+                                res.provider_name, res.final_url
+                            ));
+                        }
+                    }
+                    Err(err) => self.set_status(format!("Upload failed: {err}")),
+                },
+                BackgroundJobResult::TrimmedMp4(Ok(res)) => {
+                    let entry = HistoryEntry::new(
+                        res.file_path.clone(),
+                        None,
+                        MediaKind::Video,
+                        res.width,
+                        res.height,
+                        Some(res.duration_secs),
+                    );
+                    let _ = self.history.add_entry(entry.clone());
+                    self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+                    self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
+                    self.set_status(format!("Exported trimmed MP4: {}", entry.file_name));
+                }
+                BackgroundJobResult::TrimmedMp4(Err(err)) => {
+                    self.set_status(format!("Video trim failed: {err}"));
+                }
+                BackgroundJobResult::ExportedGif(Ok(res)) => {
+                    let entry = HistoryEntry::new(
+                        res.file_path.clone(),
+                        None,
+                        MediaKind::Gif,
+                        res.width,
+                        res.height,
+                        Some(res.duration_secs),
+                    );
+                    let _ = self.history.add_entry(entry.clone());
+                    self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+                    self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
+                    self.set_status(format!("Exported GIF: {}", entry.file_name));
+                }
+                BackgroundJobResult::ExportedGif(Err(err)) => {
+                    self.set_status(format!("MP4 to GIF conversion failed: {err}"));
+                }
+            }
+        }
+
+        if !self.settings.watch_folders.is_empty() && Instant::now() >= self.next_watch_poll_at {
+            self.next_watch_poll_at = Instant::now() + Duration::from_millis(1500);
+            let hits = self.watch_tracker.poll_new_files(&self.settings.watch_folders);
+            for hit in hits {
+                self.process_watch_folder_hit(hit);
+            }
         }
 
         let tray_actions = self
@@ -266,9 +637,14 @@ impl RustyShareApp {
     }
 
     fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
+        log::info!("TrayAction dispatched: {:?}", action);
+        set_crash_breadcrumb(format!("tray_action:{action:?}"));
         match action {
             TrayAction::OpenDashboard => {
-                self.show_dashboard(ctx, DashboardPage::Home);
+                self.show_dashboard(ctx, self.dashboard_page.clone());
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::CaptureRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
@@ -278,6 +654,21 @@ impl RustyShareApp {
             }
             TrayAction::CaptureActiveWindow => {
                 self.capture_non_interactive(ctx, "active_window", None, None);
+            }
+            TrayAction::ScrollingCapture => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickScrollingRegion);
+            }
+            TrayAction::ScreenRuler => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScreenRuler);
+            }
+            TrayAction::ScanQr => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScanQrRegion);
+            }
+            TrayAction::OpenTools => {
+                self.show_dashboard(ctx, DashboardPage::Tools);
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::OcrRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::OcrRegion);
@@ -295,6 +686,9 @@ impl RustyShareApp {
             TrayAction::RecordGifRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickGifRegion);
             }
+            TrayAction::RecordAudio => {
+                self.begin_audio_recording(ctx);
+            }
             TrayAction::StopRecording => {
                 self.stop_active_recording(ctx);
             }
@@ -311,13 +705,22 @@ impl RustyShareApp {
             }
             TrayAction::OpenHotkeys => {
                 self.show_dashboard(ctx, DashboardPage::Hotkeys);
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::OpenSettings => {
                 self.show_dashboard(ctx, DashboardPage::Settings);
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::OpenAbout => {
                 self.show_dashboard(ctx, self.dashboard_page.clone());
                 self.show_about_dialog = true;
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::Exit => {
                 self.exit_application(ctx);
@@ -326,12 +729,36 @@ impl RustyShareApp {
     }
 
     fn handle_hotkey_action(&mut self, ctx: &egui::Context, action: HotkeyAction) {
+        log::info!("HotkeyAction triggered: {:?}", action);
+        set_crash_breadcrumb(format!("hotkey:{action:?}"));
+        self.active_hotkey_override = self
+            .settings
+            .hotkeys
+            .get(action)
+            .task_override
+            .clone()
+            .filter(|ov| ov.enabled);
         match action {
             HotkeyAction::CaptureRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
             }
+            HotkeyAction::RepeatLastRegion => {
+                if let Some(rect) = self.last_capture_region {
+                    self.capture_non_interactive(ctx, "region", Some(rect), None);
+                } else {
+                    self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
+                }
+            }
             HotkeyAction::CaptureFullscreen => {
                 self.capture_non_interactive(ctx, "fullscreen", None, None);
+            }
+            HotkeyAction::CaptureMonitor => {
+                self.capture_non_interactive(
+                    ctx,
+                    "monitor",
+                    None,
+                    Some(self.settings.capture_monitor_index),
+                );
             }
             HotkeyAction::CaptureActiveWindow => {
                 self.capture_non_interactive(ctx, "active_window", None, None);
@@ -349,10 +776,15 @@ impl RustyShareApp {
             HotkeyAction::RecordGifRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickGifRegion);
             }
+            HotkeyAction::RecordAudio => {
+                self.begin_audio_recording(ctx);
+            }
             HotkeyAction::StopRecording => {
+                self.active_hotkey_override = None;
                 self.stop_active_recording(ctx);
             }
             HotkeyAction::OpenLastInEditor => {
+                self.active_hotkey_override = None;
                 if let Some(latest) = self.history.latest_image().cloned() {
                     self.open_image_file_in_editor(ctx, &latest.file_path);
                 }
@@ -538,7 +970,17 @@ impl RustyShareApp {
     }
 
     fn show_dashboard(&mut self, ctx: &egui::Context, page: DashboardPage) {
+        log::info!(
+            "show_dashboard(page={:?}, from_mode={:?})",
+            page,
+            self.mode
+        );
+        set_crash_breadcrumb(format!("show_dashboard:{page:?}"));
         self.dashboard_page = page;
+        if self.mode == WindowMode::MainDashboard {
+            ctx.request_repaint();
+            return;
+        }
         self.mode = WindowMode::MainDashboard;
         self.is_hidden_in_tray.store(false, Ordering::Relaxed);
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
@@ -560,6 +1002,8 @@ impl RustyShareApp {
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        log::info!("hide_to_tray (prev_mode={:?})", self.mode);
+        set_crash_breadcrumb("hide_to_tray");
         self.mode = WindowMode::HiddenInTray;
         self.is_hidden_in_tray.store(true, Ordering::Relaxed);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -584,7 +1028,10 @@ impl RustyShareApp {
     }
 
     fn open_capture_overlay(&mut self, ctx: &egui::Context, purpose: CaptureOverlayPurpose) {
+        log::info!("open_capture_overlay(purpose={:?})", purpose);
+        set_crash_breadcrumb(format!("open_capture_overlay:{purpose:?}"));
         if self.mode == WindowMode::MainDashboard {
+            self.mode = WindowMode::HiddenInTray;
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
                 win32_window::flush_dwm();
@@ -596,6 +1043,13 @@ impl RustyShareApp {
         let cursor_pos = get_cursor_screen_pos();
         match capture_virtual_screen().and_then(|f| f.into_rgba_image()) {
             Ok(img) => {
+                log::info!(
+                    "Captured virtual desktop bitmap {}x{} for overlay ({} monitors, {} windows)",
+                    img.width(),
+                    img.height(),
+                    monitors.len(),
+                    windows.len()
+                );
                 self.overlay = Some(CaptureOverlayState::new(
                     ctx,
                     virtual_rect,
@@ -638,22 +1092,35 @@ impl RustyShareApp {
     ) {
         let was_dashboard = self.mode == WindowMode::MainDashboard;
         if was_dashboard {
+            self.mode = WindowMode::HiddenInTray;
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
             }
             thread::sleep(Duration::from_millis(120));
         }
 
-        match self.capture_snapshot_sync(
+        let ov = self.active_hotkey_override.take();
+        let copy_clip_final = ov
+            .as_ref()
+            .and_then(|o| o.copy_image_to_clipboard)
+            .unwrap_or(self.settings.after_capture.copy_image_to_clipboard);
+        let open_ed_final = ov
+            .as_ref()
+            .and_then(|o| o.open_in_editor)
+            .unwrap_or(self.settings.after_capture.open_in_editor);
+        self.active_hotkey_override = ov;
+
+        match self.capture_snapshot_with_image(
             mode,
             rect,
             monitor_index,
-            self.settings.after_capture.copy_image_to_clipboard,
+            copy_clip_final,
             &[],
         ) {
-            Ok(entry) => {
+            Ok((entry, img)) => {
+                self.notify_snapshot_completed(&entry, &img);
                 self.set_status(format!("Captured {}", entry.file_name));
-                if self.settings.after_capture.open_in_editor {
+                if open_ed_final {
                     self.open_image_file_in_editor(ctx, &entry.file_path);
                 } else if was_dashboard {
                     self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
@@ -668,6 +1135,25 @@ impl RustyShareApp {
         }
     }
 
+    fn notify_snapshot_completed(&mut self, entry: &HistoryEntry, image: &RgbaImage) {
+        if self.settings.play_capture_sound {
+            sounds::play_capture_shutter();
+        }
+        if self.settings.show_capture_toast {
+            self.capture_toast.show_capture(entry.clone(), image);
+        }
+    }
+
+    fn begin_scrolling_capture(&mut self, ctx: &egui::Context, rect: CaptureRect) {
+        self.hide_to_tray(ctx);
+        if self.hwnd.is_some() {
+            win32_window::flush_dwm();
+        }
+        self.set_status("Scrolling capture running... (press Esc to stop early)");
+        self.scrolling_rx = Some(capture_scrolling_region_async(rect, 20, 280));
+        ctx.request_repaint();
+    }
+
     fn capture_snapshot_sync(
         &mut self,
         mode: &str,
@@ -676,6 +1162,19 @@ impl RustyShareApp {
         copy_clip: bool,
         annotations: &[crate::editor::Annotation],
     ) -> Result<HistoryEntry, String> {
+        let (entry, _) =
+            self.capture_snapshot_with_image(mode, rect, monitor_index, copy_clip, annotations)?;
+        Ok(entry)
+    }
+
+    fn capture_snapshot_with_image(
+        &mut self,
+        mode: &str,
+        rect: Option<CaptureRect>,
+        monitor_index: Option<usize>,
+        copy_clip: bool,
+        annotations: &[crate::editor::Annotation],
+    ) -> Result<(HistoryEntry, RgbaImage), String> {
         let frame = match mode {
             "primary" => capture_primary_monitor()?,
             "monitor" => capture_monitor(monitor_index.unwrap_or(0))?,
@@ -690,7 +1189,18 @@ impl RustyShareApp {
         if !annotations.is_empty() {
             image = rasterize_annotations(&image, annotations);
         }
-        self.save_snapshot_image(&image, copy_clip, self.settings.after_capture.save_image_to_file)
+        let ov = self.active_hotkey_override.as_ref();
+        let apply_fx = ov
+            .and_then(|o| o.apply_image_effect)
+            .unwrap_or(self.settings.image_effect_preset.enabled);
+        if apply_fx {
+            image = apply_effect_preset(&image, &self.settings.image_effect_preset);
+        }
+        let save_file = ov
+            .and_then(|o| o.save_image_to_file)
+            .unwrap_or(self.settings.after_capture.save_image_to_file);
+        let entry = self.save_snapshot_image(&image, copy_clip, save_file)?;
+        Ok((entry, image))
     }
 
     fn save_snapshot_image(
@@ -699,8 +1209,19 @@ impl RustyShareApp {
         copy_clip: bool,
         save_file: bool,
     ) -> Result<HistoryEntry, String> {
+        let ov = self.active_hotkey_override.take();
+        set_crash_breadcrumb(format!("save_snapshot_image({}x{}, save_file={save_file})", image.width(), image.height()));
+        log::info!(
+            "save_snapshot_image: {}x{}, copy_clip={}, save_file={}",
+            image.width(),
+            image.height(),
+            copy_clip,
+            save_file
+        );
         if copy_clip {
-            let _ = copy_image_to_clipboard(image);
+            if let Err(err) = copy_image_to_clipboard(image) {
+                log::warn!("copy_image_to_clipboard warning: {err}");
+            }
         }
         if !save_file {
             return Ok(HistoryEntry::new(
@@ -713,7 +1234,23 @@ impl RustyShareApp {
             ));
         }
         let ext = self.settings.image_format.extension();
-        let output_path = self.settings.generate_output_path(ext)?;
+        let (window_title, process_name) = get_foreground_window_meta();
+        let fn_ctx = FilenameContext {
+            window_title,
+            process_name,
+            width: image.width(),
+            height: image.height(),
+        };
+        let mut settings_for_path = self.settings.clone();
+        if let Some(tmpl) = ov
+            .as_ref()
+            .and_then(|o| o.filename_template.as_ref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            settings_for_path.filename_template = tmpl.clone();
+        }
+        let output_path = settings_for_path.generate_output_path_with_context(ext, &fn_ctx)?;
+        log::info!("Writing screenshot to {}", output_path.display());
         save_image_to_file(image, &output_path, self.settings.image_format)?;
         if self.settings.after_capture.copy_file_path_to_clipboard {
             let _ = copy_text_to_clipboard(&output_path.to_string_lossy());
@@ -733,14 +1270,32 @@ impl RustyShareApp {
         )
         .ok();
         let entry = HistoryEntry::new(
-            output_path,
+            output_path.clone(),
             thumb_path,
             MediaKind::Image,
             image.width(),
             image.height(),
             None,
         );
-        self.history.add_entry(entry)
+        let added = self.history.add_entry(entry)?;
+        log::info!("Snapshot saved and indexed in history: {}", added.file_name);
+        if let Some(cli) = ov.as_ref().and_then(|o| o.external_cli_command.as_deref()) {
+            if let Err(err) = run_external_cli_action(cli, &added.file_path) {
+                log::warn!("External CLI action error: {err}");
+            }
+        }
+        let should_upload = ov
+            .as_ref()
+            .and_then(|o| o.auto_upload)
+            .unwrap_or(self.settings.after_capture.auto_upload);
+        if should_upload {
+            self.spawn_upload_job(
+                added.id.clone(),
+                added.file_path.clone(),
+                self.settings.after_capture.auto_copy_uploaded_url,
+            );
+        }
+        Ok(added)
     }
 
     fn begin_video_recording(
@@ -785,9 +1340,18 @@ impl RustyShareApp {
         rect: CaptureRect,
         max_duration_secs: Option<f64>,
     ) {
+        log::info!(
+            "start_video_recording_now: {}x{} at ({},{})",
+            rect.width,
+            rect.height,
+            rect.x,
+            rect.y
+        );
+        set_crash_breadcrumb("start_video_recording");
         match self.recorder.start_video(rect, &self.settings, max_duration_secs) {
             Ok(_) => self.on_recording_started(ctx, rect.clamp_to_even(), RecordingMode::Video),
             Err(err) => {
+                log::error!("Failed to start video recording: {err}");
                 self.recording_border = None;
                 self.set_status(format!("Failed to start video recording: {err}"));
                 self.show_dashboard(ctx, self.dashboard_page.clone());
@@ -801,11 +1365,46 @@ impl RustyShareApp {
         rect: CaptureRect,
         max_duration_secs: Option<f64>,
     ) {
+        log::info!(
+            "begin_gif_recording: {}x{} at ({},{})",
+            rect.width,
+            rect.height,
+            rect.x,
+            rect.y
+        );
+        set_crash_breadcrumb("begin_gif_recording");
         match self.recorder.start_gif(rect, &self.settings, max_duration_secs) {
             Ok(_) => self.on_recording_started(ctx, rect, RecordingMode::Gif),
             Err(err) => {
+                log::error!("Failed to start GIF recording: {err}");
                 self.recording_border = None;
                 self.set_status(format!("Failed to start GIF recording: {err}"));
+                self.show_dashboard(ctx, self.dashboard_page.clone());
+            }
+        }
+    }
+
+    fn begin_audio_recording(&mut self, ctx: &egui::Context) {
+        log::info!("begin_audio_recording");
+        set_crash_breadcrumb("begin_audio_recording");
+        self.active_hotkey_override = None;
+        self.recording_border = None;
+        match self.recorder.start_audio_only(&self.settings, None) {
+            Ok(_) => {
+                self.on_recording_started(
+                    ctx,
+                    CaptureRect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                    RecordingMode::Audio,
+                );
+            }
+            Err(err) => {
+                log::error!("Failed to start audio recording: {err}");
+                self.set_status(format!("Failed to start audio recording: {err}"));
                 self.show_dashboard(ctx, self.dashboard_page.clone());
             }
         }
@@ -818,6 +1417,9 @@ impl RustyShareApp {
         mode: RecordingMode,
     ) {
         self.recording_hud_ui.reset_for_new_recording();
+        if self.settings.play_capture_sound {
+            sounds::play_record_start();
+        }
         if mode == RecordingMode::Video {
             if let Some(ref border) = self.recording_border {
                 border.set_countdown(false);
@@ -829,8 +1431,9 @@ impl RustyShareApp {
         }
         if let Some(ref tray) = self.tray {
             let label = match mode {
-                RecordingMode::Video => "RustyShare — Recording MP4 Video",
+                RecordingMode::Video => "RustyShare — Recording Video",
                 RecordingMode::Gif => "RustyShare — Recording Animated GIF",
+                RecordingMode::Audio => "RustyShare — Recording Audio Only",
             };
             tray.set_recording(true, label);
         }
@@ -839,7 +1442,11 @@ impl RustyShareApp {
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
-        let hud_w = if mode == RecordingMode::Video { 515u32 } else { 320u32 };
+        let hud_w = match mode {
+            RecordingMode::Video => 610u32,
+            RecordingMode::Audio => 480u32,
+            RecordingMode::Gif => 290u32,
+        };
         let hud_h = 46u32;
         self.last_hud_size = (hud_w, hud_h);
         if let Some(hwnd) = self.hwnd {
@@ -891,12 +1498,16 @@ impl RustyShareApp {
         done: CompletedRecording,
     ) -> HistoryEntry {
         self.recording_border = None;
+        if self.settings.play_capture_sound {
+            sounds::play_record_stop();
+        }
         if let Some(ref tray) = self.tray {
             tray.set_recording(false, "Ready");
         }
         let kind = match done.mode {
             RecordingMode::Video => MediaKind::Video,
             RecordingMode::Gif => MediaKind::Gif,
+            RecordingMode::Audio => MediaKind::Audio,
         };
         let entry = HistoryEntry::new(
             done.file_path,
@@ -907,6 +1518,13 @@ impl RustyShareApp {
             Some(done.duration_secs),
         );
         let _ = self.history.add_entry(entry.clone());
+        if self.settings.after_capture.auto_upload {
+            self.spawn_upload_job(
+                entry.id.clone(),
+                entry.file_path.clone(),
+                self.settings.after_capture.auto_copy_uploaded_url,
+            );
+        }
         self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
         self.show_dashboard(ctx, DashboardPage::Viewer(entry.id.clone()));
         entry
@@ -915,14 +1533,22 @@ impl RustyShareApp {
     fn open_image_file_in_editor(&mut self, ctx: &egui::Context, path: &Path) {
         match image::open(path) {
             Ok(img) => {
+                let rgba = img.to_rgba8();
+                log::info!(
+                    "Opening image in editor: {} ({}x{})",
+                    path.display(),
+                    rgba.width(),
+                    rgba.height()
+                );
                 self.editor = Some(AnnotationEditorState::new(
                     ctx,
-                    img.to_rgba8(),
+                    rgba,
                     Some(path.to_path_buf()),
                 ));
                 self.show_dashboard(ctx, DashboardPage::Editor);
             }
             Err(err) => {
+                log::error!("Failed to open image in editor {}: {err}", path.display());
                 self.set_status(format!("Failed to open image in editor: {err}"));
             }
         }
@@ -943,6 +1569,7 @@ impl RustyShareApp {
     }
 
     fn exit_application(&mut self, ctx: &egui::Context) {
+        set_crash_breadcrumb("exit_application");
         log::info!("Exiting RustyShare cleanly");
         self.exiting = true;
         self.recording_border = None;
@@ -951,10 +1578,11 @@ impl RustyShareApp {
             let _ = self.recorder.stop();
         }
         self.wake_stop.store(true, Ordering::Relaxed);
-        if let Some(ref tray) = self.tray {
+        if let Some(tray) = self.tray.take() {
             tray.remove_icon();
+            // Prevent muda-0.16.1 Windows MenuItem Drop Re-entrancy ("RefCell already borrowed") when exiting from menu callback.
+            std::mem::forget(tray);
         }
-        self.tray = None;
         self.hotkey_mgr = None;
         self.ipc_server = None;
         std::thread::sleep(Duration::from_millis(60));
@@ -975,6 +1603,11 @@ impl RustyShareApp {
 }
 
 impl eframe::App for RustyShareApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let [r, g, b, _] = self.palette.window_bg.to_array();
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.force_exit_requested.load(Ordering::SeqCst) {
             self.exit_application(ctx);
@@ -1017,7 +1650,13 @@ impl eframe::App for RustyShareApp {
         self.poll_background_events(ctx);
 
         match self.mode {
-            WindowMode::HiddenInTray => {}
+            WindowMode::HiddenInTray => {
+                if let Some(hwnd) = self.hwnd {
+                    if win32_window::is_window_visible(hwnd) {
+                        win32_window::hide_window(hwnd);
+                    }
+                }
+            }
             WindowMode::CaptureOverlay => {
                 if let Some(mut overlay) = self.overlay.take() {
                     let prev_countdown = self.settings.video.countdown_secs;
@@ -1044,9 +1683,18 @@ impl eframe::App for RustyShareApp {
                             copy_to_clipboard,
                             save_to_file,
                         } => {
+                            log::info!(
+                                "OverlayOutcome::SnapshotCompleted ({}x{}, copy={}, save={})",
+                                image.width(),
+                                image.height(),
+                                copy_to_clipboard,
+                                save_to_file
+                            );
+                            set_crash_breadcrumb("overlay_snapshot_completed");
                             match self.save_snapshot_image(&image, copy_to_clipboard, save_to_file)
                             {
                                 Ok(entry) => {
+                                    self.notify_snapshot_completed(&entry, &image);
                                     self.set_status(format!("Saved {}", entry.file_name));
                                     self.show_dashboard(
                                         ctx,
@@ -1054,10 +1702,20 @@ impl eframe::App for RustyShareApp {
                                     );
                                 }
                                 Err(err) => {
+                                    log::error!("Snapshot save error: {err}");
                                     self.set_status(format!("Snapshot error: {err}"));
                                     self.show_dashboard(ctx, self.dashboard_page.clone());
                                 }
                             }
+                        }
+                        OverlayOutcome::PinImage(img) => {
+                            self.pinned_snips.pin_image(img, "Capture");
+                            self.set_status("Pinned screenshot to screen");
+                            self.show_dashboard(ctx, self.dashboard_page.clone());
+                        }
+                        OverlayOutcome::StartScrollingRegion(rect) => {
+                            self.last_capture_region = Some(rect);
+                            self.begin_scrolling_capture(ctx, rect);
                         }
                         OverlayOutcome::OcrRegionImage(img) => {
                             self.ocr_dialog.run_on_image_with_prefs(
@@ -1067,6 +1725,34 @@ impl eframe::App for RustyShareApp {
                                 self.settings.ocr_auto_copy,
                             );
                             self.show_dashboard(ctx, self.dashboard_page.clone());
+                        }
+                        OverlayOutcome::QrRegionImage(img) => {
+                            match decode_qr_from_image(&img) {
+                                Ok(payloads) => {
+                                    if let Some(first) = payloads.first() {
+                                        let _ = copy_text_to_clipboard(first);
+                                    }
+                                    self.set_status("Decoded QR code (copied to clipboard)");
+                                    self.tools_view.set_decoded_qr(payloads);
+                                }
+                                Err(err) => {
+                                    self.set_status(err.clone());
+                                    self.tools_view.set_decoded_qr_error(err);
+                                }
+                            }
+                            self.show_dashboard(ctx, DashboardPage::Tools);
+                        }
+                        OverlayOutcome::RulerMeasured(summary) => {
+                            self.set_status(format!("Copied measurement: {summary}"));
+                            self.show_dashboard(ctx, self.dashboard_page.clone());
+                        }
+                        OverlayOutcome::StartAutoCapture(rect) => {
+                            self.auto_capture_region = Some(rect);
+                            self.auto_capture_next_at = Some(Instant::now());
+                            self.auto_capture_count = 0;
+                            self.tools_view.active_tab = ToolsTab::AutoCapture;
+                            self.set_status("Started timelapse Auto Capture");
+                            self.show_dashboard(ctx, DashboardPage::Tools);
                         }
                         OverlayOutcome::ColorPicked(hex) => {
                             self.set_status(format!("Copied color {hex} to clipboard"));
@@ -1110,6 +1796,14 @@ impl eframe::App for RustyShareApp {
             }
             WindowMode::RecordingHud => {
                 if let Some(state) = self.recorder.state().cloned() {
+                    if state.mode == RecordingMode::Video {
+                        render_live_drawing_overlay(
+                            ctx,
+                            &state,
+                            state.rect,
+                            &self.active_live_draw_stroke,
+                        );
+                    }
                     let (ev, want_w, want_h) = render_recording_hud(
                         ctx,
                         &self.palette,
@@ -1120,10 +1814,7 @@ impl eframe::App for RustyShareApp {
                     if (want_w, want_h) != self.last_hud_size {
                         self.last_hud_size = (want_w, want_h);
                         if let Some(hwnd) = self.hwnd {
-                            let mon = get_primary_monitor_rect();
-                            let x = mon.x + ((mon.width as i32 - want_w as i32) / 2);
-                            let y = mon.y + 12;
-                            win32_window::set_hud_window_bounds(hwnd, x, y, want_w, want_h);
+                            win32_window::resize_hud_window_preserve_pos(hwnd, want_w, want_h);
                         }
                     }
                     match ev {
@@ -1181,12 +1872,246 @@ impl eframe::App for RustyShareApp {
                 self.render_dashboard(ctx);
             }
         }
+
+        // Render always-on-top floating pinned snips and capture preview toast across all modes
+        let pin_events = self.pinned_snips.render_all(ctx, &self.palette);
+        for pev in pin_events {
+            match pev {
+                PinnedManagerEvent::OpenInEditor(img) => {
+                    self.open_raw_image_in_editor(ctx, img);
+                }
+                PinnedManagerEvent::Status(msg) => {
+                    self.set_status(msg);
+                }
+            }
+        }
+        if let Some(tev) = self.capture_toast.render(ctx, &self.palette) {
+            match tev {
+                CaptureToastEvent::CopyImage(img) => {
+                    let _ = copy_image_to_clipboard(&img);
+                    self.set_status("Copied captured image to clipboard");
+                }
+                CaptureToastEvent::OpenInEditor(entry) => {
+                    self.open_image_file_in_editor(ctx, &entry.file_path);
+                    if let Some(hwnd) = self.hwnd {
+                        win32_window::bring_to_foreground(hwnd);
+                    }
+                }
+                CaptureToastEvent::PinImage(img, title) => {
+                    self.pinned_snips.pin_image(img, title);
+                    self.set_status("Pinned screenshot to screen");
+                }
+                CaptureToastEvent::RevealInExplorer(entry) => {
+                    win32_window::reveal_file_in_explorer(&entry.file_path);
+                }
+            }
+        }
+
+        if self.dump_views.is_some() {
+            self.step_view_dump(ctx);
+        }
     }
 }
 
 impl RustyShareApp {
+    fn step_view_dump(&mut self, ctx: &egui::Context) {
+        const STEP_NAMES: [&str; 19] = [
+            "01_home",
+            "02_history_grid",
+            "03_history_list",
+            "04_media_viewer",
+            "05_image_editor",
+            "06_image_editor_canvas",
+            "07_tools_qr",
+            "08_tools_combiner",
+            "09_tools_splitter",
+            "10_tools_effects",
+            "11_tools_autocapture",
+            "12_hotkeys",
+            "13_settings_general",
+            "14_settings_image_gif",
+            "15_settings_video_audio",
+            "16_settings_uploaders",
+            "17_settings_mcp",
+            "18_about_dialog",
+            "19_ocr_dialog",
+        ];
+
+        let Some(mut st) = self.dump_views.take() else {
+            return;
+        };
+
+        if st.waiting_screenshot {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            let timed_out = st.requested_at.elapsed() >= Duration::from_millis(900);
+            if let Some(shot) = captured {
+                let path = st.out_dir.join(format!("{}.png", STEP_NAMES[st.step_idx]));
+                if let Some(rgba) = RgbaImage::from_raw(
+                    shot.width() as u32,
+                    shot.height() as u32,
+                    shot.as_raw().to_vec(),
+                ) {
+                    let _ = rgba.save(&path);
+                    log::info!("Saved visual audit screenshot: {}", path.display());
+                }
+                st.waiting_screenshot = false;
+                st.step_idx += 1;
+                st.frames_in_step = 0;
+            } else if timed_out {
+                // Fallback GDI capture of app window rect if renderer skips Screenshot event
+                if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                    let rect = CaptureRect {
+                        x: outer.min.x.round() as i32,
+                        y: outer.min.y.round() as i32,
+                        width: outer.width().round().max(100.0) as u32,
+                        height: outer.height().round().max(100.0) as u32,
+                    };
+                    if let Ok(frame) = capture_rect(rect) {
+                        let path = st.out_dir.join(format!("{}.png", STEP_NAMES[st.step_idx]));
+                        if let Some(img) = RgbaImage::from_raw(frame.width, frame.height, frame.rgba) {
+                            let _ = img.save(&path);
+                        }
+                        log::info!("Saved GDI fallback screenshot: {}", path.display());
+                    }
+                }
+                st.waiting_screenshot = false;
+                st.step_idx += 1;
+                st.frames_in_step = 0;
+            } else {
+                self.dump_views = Some(st);
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        if st.step_idx >= STEP_NAMES.len() {
+            log::info!("All {} visual audit views captured; exiting.", STEP_NAMES.len());
+            std::process::exit(0);
+        }
+
+        if st.frames_in_step == 0 {
+            self.show_about_dialog = false;
+            self.ocr_dialog.open = false;
+            match st.step_idx {
+                0 => {
+                    self.dashboard_page = DashboardPage::Home;
+                }
+                1 => {
+                    self.history_grid.view_mode = crate::ui::history_view::HistoryViewMode::Grid;
+                    self.history_grid.active_filter = MediaFilter::All;
+                    self.dashboard_page = DashboardPage::History(MediaFilter::All);
+                }
+                2 => {
+                    self.history_grid.view_mode = crate::ui::history_view::HistoryViewMode::List;
+                    self.dashboard_page = DashboardPage::History(MediaFilter::All);
+                }
+                3 => {
+                    if let Some(entry) = self.history.find_by_id(&st.sample_id).cloned() {
+                        self.viewer = Some(MediaViewerState::open(ctx, entry));
+                        self.dashboard_page = DashboardPage::Viewer(st.sample_id.clone());
+                    }
+                }
+                4 => {
+                    self.open_image_file_in_editor(ctx, &st.sample_img_path);
+                    if let Some(ref mut ed) = self.editor {
+                        ed.show_canvas_ops = false;
+                    }
+                }
+                5 => {
+                    if let Some(ref mut ed) = self.editor {
+                        ed.show_canvas_ops = true;
+                    }
+                    self.dashboard_page = DashboardPage::Editor;
+                }
+                6 => {
+                    self.tools_view.active_tab = ToolsTab::QrCode;
+                    self.dashboard_page = DashboardPage::Tools;
+                }
+                7 => {
+                    self.tools_view.active_tab = ToolsTab::Combiner;
+                    self.dashboard_page = DashboardPage::Tools;
+                }
+                8 => {
+                    self.tools_view.active_tab = ToolsTab::Splitter;
+                    self.dashboard_page = DashboardPage::Tools;
+                }
+                9 => {
+                    self.tools_view.active_tab = ToolsTab::Effects;
+                    self.dashboard_page = DashboardPage::Tools;
+                }
+                10 => {
+                    self.tools_view.active_tab = ToolsTab::AutoCapture;
+                    self.dashboard_page = DashboardPage::Tools;
+                }
+                11 => {
+                    self.dashboard_page = DashboardPage::Hotkeys;
+                }
+                12 => {
+                    self.settings_view.active_tab = crate::ui::settings_view::SettingsTab::General;
+                    self.dashboard_page = DashboardPage::Settings;
+                }
+                13 => {
+                    self.settings_view.active_tab =
+                        crate::ui::settings_view::SettingsTab::ImageAndGif;
+                    self.dashboard_page = DashboardPage::Settings;
+                }
+                14 => {
+                    self.settings_view.active_tab =
+                        crate::ui::settings_view::SettingsTab::VideoAndAudio;
+                    self.dashboard_page = DashboardPage::Settings;
+                }
+                15 => {
+                    self.settings_view.active_tab =
+                        crate::ui::settings_view::SettingsTab::UploadersAndWatch;
+                    self.dashboard_page = DashboardPage::Settings;
+                }
+                16 => {
+                    self.settings_view.active_tab =
+                        crate::ui::settings_view::SettingsTab::McpControl;
+                    self.dashboard_page = DashboardPage::Settings;
+                }
+                17 => {
+                    self.dashboard_page = DashboardPage::Home;
+                    self.show_about_dialog = true;
+                }
+                18 => {
+                    self.dashboard_page = DashboardPage::History(MediaFilter::All);
+                    self.ocr_dialog.run_on_image_with_prefs(
+                        "Sample_Dashboard_01.png",
+                        st.sample_img.clone(),
+                        None,
+                        false,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        st.frames_in_step += 1;
+        if st.frames_in_step >= 5 {
+            st.waiting_screenshot = true;
+            st.requested_at = Instant::now();
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+        }
+        self.dump_views = Some(st);
+        ctx.request_repaint();
+    }
     fn render_dashboard(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
+        if self.dashboard_page != DashboardPage::Editor {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            for f in dropped {
+                if let Some(path) = f.path {
+                    self.open_image_file_in_editor(ctx, &path);
+                    break;
+                }
+            }
+        }
 
         // Integrated custom title bar: Logo + Title on left, [Theme] [Pin] | [Min] [Max] [Close] on right
         egui::TopBottomPanel::top("rustyshare_header")
@@ -1219,9 +2144,15 @@ impl RustyShareApp {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
                         let close_tip = if self.settings.close_to_tray {
-                            "Close (Minimize to System Tray)"
+                            (
+                                "Close Window (Hide to System Tray)",
+                                "Minimizes to tray and keeps global hotkeys active. Use tray -> Exit to quit.",
+                            )
                         } else {
-                            "Exit RustyShare"
+                            (
+                                "Exit RustyShare",
+                                "Closes RustyShare completely and unregisters global hotkeys.",
+                            )
                         };
                         if titlebar_icon_button(
                             ui,
@@ -1229,7 +2160,8 @@ impl RustyShareApp {
                             SidebarIcon::WindowClose,
                             false,
                             true,
-                            close_tip,
+                            close_tip.0,
+                            close_tip.1,
                         ) {
                             if self.settings.close_to_tray {
                                 self.hide_to_tray(ctx);
@@ -1238,12 +2170,28 @@ impl RustyShareApp {
                             }
                         }
 
-                        let (max_icon, max_tip) = if self.is_dashboard_maximized {
-                            (SidebarIcon::WindowRestore, "Restore Window")
+                        let (max_icon, max_summary, max_usage) = if self.is_dashboard_maximized {
+                            (
+                                SidebarIcon::WindowRestore,
+                                "Restore Dashboard Size",
+                                "Shrinks window back to 1200×780 centered dimensions.",
+                            )
                         } else {
-                            (SidebarIcon::WindowMaximize, "Maximize Window")
+                            (
+                                SidebarIcon::WindowMaximize,
+                                "Maximize Dashboard Window",
+                                "Fills the monitor work area cleanly without covering the taskbar.",
+                            )
                         };
-                        if titlebar_icon_button(ui, &palette, max_icon, false, false, max_tip) {
+                        if titlebar_icon_button(
+                            ui,
+                            &palette,
+                            max_icon,
+                            false,
+                            false,
+                            max_summary,
+                            max_usage,
+                        ) {
                             self.is_dashboard_maximized = !self.is_dashboard_maximized;
                             if let Some(hwnd) = self.hwnd {
                                 if self.is_dashboard_maximized {
@@ -1269,6 +2217,7 @@ impl RustyShareApp {
                             false,
                             false,
                             "Minimize to System Tray",
+                            "Hides the dashboard to the Windows notification area tray icon.",
                         ) {
                             self.hide_to_tray(ctx);
                         }
@@ -1277,10 +2226,16 @@ impl RustyShareApp {
                         ui.separator();
                         ui.add_space(2.0);
 
-                        let pin_tip = if self.settings.always_on_top {
-                            "Always on Top: On (Click to Unpin)"
+                        let (pin_summary, pin_usage) = if self.settings.always_on_top {
+                            (
+                                "Always on Top: Enabled",
+                                "Click to return the RustyShare window to normal stacking order.",
+                            )
                         } else {
-                            "Pin Window Always on Top"
+                            (
+                                "Pin Dashboard Always on Top",
+                                "Keep RustyShare floating above other application windows.",
+                            )
                         };
                         if titlebar_icon_button(
                             ui,
@@ -1288,7 +2243,8 @@ impl RustyShareApp {
                             SidebarIcon::Pin,
                             self.settings.always_on_top,
                             false,
-                            pin_tip,
+                            pin_summary,
+                            pin_usage,
                         ) {
                             self.settings.always_on_top = !self.settings.always_on_top;
                             let _ = self.settings.save();
@@ -1301,11 +2257,27 @@ impl RustyShareApp {
                             ));
                         }
 
-                        let (theme_icon, theme_tip) = match self.settings.theme {
-                            ThemeMode::Dark => (SidebarIcon::ThemeSun, "Switch to Light Mode"),
-                            ThemeMode::Light => (SidebarIcon::ThemeMoon, "Switch to Dark Mode"),
+                        let (theme_icon, theme_summary, theme_usage) = match self.settings.theme {
+                            ThemeMode::Dark => (
+                                SidebarIcon::ThemeSun,
+                                "Switch to Light Mode",
+                                "Immediately switches dashboard, editor, and overlays to ShareX Light palette.",
+                            ),
+                            ThemeMode::Light => (
+                                SidebarIcon::ThemeMoon,
+                                "Switch to Dark Mode",
+                                "Immediately switches dashboard, editor, and overlays to ShareX Dark palette.",
+                            ),
                         };
-                        if titlebar_icon_button(ui, &palette, theme_icon, false, false, theme_tip) {
+                        if titlebar_icon_button(
+                            ui,
+                            &palette,
+                            theme_icon,
+                            false,
+                            false,
+                            theme_summary,
+                            theme_usage,
+                        ) {
                             self.toggle_theme(ctx);
                         }
                     });
@@ -1368,15 +2340,21 @@ impl RustyShareApp {
             .show(ctx, |ui| {
                 let is_rec = self.recorder.is_recording();
                 let has_last_region = self.last_capture_region.is_some();
-                if let Some(ev) = render_sidebar(
-                    ui,
-                    &palette,
-                    &self.dashboard_page,
-                    &mut self.settings,
-                    is_rec,
-                    &mut self.capture_delay_secs,
-                    has_last_region,
-                ) {
+                let ev_opt = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_sidebar(
+                            ui,
+                            &palette,
+                            &self.dashboard_page,
+                            &mut self.settings,
+                            is_rec,
+                            &mut self.capture_delay_secs,
+                            has_last_region,
+                        )
+                    })
+                    .inner;
+                if let Some(ev) = ev_opt {
                     match ev {
                         SidebarEvent::CaptureRegion => {
                             self.schedule_or_open_capture_overlay(
@@ -1394,6 +2372,18 @@ impl RustyShareApp {
                         }
                         SidebarEvent::CaptureActiveWindow => {
                             self.capture_non_interactive(ctx, "active_window", None, None);
+                        }
+                        SidebarEvent::ScrollingCapture => {
+                            self.schedule_or_open_capture_overlay(
+                                ctx,
+                                CaptureOverlayPurpose::PickScrollingRegion,
+                            );
+                        }
+                        SidebarEvent::ScreenRuler => {
+                            self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScreenRuler);
+                        }
+                        SidebarEvent::ScanQrRegion => {
+                            self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScanQrRegion);
                         }
                         SidebarEvent::OcrRegion => {
                             self.schedule_or_open_capture_overlay(
@@ -1419,6 +2409,9 @@ impl RustyShareApp {
                                 ctx,
                                 CaptureOverlayPurpose::PickGifRegion,
                             );
+                        }
+                        SidebarEvent::RecordAudio => {
+                            self.begin_audio_recording(ctx);
                         }
                         SidebarEvent::StopRecording => {
                             self.stop_active_recording(ctx);
@@ -1520,6 +2513,12 @@ impl RustyShareApp {
                             Some(MediaViewerEvent::EditFrameImage(img)) => {
                                 self.open_raw_image_in_editor(ctx, img);
                             }
+                            Some(MediaViewerEvent::PinImage(img)) => {
+                                let label = viewer.entry.file_name.clone();
+                                self.pinned_snips.pin_image(img, label);
+                                self.set_status("Pinned screenshot to screen");
+                                self.viewer = Some(viewer);
+                            }
                             Some(MediaViewerEvent::OcrImage(img)) => {
                                 let label = viewer.entry.file_name.clone();
                                 self.ocr_dialog.run_on_image_with_prefs(
@@ -1544,6 +2543,52 @@ impl RustyShareApp {
                                 win32_window::open_path_default(&path);
                                 self.viewer = Some(viewer);
                             }
+                            Some(MediaViewerEvent::UploadEntry(id)) => {
+                                self.spawn_upload_job(
+                                    id,
+                                    viewer.entry.file_path.clone(),
+                                    self.settings.after_capture.auto_copy_uploaded_url,
+                                );
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::CopyUrl(url)) => {
+                                let _ = copy_text_to_clipboard(&url);
+                                self.set_status("Copied uploaded URL to clipboard");
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::TrimVideo {
+                                source,
+                                start_secs,
+                                end_secs,
+                            }) => {
+                                let tx = self.bg_job_tx.clone();
+                                let out_res = self.settings.generate_output_path("mp4");
+                                self.set_status("Trimming MP4 video clip in background...");
+                                thread::spawn(move || {
+                                    let res = out_res
+                                        .and_then(|out| trim_mp4_clip(&source, &out, start_secs, end_secs));
+                                    let _ = tx.send(BackgroundJobResult::TrimmedMp4(res));
+                                });
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::ConvertVideoToGif {
+                                source,
+                                start_secs,
+                                end_secs,
+                                fps,
+                                scale,
+                            }) => {
+                                let tx = self.bg_job_tx.clone();
+                                let out_res = self.settings.generate_output_path("gif");
+                                self.set_status("Exporting MP4 clip to animated GIF...");
+                                thread::spawn(move || {
+                                    let res = out_res.and_then(|out| {
+                                        convert_mp4_to_gif(&source, &out, start_secs, end_secs, fps, scale)
+                                    });
+                                    let _ = tx.send(BackgroundJobResult::ExportedGif(res));
+                                });
+                                self.viewer = Some(viewer);
+                            }
                             Some(MediaViewerEvent::DeleteEntry(id)) => {
                                 let _ = self.history.remove_entry(&id, true);
                                 self.dashboard_page =
@@ -1564,6 +2609,19 @@ impl RustyShareApp {
                                 let rendered = editor.document.render_flattened();
                                 let _ = copy_image_to_clipboard(&rendered);
                                 self.set_status("Copied annotated image to clipboard");
+                                self.editor = Some(editor);
+                            }
+                            EditorAction::Pin => {
+                                let rendered = editor.document.render_flattened();
+                                let label = editor
+                                    .source_file_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Edited Image")
+                                    .to_string();
+                                self.pinned_snips.pin_image(rendered, label);
+                                self.set_status("Pinned edited image to screen");
                                 self.editor = Some(editor);
                             }
                             EditorAction::Ocr => {
@@ -1673,6 +2731,66 @@ impl RustyShareApp {
                         self.dashboard_page = DashboardPage::History(MediaFilter::All);
                     }
                 }
+                DashboardPage::Tools => {
+                    let is_ac = self.auto_capture_region.is_some();
+                    if let Some(ev) = self.tools_view.render(
+                        ui,
+                        ctx,
+                        &palette,
+                        &mut self.settings,
+                        is_ac,
+                        self.auto_capture_count,
+                    ) {
+                        match ev {
+                            ToolsViewEvent::ScanQrFromScreen => {
+                                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScanQrRegion);
+                            }
+                            ToolsViewEvent::CopyImage(img) => {
+                                let _ = copy_image_to_clipboard(&img);
+                                self.set_status("Copied image to clipboard");
+                            }
+                            ToolsViewEvent::SaveImageToHistory { image, name_hint } => {
+                                match self.save_snapshot_image(&image, true, true) {
+                                    Ok(entry) => {
+                                        self.notify_snapshot_completed(&entry, &image);
+                                        self.set_status(format!("{name_hint} saved: {}", entry.file_name));
+                                    }
+                                    Err(err) => {
+                                        self.set_status(format!("Save failed: {err}"));
+                                    }
+                                }
+                            }
+                            ToolsViewEvent::PinImage { image, title } => {
+                                self.pinned_snips.pin_image(image, title);
+                                self.set_status("Pinned to screen");
+                            }
+                            ToolsViewEvent::SaveSettings => {
+                                let _ = self.settings.save();
+                                self.set_status("Saved utility settings");
+                            }
+                            ToolsViewEvent::StartAutoCaptureRegion => {
+                                self.open_capture_overlay(
+                                    ctx,
+                                    CaptureOverlayPurpose::PickAutoCaptureRegion,
+                                );
+                            }
+                            ToolsViewEvent::StartAutoCaptureFullscreen => {
+                                self.auto_capture_region = Some(get_primary_monitor_rect());
+                                self.auto_capture_next_at = Some(Instant::now());
+                                self.auto_capture_count = 0;
+                                self.set_status("Started fullscreen Auto Capture");
+                            }
+                            ToolsViewEvent::StopAutoCapture => {
+                                self.auto_capture_region = None;
+                                self.auto_capture_next_at = None;
+                                self.set_status("Stopped Auto Capture");
+                            }
+                            ToolsViewEvent::Status(msg) => {
+                                self.set_status(msg);
+                            }
+                        }
+                    }
+                }
                 DashboardPage::Hotkeys => {
                     if self.hotkeys_view.render(
                         ui,
@@ -1748,6 +2866,88 @@ impl RustyShareApp {
                     self.open_image_file_in_editor(ctx, &entry.file_path);
                 }
             }
+            HistoryGridEvent::PinImage(id) => {
+                if let Some(entry) = self.history.find_by_id(&id).cloned() {
+                    if let Ok(img) = image::open(&entry.file_path) {
+                        self.pinned_snips.pin_image(img.to_rgba8(), entry.file_name);
+                        self.set_status("Pinned image to screen");
+                    }
+                }
+            }
+            HistoryGridEvent::DecodeQr(id) => {
+                if let Some(entry) = self.history.find_by_id(&id).cloned() {
+                    if let Ok(img) = image::open(&entry.file_path) {
+                        match decode_qr_from_image(&img.to_rgba8()) {
+                            Ok(payloads) => {
+                                if let Some(first) = payloads.first() {
+                                    let _ = copy_text_to_clipboard(first);
+                                }
+                                self.set_status("Decoded QR code (copied to clipboard)");
+                                self.tools_view.set_decoded_qr(payloads);
+                            }
+                            Err(err) => {
+                                self.set_status(err.clone());
+                                self.tools_view.set_decoded_qr_error(err);
+                            }
+                        }
+                        self.dashboard_page = DashboardPage::Tools;
+                    }
+                }
+            }
+            HistoryGridEvent::ToggleFavorite(id) => {
+                if let Ok(fav) = self.history.toggle_favorite(&id) {
+                    self.set_status(if fav {
+                        "Added to Favorites ★"
+                    } else {
+                        "Removed from Favorites"
+                    });
+                }
+            }
+            HistoryGridEvent::UpdateTags { id, tags } => {
+                if self.history.set_tags(&id, tags).is_ok() {
+                    self.set_status("Updated item tags");
+                }
+            }
+            HistoryGridEvent::DragOutFile(path) => {
+                log::info!("DragOutFile triggered for {}", path.display());
+                set_crash_breadcrumb("drag_out_file");
+                if win32_dragdrop::start_external_file_drag(&[path]) {
+                    self.set_status("Dragging file — drop onto target application");
+                }
+            }
+            HistoryGridEvent::BatchDelete(ids) => {
+                if let Ok(count) = self.history.remove_entries(&ids, true) {
+                    for id in &ids {
+                        self.history_grid.invalidate_texture(id);
+                    }
+                    self.set_status(format!("Deleted {count} item(s)"));
+                }
+            }
+            HistoryGridEvent::BatchCombine { ids, vertical } => {
+                let mut imgs = Vec::new();
+                for id in &ids {
+                    if let Some(entry) = self.history.find_by_id(id) {
+                        if let Ok(img) = image::open(&entry.file_path) {
+                            imgs.push(img.to_rgba8());
+                        }
+                    }
+                }
+                let dir = if vertical {
+                    CombineDirection::Vertical
+                } else {
+                    CombineDirection::Horizontal
+                };
+                match combine_images(&imgs, dir, 8, [24, 26, 32, 255]) {
+                    Ok(combined) => match self.save_snapshot_image(&combined, true, true) {
+                        Ok(entry) => {
+                            self.notify_snapshot_completed(&entry, &combined);
+                            self.set_status(format!("Combined {} images → {}", imgs.len(), entry.file_name));
+                        }
+                        Err(err) => self.set_status(format!("Combine save failed: {err}")),
+                    },
+                    Err(err) => self.set_status(err),
+                }
+            }
             HistoryGridEvent::OcrItem(id) => {
                 if let Some(entry) = self.history.find_by_id(&id).cloned() {
                     match image::open(&entry.file_path) {
@@ -1779,6 +2979,21 @@ impl RustyShareApp {
                     self.set_status("Copied file path to clipboard");
                 }
             }
+            HistoryGridEvent::UploadEntry(id) => {
+                if let Some(entry) = self.history.find_by_id(&id).cloned() {
+                    self.spawn_upload_job(
+                        entry.id,
+                        entry.file_path,
+                        self.settings.after_capture.auto_copy_uploaded_url,
+                    );
+                }
+            }
+            HistoryGridEvent::CopyUploadedUrl(id) => {
+                if let Some(url) = self.history.find_by_id(&id).and_then(|e| e.uploaded_url.clone()) {
+                    let _ = copy_text_to_clipboard(&url);
+                    self.set_status("Copied uploaded URL to clipboard");
+                }
+            }
             HistoryGridEvent::RevealInExplorer(id) => {
                 if let Some(entry) = self.history.find_by_id(&id) {
                     win32_window::reveal_file_in_explorer(&entry.file_path);
@@ -1788,6 +3003,71 @@ impl RustyShareApp {
                 let _ = self.history.remove_entry(&id, delete_file);
                 self.history_grid.invalidate_texture(&id);
                 self.set_status("Removed item from history");
+            }
+        }
+    }
+
+    fn spawn_upload_job(&mut self, entry_id: String, file_path: PathBuf, copy_url: bool) {
+        let up_settings = self.settings.uploader.clone();
+        let short_settings = self.settings.url_shortener.clone();
+        let tx = self.bg_job_tx.clone();
+        self.set_status(format!(
+            "Uploading {} via {}...",
+            file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("capture"),
+            up_settings.provider.label()
+        ));
+        thread::spawn(move || {
+            let outcome = upload_file_with_settings(&file_path, &up_settings, &short_settings);
+            let _ = tx.send(BackgroundJobResult::Uploaded {
+                entry_id,
+                copy_url,
+                outcome,
+            });
+        });
+    }
+
+    fn process_watch_folder_hit(&mut self, hit: crate::uploader::WatchFolderHit) {
+        let ext = hit
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = match ext.as_str() {
+            "gif" => MediaKind::Gif,
+            "mp4" | "webm" => MediaKind::Video,
+            "wav" | "m4a" => MediaKind::Audio,
+            _ => MediaKind::Image,
+        };
+        let (mut w, mut h) = (0u32, 0u32);
+        let mut thumb = None;
+        if kind == MediaKind::Image {
+            if let Ok(img) = image::open(&hit.file_path) {
+                let mut rgba = img.to_rgba8();
+                if hit.apply_effects {
+                    rgba = apply_effect_preset(&rgba, &self.settings.image_effect_preset);
+                    let _ = save_image_to_file(&rgba, &hit.file_path, self.settings.image_format);
+                }
+                w = rgba.width();
+                h = rgba.height();
+                let tname = format!("{}_watch_thumb.png", uuid::Uuid::new_v4());
+                thumb = crate::capture::generate_thumbnail(
+                    &rgba,
+                    &AppSettings::thumbnails_directory().join(tname),
+                    480,
+                    300,
+                )
+                .ok();
+            }
+        }
+        let entry = HistoryEntry::new(hit.file_path.clone(), thumb, kind, w, h, None);
+        if let Ok(added) = self.history.add_entry(entry) {
+            self.set_status(format!("Watch folder ingested {}", added.file_name));
+            if hit.auto_upload {
+                self.spawn_upload_job(added.id, added.file_path, hit.copy_url);
             }
         }
     }
@@ -1853,9 +3133,11 @@ fn titlebar_icon_button(
     icon: SidebarIcon,
     active: bool,
     danger_hover: bool,
-    tooltip: &str,
+    tip_summary: &str,
+    tip_usage: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(30.0, 26.0), egui::Sense::click());
+    let (rect, raw_resp) = ui.allocate_exact_size(egui::Vec2::new(30.0, 26.0), egui::Sense::click());
+    let resp = with_usage_tip(raw_resp, tip_summary, tip_usage);
     let hovered = resp.hovered();
     let fill = if active {
         palette.accent
@@ -1897,7 +3179,7 @@ fn titlebar_icon_button(
     }
     let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::new(16.0, 16.0));
     paint_sidebar_icon(ui.painter(), icon_rect, icon, fg);
-    resp.on_hover_text(tooltip).clicked()
+    resp.clicked()
 }
 
 fn build_wake_fn(ctx: egui::Context, hwnd: Option<isize>) -> Arc<dyn Fn() + Send + Sync> {

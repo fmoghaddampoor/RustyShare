@@ -1,7 +1,7 @@
 use crate::capture::copy_text_to_clipboard;
 use crate::logging::current_session_log_path;
 use crate::ui::icons::paint_rustyshare_emblem;
-use crate::ui::theme::AppPalette;
+use crate::ui::theme::{with_usage_tip, AppPalette};
 use crate::ui::win32_window;
 use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 
@@ -129,23 +129,45 @@ pub fn render_about_dialog(
 
             // `&mut &str` is natively read-only and fully selectable for mouse + Ctrl+C + context menu
             let mut readonly_slice = log_str.as_str();
-            let path_resp = ui.add(
-                egui::TextEdit::singleline(&mut readonly_slice)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(ui.available_width()),
+            let path_resp = with_usage_tip(
+                ui.add(
+                    egui::TextEdit::singleline(&mut readonly_slice)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width()),
+                ),
+                "Active Session Log File",
+                "Select and press Ctrl+C or right-click to copy, open, or reveal log.",
             );
             path_resp.context_menu(|ui| {
                 ui.set_min_width(170.0);
-                if ui.button("Copy Log Path").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy Log Path"),
+                    "Copy Log Path",
+                    "Copy the full file path of the current log to clipboard.",
+                )
+                .clicked()
+                {
                     let _ = copy_text_to_clipboard(&log_str);
                     toast = Some("Copied session log path to clipboard");
                     ui.close_menu();
                 }
-                if ui.button("Open Log").clicked() {
+                if with_usage_tip(
+                    ui.button("Open Log"),
+                    "Open Log in Text Editor",
+                    "Open in Notepad++ if installed, otherwise Windows Notepad.",
+                )
+                .clicked()
+                {
                     toast = Some(win32_window::open_log_in_text_editor(&log_path));
                     ui.close_menu();
                 }
-                if ui.button("Reveal Log in Explorer").clicked() {
+                if with_usage_tip(
+                    ui.button("Reveal Log in Explorer"),
+                    "Reveal in Explorer",
+                    "Highlight this log file inside Windows File Explorer.",
+                )
+                .clicked()
+                {
                     win32_window::reveal_file_in_explorer(&log_path);
                     ui.close_menu();
                 }
@@ -154,22 +176,36 @@ pub fn render_about_dialog(
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                if ui
-                    .add(
+                if with_usage_tip(
+                    ui.add(
                         egui::Button::new(RichText::new("Open Log").color(Color32::WHITE))
                             .fill(palette.accent),
-                    )
-                    .on_hover_text("Open in Notepad++ if installed, otherwise Notepad")
-                    .clicked()
+                    ),
+                    "Open Session Log",
+                    "Open in Notepad++ if installed, otherwise Notepad, to inspect diagnostics/crashes.",
+                )
+                .clicked()
                 {
                     toast = Some(win32_window::open_log_in_text_editor(&log_path));
                 }
 
-                if ui.button("Reveal Log").clicked() {
+                if with_usage_tip(
+                    ui.button("Reveal Log"),
+                    "Reveal Log in Explorer",
+                    "Open `%APPDATA%\\RustyShare\\logs` and select the active log file.",
+                )
+                .clicked()
+                {
                     win32_window::reveal_file_in_explorer(&log_path);
                 }
 
-                if ui.button("Copy Log Path").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy Log Path"),
+                    "Copy Log File Path",
+                    "Copy the full path of this session log to clipboard.",
+                )
+                .clicked()
+                {
                     let _ = copy_text_to_clipboard(&log_str);
                     toast = Some("Copied session log path to clipboard");
                 }

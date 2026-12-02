@@ -636,6 +636,7 @@ impl McpServerContext {
         let kind = match done.mode {
             crate::recording::RecordingMode::Video => MediaKind::Video,
             crate::recording::RecordingMode::Gif => MediaKind::Gif,
+            crate::recording::RecordingMode::Audio => MediaKind::Audio,
         };
         let entry = HistoryEntry::new(
             done.file_path,
@@ -665,6 +666,7 @@ impl McpServerContext {
             "image" => MediaFilter::Images,
             "gif" => MediaFilter::Gifs,
             "video" => MediaFilter::Videos,
+            "audio" => MediaFilter::Audio,
             _ => MediaFilter::All,
         };
         let items: Vec<&HistoryEntry> = self.history.filter(filter, search).into_iter().take(limit).collect();

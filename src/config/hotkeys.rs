@@ -7,12 +7,15 @@ use std::fmt;
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyAction {
     CaptureRegion,
+    RepeatLastRegion,
     CaptureFullscreen,
+    CaptureMonitor,
     CaptureActiveWindow,
     OcrRegion,
     RecordVideoRegion,
     RecordVideoFullscreen,
     RecordGifRegion,
+    RecordAudio,
     StopRecording,
     OpenLastInEditor,
 }
@@ -22,12 +25,15 @@ impl HotkeyAction {
     pub fn all() -> &'static [HotkeyAction] {
         &[
             HotkeyAction::CaptureRegion,
+            HotkeyAction::RepeatLastRegion,
             HotkeyAction::CaptureFullscreen,
+            HotkeyAction::CaptureMonitor,
             HotkeyAction::CaptureActiveWindow,
             HotkeyAction::OcrRegion,
             HotkeyAction::RecordVideoRegion,
             HotkeyAction::RecordVideoFullscreen,
             HotkeyAction::RecordGifRegion,
+            HotkeyAction::RecordAudio,
             HotkeyAction::StopRecording,
             HotkeyAction::OpenLastInEditor,
         ]
@@ -37,12 +43,15 @@ impl HotkeyAction {
     pub fn label(self) -> &'static str {
         match self {
             HotkeyAction::CaptureRegion => "Capture Region (Live Annotate)",
+            HotkeyAction::RepeatLastRegion => "Repeat Last Region",
             HotkeyAction::CaptureFullscreen => "Capture Fullscreen",
+            HotkeyAction::CaptureMonitor => "Capture Target Monitor",
             HotkeyAction::CaptureActiveWindow => "Capture Active Window",
             HotkeyAction::OcrRegion => "OCR Text from Region",
             HotkeyAction::RecordVideoRegion => "Record Video (Region)",
             HotkeyAction::RecordVideoFullscreen => "Record Video (Fullscreen)",
             HotkeyAction::RecordGifRegion => "Record GIF (Region)",
+            HotkeyAction::RecordAudio => "Record Audio Only (WAV/M4A)",
             HotkeyAction::StopRecording => "Stop Active Recording",
             HotkeyAction::OpenLastInEditor => "Open Last Capture in Editor",
         }
@@ -52,13 +61,16 @@ impl HotkeyAction {
     pub fn description(self) -> &'static str {
         match self {
             HotkeyAction::CaptureRegion => "Select a screen region and annotate immediately",
+            HotkeyAction::RepeatLastRegion => "Re-capture the exact last selected region immediately",
             HotkeyAction::CaptureFullscreen => "Capture the entire virtual desktop",
+            HotkeyAction::CaptureMonitor => "Capture the configured target monitor",
             HotkeyAction::CaptureActiveWindow => "Capture the currently focused window",
             HotkeyAction::OcrRegion => "Select a screen region and extract text via Windows OCR",
-            HotkeyAction::RecordVideoRegion => "Select a region and record MP4 video with audio",
-            HotkeyAction::RecordVideoFullscreen => "Record MP4 video with audio across the primary screen",
+            HotkeyAction::RecordVideoRegion => "Select a region and record MP4/WebM video with audio",
+            HotkeyAction::RecordVideoFullscreen => "Record video with audio across the primary screen",
             HotkeyAction::RecordGifRegion => "Select a region and record an animated GIF",
-            HotkeyAction::StopRecording => "Stop any active video or GIF recording",
+            HotkeyAction::RecordAudio => "Record desktop loopback and microphone audio to WAV or M4A",
+            HotkeyAction::StopRecording => "Stop any active video, GIF, or audio recording",
             HotkeyAction::OpenLastInEditor => "Open the most recent image capture in the editor",
         }
     }
@@ -70,6 +82,20 @@ impl fmt::Display for HotkeyAction {
     }
 }
 
+/// Optional per-hotkey task overrides and external post-capture CLI action.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyTaskOverride {
+    pub enabled: bool,
+    pub copy_image_to_clipboard: Option<bool>,
+    pub save_image_to_file: Option<bool>,
+    pub open_in_editor: Option<bool>,
+    pub auto_upload: Option<bool>,
+    pub filename_template: Option<String>,
+    pub apply_image_effect: Option<bool>,
+    pub external_cli_command: Option<String>,
+}
+
 /// Serializable keybinding definition for a global hotkey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBinding {
@@ -79,6 +105,8 @@ pub struct HotkeyBinding {
     pub alt: bool,
     pub super_key: bool,
     pub key: String,
+    #[serde(default)]
+    pub task_override: Option<HotkeyTaskOverride>,
 }
 
 impl HotkeyBinding {
@@ -91,6 +119,7 @@ impl HotkeyBinding {
             alt,
             super_key,
             key: key.to_string(),
+            task_override: None,
         }
     }
 
@@ -103,6 +132,7 @@ impl HotkeyBinding {
             alt: false,
             super_key: false,
             key: String::new(),
+            task_override: None,
         }
     }
 
@@ -161,26 +191,47 @@ impl HotkeyBinding {
 #[serde(default)]
 pub struct HotkeySettings {
     pub capture_region: HotkeyBinding,
+    #[serde(default = "default_repeat_last_region")]
+    pub repeat_last_region: HotkeyBinding,
     pub capture_fullscreen: HotkeyBinding,
+    #[serde(default = "default_capture_monitor")]
+    pub capture_monitor: HotkeyBinding,
     pub capture_active_window: HotkeyBinding,
     pub ocr_region: HotkeyBinding,
     pub record_video_region: HotkeyBinding,
     pub record_video_fullscreen: HotkeyBinding,
     pub record_gif_region: HotkeyBinding,
+    #[serde(default = "default_record_audio")]
+    pub record_audio: HotkeyBinding,
     pub stop_recording: HotkeyBinding,
     pub open_last_in_editor: HotkeyBinding,
+}
+
+fn default_repeat_last_region() -> HotkeyBinding {
+    HotkeyBinding::new(true, true, false, false, "L")
+}
+
+fn default_capture_monitor() -> HotkeyBinding {
+    HotkeyBinding::new(true, false, true, false, "M")
+}
+
+fn default_record_audio() -> HotkeyBinding {
+    HotkeyBinding::new(true, true, false, false, "U")
 }
 
 impl Default for HotkeySettings {
     fn default() -> Self {
         Self {
             capture_region: HotkeyBinding::new(true, true, false, false, "S"),
+            repeat_last_region: default_repeat_last_region(),
             capture_fullscreen: HotkeyBinding::new(true, true, false, false, "F"),
+            capture_monitor: default_capture_monitor(),
             capture_active_window: HotkeyBinding::new(true, true, false, false, "W"),
             ocr_region: HotkeyBinding::new(true, true, false, false, "O"),
             record_video_region: HotkeyBinding::new(true, true, false, false, "R"),
             record_video_fullscreen: HotkeyBinding::new(true, false, true, false, "R"),
             record_gif_region: HotkeyBinding::new(true, true, false, false, "G"),
+            record_audio: default_record_audio(),
             stop_recording: HotkeyBinding::new(true, true, false, false, "X"),
             open_last_in_editor: HotkeyBinding::new(true, true, false, false, "E"),
         }
@@ -192,12 +243,15 @@ impl HotkeySettings {
     pub fn get(&self, action: HotkeyAction) -> &HotkeyBinding {
         match action {
             HotkeyAction::CaptureRegion => &self.capture_region,
+            HotkeyAction::RepeatLastRegion => &self.repeat_last_region,
             HotkeyAction::CaptureFullscreen => &self.capture_fullscreen,
+            HotkeyAction::CaptureMonitor => &self.capture_monitor,
             HotkeyAction::CaptureActiveWindow => &self.capture_active_window,
             HotkeyAction::OcrRegion => &self.ocr_region,
             HotkeyAction::RecordVideoRegion => &self.record_video_region,
             HotkeyAction::RecordVideoFullscreen => &self.record_video_fullscreen,
             HotkeyAction::RecordGifRegion => &self.record_gif_region,
+            HotkeyAction::RecordAudio => &self.record_audio,
             HotkeyAction::StopRecording => &self.stop_recording,
             HotkeyAction::OpenLastInEditor => &self.open_last_in_editor,
         }
@@ -207,12 +261,15 @@ impl HotkeySettings {
     pub fn get_mut(&mut self, action: HotkeyAction) -> &mut HotkeyBinding {
         match action {
             HotkeyAction::CaptureRegion => &mut self.capture_region,
+            HotkeyAction::RepeatLastRegion => &mut self.repeat_last_region,
             HotkeyAction::CaptureFullscreen => &mut self.capture_fullscreen,
+            HotkeyAction::CaptureMonitor => &mut self.capture_monitor,
             HotkeyAction::CaptureActiveWindow => &mut self.capture_active_window,
             HotkeyAction::OcrRegion => &mut self.ocr_region,
             HotkeyAction::RecordVideoRegion => &mut self.record_video_region,
             HotkeyAction::RecordVideoFullscreen => &mut self.record_video_fullscreen,
             HotkeyAction::RecordGifRegion => &mut self.record_gif_region,
+            HotkeyAction::RecordAudio => &mut self.record_audio,
             HotkeyAction::StopRecording => &mut self.stop_recording,
             HotkeyAction::OpenLastInEditor => &mut self.open_last_in_editor,
         }

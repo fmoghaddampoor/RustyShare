@@ -4,7 +4,7 @@ use crate::ocr::{list_supported_ocr_languages, recognize_rgba_image, OcrLanguage
 use crate::ui::about_dialog::{
     apply_dialog_drag_cursor, centered_pos_in_bounds, paint_bottom_right_resize_grip,
 };
-use crate::ui::theme::AppPalette;
+use crate::ui::theme::{with_usage_tip, AppPalette};
 use crate::ui::win32_window;
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
 use image::RgbaImage;
@@ -142,13 +142,20 @@ impl OcrDialogState {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 26.0;
                     ui.label(
                         RichText::new(format!("Source: {}", self.source_label))
                             .strong()
                             .color(palette.text_primary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Re-run OCR").clicked() {
+                        if with_usage_tip(
+                            ui.button("Re-run OCR"),
+                            "Re-run Windows OCR",
+                            "Re-scan the source image using the currently selected OCR language.",
+                        )
+                        .clicked()
+                        {
                             re_run = true;
                         }
                         let current_label = self
@@ -161,7 +168,7 @@ impl OcrDialogState {
                                     .map(|l| format!("{} [{}]", l.display_name, l.tag))
                             })
                             .unwrap_or_else(|| "Auto (Profile Language)".to_string());
-                        egui::ComboBox::from_id_salt("ocr_lang_combo")
+                        let lang_combo = egui::ComboBox::from_id_salt("ocr_lang_combo")
                             .selected_text(current_label)
                             .width(235.0)
                             .show_ui(ui, |ui| {
@@ -189,6 +196,11 @@ impl OcrDialogState {
                                     }
                                 }
                             });
+                        with_usage_tip(
+                            lang_combo.response,
+                            "OCR Recognition Language",
+                            "Choose an installed Windows OCR language pack; automatically re-runs scan.",
+                        );
                     });
                 });
 
@@ -206,16 +218,34 @@ impl OcrDialogState {
                                 .size(12.0)
                                 .color(palette.warning),
                         );
-                        if ui.button("Install Pack (Admin)").clicked() {
+                        if with_usage_tip(
+                            ui.button("Install Pack (Admin)"),
+                            "Install Windows OCR Language Pack",
+                            "Launch elevated installer to add OCR capability for this language.",
+                        )
+                        .clicked()
+                        {
                             win32_window::install_ocr_language_pack_elevated(&tag_owned);
                             toast = Some("Launched elevated Windows OCR pack installer");
                         }
-                        if ui.button("Windows Settings...").clicked() {
+                        if with_usage_tip(
+                            ui.button("Windows Settings..."),
+                            "Open Windows Language Settings",
+                            "Manage Windows speech/OCR language packs in System Settings.",
+                        )
+                        .clicked()
+                        {
                             let _ = std::process::Command::new("explorer.exe")
                                 .arg("ms-settings:regionlanguage")
                                 .spawn();
                         }
-                        if ui.button("Refresh").clicked() {
+                        if with_usage_tip(
+                            ui.button("Refresh"),
+                            "Refresh Language Packs",
+                            "Re-check installed Windows OCR packs and re-run recognition.",
+                        )
+                        .clicked()
+                        {
                             self.available_languages = list_supported_ocr_languages();
                             re_run = true;
                         }
@@ -243,26 +273,40 @@ impl OcrDialogState {
                 egui::ScrollArea::vertical()
                     .max_height(text_h)
                     .show(ui, |ui| {
-                        ui.add_sized(
+                        let txt = ui.add_sized(
                             Vec2::new(ui.available_width(), text_h),
                             egui::TextEdit::multiline(&mut self.extracted_text)
                                 .font(egui::TextStyle::Monospace),
+                        );
+                        with_usage_tip(
+                            txt,
+                            "Extracted OCR Text",
+                            "Edit recognized text inline if needed, or press Copy All Text below.",
                         );
                     });
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
+                    if with_usage_tip(
+                        ui.add(
                             egui::Button::new(RichText::new("Copy All Text").color(Color32::WHITE))
                                 .fill(palette.accent),
-                        )
-                        .clicked()
+                        ),
+                        "Copy All OCR Text",
+                        "Copy the full recognized text block to the clipboard.",
+                    )
+                    .clicked()
                     {
                         let _ = copy_text_to_clipboard(&self.extracted_text);
                         toast = Some("Copied OCR text to clipboard");
                     }
-                    if ui.button("Close").clicked() {
+                    if with_usage_tip(
+                        ui.button("Close"),
+                        "Close OCR Window",
+                        "Dismiss OCR dialog (shortcut: Esc).",
+                    )
+                    .clicked()
+                    {
                         close_clicked = true;
                     }
                 });

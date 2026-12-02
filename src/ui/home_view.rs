@@ -1,7 +1,7 @@
 use crate::config::{AppSettings, HotkeyAction};
 use crate::hotkeys::HotkeyManager;
-use crate::ui::theme::AppPalette;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, RichText, Stroke, Ui, Vec2};
+use crate::ui::theme::{with_usage_tip, AppPalette};
+use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Ui, Vec2};
 
 /// Events emitted by the ShareX 22.5-style Shortcuts-on-Load Home card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub fn render_home_shortcuts_card(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let avail_h = ui.available_height();
-            let top_pad = ((avail_h - 460.0) * 0.35).max(24.0);
+            let top_pad = ((avail_h - 620.0) * 0.35).max(12.0);
             ui.add_space(top_pad);
 
             ui.vertical_centered(|ui| {
@@ -34,7 +34,7 @@ pub fn render_home_shortcuts_card(
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(28, 24));
+                    .inner_margin(egui::Margin::symmetric(28, 18));
 
                 frame.show(ui, |ui| {
                     ui.set_width(card_w);
@@ -65,7 +65,7 @@ pub fn render_home_shortcuts_card(
                         );
                     });
 
-                    ui.add_space(18.0);
+                    ui.add_space(12.0);
 
                     for (idx, &action) in HotkeyAction::all().iter().enumerate() {
                         if idx > 0 {
@@ -82,10 +82,10 @@ pub fn render_home_shortcuts_card(
                             None => (palette.accent, "Click to run action"),
                         };
 
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             let (check_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(22.0, 26.0),
+                                Vec2::new(22.0, 24.0),
                                 egui::Sense::hover(),
                             );
                             paint_check_circle(ui.painter(), check_rect.center(), 8.5, icon_color);
@@ -99,28 +99,41 @@ pub fn render_home_shortcuts_card(
                             );
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let shortcut_disp = binding.display_string();
                                 let action_btn = egui::Button::new(
                                     RichText::new(action.label())
-                                        .size(13.5)
+                                        .size(13.0)
                                         .color(palette.text_primary),
                                 )
                                 .fill(palette.card_header_bg)
                                 .stroke(Stroke::new(1.0_f32, palette.card_border))
-                                .min_size(Vec2::new(260.0, 28.0));
-                                if ui.add(action_btn).on_hover_text(tooltip).clicked() {
+                                .min_size(Vec2::new(260.0, 24.0));
+                                if with_usage_tip(
+                                    ui.add(action_btn),
+                                    action.description(),
+                                    &format!("{tooltip}. Global shortcut: {shortcut_disp}."),
+                                )
+                                .clicked()
+                                {
                                     event = Some(HomeViewEvent::TriggerAction(action));
                                 }
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                     }
 
-                    ui.add_space(16.0);
-                    ui.separator();
                     ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        if ui.button("Hotkey settings...").clicked() {
+                        if with_usage_tip(
+                            ui.button("Hotkey settings..."),
+                            "Configure Global Hotkeys & Task Overrides",
+                            "Customize key bindings or assign per-hotkey after-capture rules & scripts.",
+                        )
+                        .clicked()
+                        {
                             event = Some(HomeViewEvent::OpenHotkeySettings);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -129,14 +142,17 @@ pub fn render_home_shortcuts_card(
                             } else {
                                 format!("View History ({history_count})")
                             };
-                            if ui
-                                .add(
+                            if with_usage_tip(
+                                ui.add(
                                     egui::Button::new(
                                         RichText::new(hist_label).color(Color32::WHITE),
                                     )
                                     .fill(palette.accent),
-                                )
-                                .clicked()
+                                ),
+                                "Browse Capture History",
+                                "View, edit, search, pin, combine, upload, or drag captures out.",
+                            )
+                            .clicked()
                             {
                                 event = Some(HomeViewEvent::OpenHistory);
                             }
@@ -165,11 +181,16 @@ fn paint_keyboard_glyph(painter: &egui::Painter, rect: egui::Rect, color: Color3
         Stroke::new(1.5_f32, color),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "⌨",
-        FontId::proportional(11.0),
-        color,
+    let top_y = rect.min.y + 4.5;
+    let mid_y = rect.min.y + 8.0;
+    let bot_y = rect.max.y - 3.8;
+    for i in 0..4 {
+        let kx = rect.min.x + 4.0 + (i as f32) * 4.5;
+        painter.line_segment([Pos2::new(kx, top_y), Pos2::new(kx + 2.5, top_y)], Stroke::new(1.4_f32, color));
+        painter.line_segment([Pos2::new(kx, mid_y), Pos2::new(kx + 2.5, mid_y)], Stroke::new(1.4_f32, color));
+    }
+    painter.line_segment(
+        [Pos2::new(rect.min.x + 6.5, bot_y), Pos2::new(rect.max.x - 6.5, bot_y)],
+        Stroke::new(1.6_f32, color),
     );
 }

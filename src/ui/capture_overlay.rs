@@ -1,24 +1,29 @@
 use crate::capture::{copy_text_to_clipboard, CaptureRect, MonitorInfo, WindowInfo};
 use crate::editor::{rasterize_annotations, Annotation, AnnotationStyle, AnnotationTool, EditorDocument};
 use crate::ui::editor_canvas::{
-    build_in_progress_annotation, paint_annotations_preview, render_editor_save_bar,
+    build_in_progress_annotation, paint_annotations_preview_with_effects, render_editor_save_bar,
     render_editor_tools_bar, PendingTextBox, ToolbarCommand,
 };
-use crate::ui::theme::AppPalette;
+use crate::ui::theme::{with_usage_tip, AppPalette};
 use egui::{
     Align2, Area, Color32, ColorImage, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use image::RgbaImage;
+use std::collections::HashMap;
 
 /// Purpose of the fullscreen desktop region overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureOverlayPurpose {
     SnapshotAnnotate,
     OcrRegion,
+    ScanQrRegion,
+    ScreenRuler,
     ColorPicker,
     PickVideoRegion,
     PickGifRegion,
+    PickScrollingRegion,
+    PickAutoCaptureRegion,
 }
 
 /// Outcome returned when the user completes or cancels the fullscreen overlay.
@@ -30,10 +35,15 @@ pub enum OverlayOutcome {
         copy_to_clipboard: bool,
         save_to_file: bool,
     },
+    PinImage(RgbaImage),
     OcrRegionImage(RgbaImage),
+    QrRegionImage(RgbaImage),
+    RulerMeasured(String),
     ColorPicked(String),
     StartVideoRegion(CaptureRect),
     StartGifRegion(CaptureRect),
+    StartScrollingRegion(CaptureRect),
+    StartAutoCapture(CaptureRect),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +96,7 @@ pub struct CaptureOverlayState {
     move_sel_last_px: Option<[i32; 2]>,
     pending_text: Option<PendingTextBox>,
     copied_color_hint: Option<String>,
+    effect_cache: HashMap<String, TextureHandle>,
 }
 
 impl CaptureOverlayState {
@@ -140,6 +151,7 @@ impl CaptureOverlayState {
             move_sel_last_px: None,
             pending_text: None,
             copied_color_hint: None,
+            effect_cache: HashMap::new(),
         }
     }
 
@@ -166,9 +178,26 @@ impl CaptureOverlayState {
             CaptureOverlayPurpose::OcrRegion => {
                 OverlayOutcome::OcrRegionImage(self.crop_and_flatten(rect))
             }
+            CaptureOverlayPurpose::ScanQrRegion => {
+                OverlayOutcome::QrRegionImage(self.crop_and_flatten(rect))
+            }
+            CaptureOverlayPurpose::ScreenRuler => {
+                let diag = ((rect.width as f64).hypot(rect.height as f64)).max(0.0);
+                let angle = (rect.height as f64).atan2(rect.width as f64).to_degrees();
+                let summary = format!(
+                    "X: {}, Y: {}, W: {} px, H: {} px, Dist: {:.1} px, Angle: {:.1}°",
+                    rect.x, rect.y, rect.width, rect.height, diag, angle
+                );
+                let _ = copy_text_to_clipboard(&summary);
+                OverlayOutcome::RulerMeasured(summary)
+            }
             CaptureOverlayPurpose::ColorPicker => OverlayOutcome::Cancelled,
             CaptureOverlayPurpose::PickVideoRegion => OverlayOutcome::StartVideoRegion(rect),
             CaptureOverlayPurpose::PickGifRegion => OverlayOutcome::StartGifRegion(rect),
+            CaptureOverlayPurpose::PickScrollingRegion => {
+                OverlayOutcome::StartScrollingRegion(rect)
+            }
+            CaptureOverlayPurpose::PickAutoCaptureRegion => OverlayOutcome::StartAutoCapture(rect),
         }
     }
 
@@ -231,14 +260,14 @@ impl CaptureOverlayState {
         }
         if self.pending_text.is_none() && (arrow_delta.0 != 0 || arrow_delta.1 != 0) {
             if let Some(ref mut sel) = self.selection {
-                sel.x = (sel.x + arrow_delta.0).clamp(
-                    self.virtual_rect.x,
-                    self.virtual_rect.x + self.virtual_rect.width as i32 - sel.width as i32,
-                );
-                sel.y = (sel.y + arrow_delta.1).clamp(
-                    self.virtual_rect.y,
-                    self.virtual_rect.y + self.virtual_rect.height as i32 - sel.height as i32,
-                );
+                let max_x = (self.virtual_rect.x + self.virtual_rect.width as i32
+                    - sel.width as i32)
+                    .max(self.virtual_rect.x);
+                let max_y = (self.virtual_rect.y + self.virtual_rect.height as i32
+                    - sel.height as i32)
+                    .max(self.virtual_rect.y);
+                sel.x = (sel.x + arrow_delta.0).clamp(self.virtual_rect.x, max_x);
+                sel.y = (sel.y + arrow_delta.1).clamp(self.virtual_rect.y, max_y);
             }
         }
         if undo {
@@ -389,6 +418,45 @@ impl CaptureOverlayState {
                             StrokeKind::Outside,
                         );
                     }
+                    if self.purpose == CaptureOverlayPurpose::ScreenRuler {
+                        let a = sel_screen.left_top();
+                        let b = sel_screen.right_bottom();
+                        let diag = (sel.width as f64).hypot(sel.height as f64);
+                        let angle = (sel.height as f64).atan2(sel.width as f64).to_degrees();
+                        painter.line_segment(
+                            [a, b],
+                            Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
+                        );
+                        let ruler_txt = format!(
+                            "W: {} px  H: {} px  ·  Dist: {:.1} px  ·  Angle: {:.1}°  (Enter: Copy & Close)",
+                            sel.width, sel.height, diag, angle
+                        );
+                        let badge_r = Rect::from_min_size(
+                            Pos2::new(
+                                (sel_screen.min.x + 8.0).min(screen_rect.max.x - 460.0).max(10.0),
+                                (sel_screen.min.y - 32.0).max(screen_rect.min.y + 10.0),
+                            ),
+                            Vec2::new(450.0, 24.0),
+                        );
+                        painter.rect_filled(
+                            badge_r,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(15, 18, 26, 232),
+                        );
+                        painter.rect_stroke(
+                            badge_r,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, Color32::from_rgb(250, 204, 21)),
+                            StrokeKind::Inside,
+                        );
+                        painter.text(
+                            badge_r.center(),
+                            Align2::CENTER_CENTER,
+                            ruler_txt,
+                            FontId::monospace(11.5),
+                            Color32::WHITE,
+                        );
+                    }
                 } else if self.active_tool == AnnotationTool::Select {
                     if let Some((ref target_label, target_rect)) = self.hovered_target {
                         let target_screen = capture_rect_to_screen(target_rect);
@@ -427,9 +495,13 @@ impl CaptureOverlayState {
                         } else {
                             target_screen.min.y + 10.0
                         };
+                        let min_x = screen_rect.min.x + 10.0;
+                        let max_x = (screen_rect.max.x - badge_w - 10.0).max(min_x);
+                        let min_y = screen_rect.min.y + 10.0;
+                        let max_y = (screen_rect.max.y - 36.0).max(min_y);
                         let badge_pos = Pos2::new(
-                            (target_screen.min.x + 12.0).clamp(screen_rect.min.x + 10.0, (screen_rect.max.x - badge_w - 10.0).max(10.0)),
-                            min_top_y.clamp(screen_rect.min.y + 10.0, (screen_rect.max.y - 36.0).max(10.0)),
+                            (target_screen.min.x + 12.0).clamp(min_x, max_x),
+                            min_top_y.clamp(min_y, max_y),
                         );
                         let badge_rect = Rect::from_min_size(badge_pos, Vec2::new(badge_w, 24.0));
                         painter.rect_filled(
@@ -468,13 +540,14 @@ impl CaptureOverlayState {
                         &self.freehand_points,
                     );
                     let desktop_to_screen = |ix: f32, iy: f32| -> Pos2 { to_screen(ix, iy) };
-                    paint_annotations_preview(
+                    paint_annotations_preview_with_effects(
                         &painter,
                         &desktop_to_screen,
                         1.0 / scale_x.max(0.01),
                         &self.annot_doc.annotations,
                         self.annot_doc.selected_index,
                         in_progress.as_ref(),
+                        Some((&self.desktop_image, &mut self.effect_cache, ctx)),
                     );
                 }
 
@@ -625,6 +698,12 @@ impl CaptureOverlayState {
                                 save_to_file: false,
                             };
                         }
+                        ToolbarCommand::Pin => {
+                            self.last_completed_rect = Some(target_for_save);
+                            outcome = OverlayOutcome::PinImage(
+                                self.crop_and_flatten(target_for_save),
+                            );
+                        }
                         ToolbarCommand::Save => {
                             self.last_completed_rect = Some(target_for_save);
                             outcome = OverlayOutcome::SnapshotCompleted {
@@ -661,13 +740,23 @@ impl CaptureOverlayState {
                         };
                     }
                 }
-                CaptureOverlayPurpose::OcrRegion => {
+                CaptureOverlayPurpose::OcrRegion | CaptureOverlayPurpose::ScanQrRegion => {
                     if let Some(sel) = self.selection {
-                        outcome = OverlayOutcome::OcrRegionImage(self.crop_and_flatten(sel));
+                        outcome = self.complete_capture_rect(sel);
+                    }
+                }
+                CaptureOverlayPurpose::ScreenRuler => {
+                    if let Some(sel) = self.selection {
+                        if enter || copy_shortcut {
+                            outcome = self.complete_capture_rect(sel);
+                        }
                     }
                 }
                 CaptureOverlayPurpose::ColorPicker => {}
-                CaptureOverlayPurpose::PickVideoRegion | CaptureOverlayPurpose::PickGifRegion => {
+                CaptureOverlayPurpose::PickVideoRegion
+                | CaptureOverlayPurpose::PickGifRegion
+                | CaptureOverlayPurpose::PickScrollingRegion
+                | CaptureOverlayPurpose::PickAutoCaptureRegion => {
                     if let Some(sel) = self.selection {
                         let picker_w_id = Id::new("overlay_rec_picker_w");
                         let cached_w = ctx.data(|d| d.get_temp::<f32>(picker_w_id)).unwrap_or(440.0);
@@ -689,27 +778,44 @@ impl CaptureOverlayState {
                                         ui.horizontal(|ui| {
                                             let label = if self.purpose == CaptureOverlayPurpose::PickVideoRegion {
                                                 "Start Video Recording (Enter)"
-                                            } else {
+                                            } else if self.purpose == CaptureOverlayPurpose::PickGifRegion {
                                                 "Start GIF Recording (Enter)"
+                                            } else if self.purpose == CaptureOverlayPurpose::PickAutoCaptureRegion {
+                                                "Start Auto Capture (Enter)"
+                                            } else {
+                                                "Start Scrolling Capture (Enter)"
                                             };
-                                            if ui
-                                                .add(
+                                            let tip_desc = match self.purpose {
+                                                CaptureOverlayPurpose::PickVideoRegion => "Begin MP4/WebM video recording of the selected rectangle.",
+                                                CaptureOverlayPurpose::PickGifRegion => "Begin animated GIF recording of the selected rectangle.",
+                                                CaptureOverlayPurpose::PickAutoCaptureRegion => "Start repeating timed captures of this rectangle.",
+                                                _ => "Start automated scroll-and-stitch capture of this window/panel.",
+                                            };
+                                            if with_usage_tip(
+                                                ui.add(
                                                     egui::Button::new(
                                                         RichText::new(label).color(Color32::WHITE).strong(),
                                                     )
                                                     .fill(palette.danger)
                                                     .stroke(Stroke::new(1.0_f32, palette.danger)),
-                                                )
-                                                .clicked()
+                                                ),
+                                                label,
+                                                &format!("{tip_desc} Shortcut: Enter."),
+                                            )
+                                            .clicked()
                                             {
                                                 outcome = self.complete_capture_rect(sel);
                                             }
                                             if self.purpose == CaptureOverlayPurpose::PickVideoRegion {
                                                 ui.separator();
-                                                ui.label(
-                                                    RichText::new("Countdown:")
-                                                        .size(11.5)
-                                                        .color(palette.text_secondary),
+                                                with_usage_tip(
+                                                    ui.label(
+                                                        RichText::new("Countdown:")
+                                                            .size(11.5)
+                                                            .color(palette.text_secondary),
+                                                    ),
+                                                    "Pre-Recording Countdown",
+                                                    "Wait time before video capture begins (0s, 3s, or 5s).",
                                                 );
                                                 for secs in [0u32, 3, 5] {
                                                     let active = *video_countdown_secs == secs;
@@ -736,15 +842,33 @@ impl CaptureOverlayState {
                                                         },
                                                     ))
                                                     .min_size(Vec2::new(28.0, 22.0));
-                                                    if ui.add(pill).clicked() {
+                                                    if with_usage_tip(
+                                                        ui.add(pill),
+                                                        &format!("Countdown: {secs}s"),
+                                                        "Sets delay before video recording starts.",
+                                                    )
+                                                    .clicked()
+                                                    {
                                                         *video_countdown_secs = secs;
                                                     }
                                                 }
                                             }
-                                            if ui.button("Re-select").clicked() {
+                                            if with_usage_tip(
+                                                ui.button("Re-select"),
+                                                "Clear Selection Box",
+                                                "Clear current rectangle and drag a new region.",
+                                            )
+                                            .clicked()
+                                            {
                                                 self.selection = None;
                                             }
-                                            if ui.button("Cancel (Esc)").clicked() {
+                                            if with_usage_tip(
+                                                ui.button("Cancel (Esc)"),
+                                                "Cancel Capture",
+                                                "Exit overlay and return to RustyShare (shortcut: Esc).",
+                                            )
+                                            .clicked()
+                                            {
                                                 outcome = OverlayOutcome::Cancelled;
                                             }
                                         });
@@ -776,17 +900,33 @@ impl CaptureOverlayState {
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut pending.text)
-                                        .desired_width(220.0),
+                                let resp = with_usage_tip(
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut pending.text)
+                                            .desired_width(220.0),
+                                    ),
+                                    "Enter Annotation Text",
+                                    "Type your note, then press Enter or click Add.",
                                 );
                                 resp.request_focus();
-                                if ui.button("Add").clicked()
+                                if with_usage_tip(
+                                    ui.button("Add"),
+                                    "Place Text Annotation",
+                                    "Adds this label at the clicked position (shortcut: Enter).",
+                                )
+                                .clicked()
                                     || ctx.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     commit = true;
                                 }
-                                if ui.button("Cancel").clicked() || esc {
+                                if with_usage_tip(
+                                    ui.button("Cancel"),
+                                    "Discard Text Box",
+                                    "Cancel without adding text (shortcut: Esc).",
+                                )
+                                .clicked()
+                                    || esc
+                                {
                                     cancel = true;
                                 }
                             });
@@ -861,7 +1001,10 @@ impl CaptureOverlayState {
                         .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held));
                     match self.purpose {
                         CaptureOverlayPurpose::PickVideoRegion
-                        | CaptureOverlayPurpose::PickGifRegion => {
+                        | CaptureOverlayPurpose::PickGifRegion
+                        | CaptureOverlayPurpose::PickScrollingRegion
+                        | CaptureOverlayPurpose::PickAutoCaptureRegion
+                        | CaptureOverlayPurpose::ScreenRuler => {
                             self.selection = Some(target_rect);
                             return None;
                         }
@@ -1038,16 +1181,14 @@ impl CaptureOverlayState {
                         if let (Some(mut sel), Some(prev)) = (self.selection, self.move_sel_last_px) {
                             let dx = cur[0] - prev[0];
                             let dy = cur[1] - prev[1];
-                            sel.x = (sel.x + dx).clamp(
-                                self.virtual_rect.x,
-                                self.virtual_rect.x + self.virtual_rect.width as i32
-                                    - sel.width as i32,
-                            );
-                            sel.y = (sel.y + dy).clamp(
-                                self.virtual_rect.y,
-                                self.virtual_rect.y + self.virtual_rect.height as i32
-                                    - sel.height as i32,
-                            );
+                            let max_x = (self.virtual_rect.x + self.virtual_rect.width as i32
+                                - sel.width as i32)
+                                .max(self.virtual_rect.x);
+                            let max_y = (self.virtual_rect.y + self.virtual_rect.height as i32
+                                - sel.height as i32)
+                                .max(self.virtual_rect.y);
+                            sel.x = (sel.x + dx).clamp(self.virtual_rect.x, max_x);
+                            sel.y = (sel.y + dy).clamp(self.virtual_rect.y, max_y);
                             self.selection = Some(sel);
                         }
                         self.move_sel_last_px = Some(cur);
@@ -1107,7 +1248,10 @@ impl CaptureOverlayState {
                         .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held));
                     match self.purpose {
                         CaptureOverlayPurpose::PickVideoRegion
-                        | CaptureOverlayPurpose::PickGifRegion => {
+                        | CaptureOverlayPurpose::PickGifRegion
+                        | CaptureOverlayPurpose::PickScrollingRegion
+                        | CaptureOverlayPurpose::PickAutoCaptureRegion
+                        | CaptureOverlayPurpose::ScreenRuler => {
                             self.selection = Some(target_rect);
                         }
                         _ => {

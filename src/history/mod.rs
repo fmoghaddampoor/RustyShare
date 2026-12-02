@@ -13,15 +13,17 @@ pub enum MediaKind {
     Image,
     Gif,
     Video,
+    Audio,
 }
 
 impl MediaKind {
     /// Human-readable label for UI badges.
     pub fn label(self) -> &'static str {
         match self {
-            MediaKind::Image => "PNG/JPG",
+            MediaKind::Image => "Image",
             MediaKind::Gif => "GIF",
-            MediaKind::Video => "MP4",
+            MediaKind::Video => "Video",
+            MediaKind::Audio => "Audio",
         }
     }
 }
@@ -33,6 +35,7 @@ pub enum MediaFilter {
     Images,
     Gifs,
     Videos,
+    Audio,
 }
 
 impl MediaFilter {
@@ -43,6 +46,7 @@ impl MediaFilter {
             MediaFilter::Images => kind == MediaKind::Image,
             MediaFilter::Gifs => kind == MediaKind::Gif,
             MediaFilter::Videos => kind == MediaKind::Video,
+            MediaFilter::Audio => kind == MediaKind::Audio,
         }
     }
 }
@@ -60,6 +64,12 @@ pub struct HistoryEntry {
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub uploaded_url: Option<String>,
 }
 
 impl HistoryEntry {
@@ -89,6 +99,9 @@ impl HistoryEntry {
             duration_secs,
             size_bytes,
             created_at: Utc::now(),
+            favorite: false,
+            tags: Vec::new(),
+            uploaded_url: None,
         }
     }
 
@@ -268,25 +281,75 @@ impl HistoryStore {
 
     /// Removes an entry by ID and optionally deletes its media and thumbnail files from disk.
     pub fn remove_entry(&mut self, id: &str, delete_file: bool) -> Result<bool, String> {
-        let Some(pos) = self.entries.iter().position(|entry| entry.id == id) else {
-            return Ok(false);
-        };
-        let removed = self.entries.remove(pos);
-        if delete_file {
-            if removed.file_path.exists() {
-                let _ = fs::remove_file(&removed.file_path);
+        let removed_count = self.remove_entries(&[id.to_string()], delete_file)?;
+        Ok(removed_count > 0)
+    }
+
+    /// Removes multiple entries by ID and optionally deletes their media and thumbnail files.
+    pub fn remove_entries(&mut self, ids: &[String], delete_files: bool) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = Vec::new();
+        self.entries.retain(|entry| {
+            if ids.iter().any(|id| id == &entry.id) {
+                removed.push(entry.clone());
+                false
+            } else {
+                true
             }
-            if let Some(thumb) = removed.thumbnail_path {
-                if thumb.exists() {
-                    let _ = fs::remove_file(&thumb);
+        });
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        if delete_files {
+            for entry in &removed {
+                if entry.file_path.exists() {
+                    let _ = fs::remove_file(&entry.file_path);
+                }
+                if let Some(ref thumb) = entry.thumbnail_path {
+                    if thumb.exists() {
+                        let _ = fs::remove_file(thumb);
+                    }
                 }
             }
         }
         self.save()?;
+        Ok(removed.len())
+    }
+
+    /// Toggles the `favorite` star flag on entry `id` and persists.
+    pub fn toggle_favorite(&mut self, id: &str) -> Result<bool, String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.favorite = !entry.favorite;
+        let new_val = entry.favorite;
+        self.save()?;
+        Ok(new_val)
+    }
+
+    /// Replaces user tags on entry `id` and persists.
+    pub fn set_tags(&mut self, id: &str, tags: Vec<String>) -> Result<bool, String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.tags = tags;
+        self.save()?;
         Ok(true)
     }
 
-    /// Returns references to entries matching the filter and case-insensitive search query.
+    /// Stores the uploaded cloud URL for entry `id` and persists.
+    pub fn set_uploaded_url(&mut self, id: &str, url: String) -> Result<bool, String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.uploaded_url = Some(url);
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Returns references to entries matching the filter and case-insensitive search query (filename, path, or tags).
     pub fn filter(&self, filter: MediaFilter, search_query: &str) -> Vec<&HistoryEntry> {
         let query = search_query.trim().to_ascii_lowercase();
         self.entries
@@ -304,6 +367,10 @@ impl HistoryStore {
                         .to_string_lossy()
                         .to_ascii_lowercase()
                         .contains(&query)
+                    || entry
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&query))
             })
             .collect()
     }
