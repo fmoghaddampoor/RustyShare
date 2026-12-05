@@ -113,21 +113,28 @@ pub fn check_github_latest_release(repo: &str) -> Result<UpdateCheckInfo, String
     let mut asset_download_url = None;
     let mut asset_name = None;
     let mut installer_sha256 = None;
-    let setup_name = format!("RustyShare-Setup-{}.exe", tag.trim_start_matches(['v', 'V']));
+    let version = tag.trim_start_matches(['v', 'V']);
+    let installer_names = [
+        format!("RustyShare-{version}-x64.msi"),
+        format!("RustyShare-Setup-{version}.exe"),
+    ];
     let asset_prefix = format!("https://github.com/{clean_repo}/releases/download/");
     if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-        for a in assets {
-            if let (Some(name), Some(dl)) = (
-                a.get("name").and_then(|v| v.as_str()),
-                a.get("browser_download_url").and_then(|v| v.as_str()),
-            ) {
-                if name == setup_name && dl.starts_with(&asset_prefix) && dl.ends_with(&format!("/{setup_name}")) {
+        'installers: for setup_name in &installer_names {
+            for a in assets {
+                if let (Some(name), Some(dl)) = (
+                    a.get("name").and_then(|v| v.as_str()),
+                    a.get("browser_download_url").and_then(|v| v.as_str()),
+                ) {
+                    if name != setup_name || !dl.starts_with(&asset_prefix) || !dl.ends_with(&format!("/{setup_name}")) {
+                        continue;
+                    }
                     asset_name = Some(name.to_string());
                     asset_download_url = Some(dl.to_string());
                     installer_sha256 = a["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:"))
                         .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
                         .map(str::to_string);
-                    break;
+                    break 'installers;
                 }
             }
         }
@@ -145,6 +152,20 @@ pub fn check_github_latest_release(repo: &str) -> Result<UpdateCheckInfo, String
         installer_sha256,
         notes_summary,
     })
+}
+
+pub(crate) fn launch_installer(path: &Path) -> std::io::Result<()> {
+    use std::process::Command;
+    let is_msi = path.extension().and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("msi"));
+    if is_msi {
+        let system_root = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Windows system directory is unavailable"))?;
+        Command::new(system_root.join("System32").join("msiexec.exe")).arg("/i").arg(path).spawn()?;
+    } else {
+        Command::new(path).spawn()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn download_verified_installer(info: &UpdateCheckInfo) -> Result<PathBuf, String> {

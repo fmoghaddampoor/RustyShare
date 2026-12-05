@@ -1,4 +1,5 @@
 /target
+/tools/publisher/target
 /publish
 SESSION_CONTEXT.md
 **/*.rs.bk

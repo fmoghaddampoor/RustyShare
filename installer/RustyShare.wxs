@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="RustyShare" Language="1033" Version="$(var.AppVersion)"
+           Manufacturer="RustyShare" UpgradeCode="F31B037C-296C-400A-A6C8-708278685593">
+    <Package InstallerVersion="500" Platform="x64" InstallScope="perUser" Compressed="yes" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of RustyShare is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="RustyShare.ico" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="RustyShare.ico" />
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="ReadInstallFolder" Root="HKCU" Key="Software\RustyShare\Installer"
+                      Name="Path" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch"
+                 Sequence="both">PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER</SetProperty>
+    <Property Id="LEGACYUNINSTALL" Secure="yes">
+      <RegistrySearch Id="ReadLegacyUninstaller" Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{3CC56F62-8A49-4963-80B3-CF95F68F5B05}_is1"
+                      Name="UninstallString" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="WixQuietExecCmdLine" Value="[LEGACYUNINSTALL] /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+                 Before="RemoveLegacyInstall" Sequence="execute">LEGACYUNINSTALL AND NOT Installed</SetProperty>
+    <CustomAction Id="RemoveLegacyInstall" BinaryKey="WixCA" DllEntry="WixQuietExec" Return="check" />
+    <CustomAction Id="LaunchRustyShare" FileKey="RustyShareExe" ExeCommand="" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveLegacyInstall" Before="InstallInitialize">LEGACYUNINSTALL AND NOT Installed</Custom>
+      <Custom Action="LaunchRustyShare" After="InstallFinalize">NOT Installed AND NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+    <UIRef Id="RustyShareInstallerUI" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="RustyShare">
+            <Component Id="RustyShareProgram" Guid="B4DCE66E-90E0-4B8A-9A9A-0D34B486F5CB" Win64="yes">
+              <File Id="RustyShareExe" Name="rustyshare.exe" Source="$(var.AppExecutable)" />
+              <File Id="RustyShareMcp" Name="rustyshare-mcp.exe" Source="$(var.McpExecutable)" />
+              <Shortcut Id="StartShortcut" Directory="StartMenuRustyShare" Name="RustyShare"
+                        Target="[#RustyShareExe]" WorkingDirectory="INSTALLFOLDER" Icon="RustyShare.ico" />
+              <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="RustyShare"
+                        Target="[#RustyShareExe]" WorkingDirectory="INSTALLFOLDER" Icon="RustyShare.ico" />
+              <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+              <RemoveFolder Id="RemoveStartMenuFolder" Directory="StartMenuRustyShare" On="uninstall" />
+              <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="LocalPrograms" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\RustyShare\Installer" Name="Path"
+                             Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            </Component>
+            <?if $(var.IncludeBrowser) = yes ?>
+            <Directory Id="BrowserFolder" Name="browser">
+              <Component Id="BrowserExtension" Guid="1D737836-790D-49E3-A382-BF7762DFE256" Win64="yes">
+                <File Id="BrowserManifest" Source="$(var.BrowserDir)\manifest.json" />
+                <File Id="BrowserWorker" Source="$(var.BrowserDir)\background.js" />
+                <RemoveFolder Id="RemoveBrowserFolder" On="uninstall" />
+                <RegistryValue Root="HKCU" Key="Software\RustyShare\Installer" Name="Browser"
+                               Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <?endif?>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder" />
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="StartMenuRustyShare" Name="RustyShare" />
+      </Directory>
+    </Directory>
+    <Feature Id="RustyShare" Title="RustyShare" Level="1">
+      <ComponentRef Id="RustyShareProgram" />
+      <?if $(var.IncludeBrowser) = yes ?>
+      <ComponentRef Id="BrowserExtension" />
+      <?endif?>
+    </Feature>
+  </Product>
+  <Fragment>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="To pin RustyShare to Start, right-click its shortcut. To pin it to the taskbar, right-click the running app's taskbar icon." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Show the RustyShare shortcut for pinning" />
+    <CustomAction Id="FindExplorer" Property="RUSTYSHARE_EXPLORER" Value="[WindowsFolder]explorer.exe" />
+    <CustomAction Id="ShowStartShortcut" Property="RUSTYSHARE_EXPLORER"
+                  ExeCommand="/select,&quot;[StartMenuRustyShare]RustyShare.lnk&quot;" Return="asyncNoWait" />
+    <UI Id="RustyShareInstallerUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ExitDialog" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="UserExit" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="EndDialog" Value="Return">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="FindExplorer" Order="1">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="ShowStartShortcut" Order="2">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+      <UIRef Id="WixUI_Common" />
+    </UI>
+  </Fragment>
+</Wix>

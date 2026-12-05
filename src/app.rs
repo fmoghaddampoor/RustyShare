@@ -3872,7 +3872,7 @@ impl RustyShareApp {
                 });
             if install {
                 if let Some(path) = &self.downloaded_update {
-                    match std::process::Command::new(path).spawn() {
+                    match crate::tools::updater::launch_installer(path) {
                         Ok(_) => self.exit_application(ctx),
                         Err(err) => self.set_status(format!("Could not run update installer: {err}")),
                     }
