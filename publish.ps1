@@ -33,6 +33,10 @@ if (-not $InnoSetupCompiler -or -not (Test-Path -LiteralPath $InnoSetupCompiler 
 }
 
 $repoRoot = $PSScriptRoot
+$gitBranch = & git -C $repoRoot symbolic-ref --quiet --short HEAD
+if ($LASTEXITCODE -ne 0) {
+    throw 'Publish from a checked-out Git branch so the release can be committed and pushed.'
+}
 $cargoTomlPath = Join-Path $repoRoot "Cargo.toml"
 if (-not (Test-Path $cargoTomlPath)) {
     throw "Cargo.toml not found at $cargoTomlPath"
@@ -249,4 +253,65 @@ Write-Host "Latest installer: $latestInstaller" -ForegroundColor Green
 Write-Host "Retained publishes ($($kept.Count)/$KeepCount):" -ForegroundColor Cyan
 foreach ($item in $kept) {
     Write-Host "  - $($item.FullName)"
+}
+
+Write-Host "Installing RustyShare v$version for the current user..." -ForegroundColor Cyan
+$setupLog = Join-Path ([System.IO.Path]::GetTempPath()) "RustyShare-Setup-$([guid]::NewGuid()).log"
+$setupProcess = Start-Process -FilePath $latestInstaller `
+    -ArgumentList '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', "/LOG=`"$setupLog`"" `
+    -WindowStyle Hidden -Wait -PassThru
+if ($setupProcess.ExitCode -in 8, 3010) {
+    throw "RustyShare v$version was published. Windows must restart to finish the installation. Setup log: $setupLog"
+}
+if ($setupProcess.ExitCode -ne 0) {
+    throw "RustyShare v$version was published. Setup exited with code $($setupProcess.ExitCode). Setup log: $setupLog"
+}
+Remove-Item -LiteralPath $setupLog -ErrorAction SilentlyContinue
+Write-Host "Installed RustyShare v$version." -ForegroundColor Green
+
+# Exclude packaged files even when PublishRoot points somewhere inside the repository.
+$gitExclusions = @()
+$repoPrefix = $repoRoot.TrimEnd('\', '/') + '\'
+$publishArtifacts = @(Get-ChildItem -LiteralPath $PublishRoot -Directory -Filter 'RustyShare_v*' |
+    ForEach-Object { $_.FullName }) + @($latestInstaller)
+foreach ($artifact in $publishArtifacts) {
+    if ($artifact.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $relativePath = $artifact.Substring($repoPrefix.Length).Replace('\', '/')
+        & git -C $repoRoot check-ignore --quiet -- $relativePath
+        if ($LASTEXITCODE -eq 1) {
+            $gitExclusions += ":(top,exclude,literal)$relativePath"
+        } elseif ($LASTEXITCODE -ne 0) {
+            throw "Could not check whether Git ignores $relativePath."
+        }
+    }
+}
+
+if ($gitExclusions.Count -eq 0) {
+    & git -C $repoRoot add --all
+} else {
+    & git -C $repoRoot add --all -- . @gitExclusions
+}
+if ($LASTEXITCODE -ne 0) {
+    throw 'RustyShare was installed, but staging the publish changes failed.'
+}
+& git -C $repoRoot diff --cached --quiet
+$stagedStatus = $LASTEXITCODE
+if ($stagedStatus -eq 1) {
+    & git -C $repoRoot commit -m "Publish RustyShare v$version"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'RustyShare was installed, but committing the publish changes failed.'
+    }
+} elseif ($stagedStatus -ne 0) {
+    throw 'RustyShare was installed, but checking the staged changes failed.'
+}
+
+$gitRemote = & git -C $repoRoot config --get "branch.$gitBranch.remote"
+$gitTarget = & git -C $repoRoot config --get "branch.$gitBranch.merge"
+if ($gitRemote -and $gitTarget) {
+    & git -C $repoRoot push $gitRemote "HEAD:$gitTarget"
+} else {
+    & git -C $repoRoot push --set-upstream origin $gitBranch
+}
+if ($LASTEXITCODE -ne 0) {
+    throw 'RustyShare was installed, but pushing the publish commit failed.'
 }

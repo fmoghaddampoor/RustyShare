@@ -1577,6 +1577,12 @@ impl RustyShareApp {
                 let _ = copy_image_to_clipboard(&img);
                 self.set_status("Copied captured image to clipboard");
             }
+            CaptureToastEvent::CopyPath(path) => {
+                match copy_text_to_clipboard(&path.to_string_lossy()) {
+                    Ok(()) => self.set_status("Copied screenshot path to clipboard"),
+                    Err(err) => self.set_status(format!("Could not copy screenshot path: {err}")),
+                }
+            }
             CaptureToastEvent::OpenInEditor(entry) => {
                 self.open_image_file_in_editor(ctx, &entry.file_path);
                 if let Some(hwnd) = self.hwnd {

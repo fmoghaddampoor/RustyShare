@@ -5,10 +5,11 @@ use egui::{
     StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 use image::RgbaImage;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Logical width of the standalone bottom-right screenshot notification window.
-pub const NOTIFICATION_WINDOW_WIDTH: f32 = 368.0;
+pub const NOTIFICATION_WINDOW_WIDTH: f32 = 412.0;
 
 /// Logical height of the standalone bottom-right screenshot notification window.
 pub const NOTIFICATION_WINDOW_HEIGHT: f32 = 136.0;
@@ -20,6 +21,7 @@ const TOAST_LIFETIME_SECS: f32 = 5.0;
 pub enum CaptureToastEvent {
     OpenApp(HistoryEntry),
     CopyImage(RgbaImage),
+    CopyPath(PathBuf),
     OpenInEditor(HistoryEntry),
     PinImage(RgbaImage, String),
     RevealInExplorer(HistoryEntry),
@@ -27,6 +29,7 @@ pub enum CaptureToastEvent {
 
 struct ActiveToast {
     entry: HistoryEntry,
+    saved_path: Option<PathBuf>,
     full_image: RgbaImage,
     thumbnail: RgbaImage,
     texture: Option<TextureHandle>,
@@ -57,6 +60,9 @@ impl CaptureToastManager {
     pub fn show_capture(&mut self, entry: HistoryEntry, image: &RgbaImage) {
         self.seq += 1;
         let thumb = image::imageops::thumbnail(image, 240, 180);
+        let saved_path = std::path::absolute(&entry.file_path)
+            .ok()
+            .filter(|path| path.is_file());
         log::info!(
             "CaptureToast queued (#{}): {} ({}x{})",
             self.seq,
@@ -66,6 +72,7 @@ impl CaptureToastManager {
         );
         self.active = Some(ActiveToast {
             entry,
+            saved_path,
             full_image: image.clone(),
             thumbnail: thumb,
             texture: None,
@@ -168,6 +175,7 @@ impl CaptureToastManager {
 
         Some(PreparedToast {
             entry: toast.entry.clone(),
+            saved_path: toast.saved_path.clone(),
             full_image: toast.full_image.clone(),
             tex_id: toast.texture.as_ref().map(|t| t.id()),
             thumb_w: toast.thumbnail.width().max(1) as f32,
@@ -188,6 +196,7 @@ impl CaptureToastManager {
 
 struct PreparedToast {
     entry: HistoryEntry,
+    saved_path: Option<PathBuf>,
     full_image: RgbaImage,
     tex_id: Option<egui::TextureId>,
     thumb_w: f32,
@@ -216,7 +225,7 @@ fn render_toast_card(
             let avail_h = ui.available_height().max(NOTIFICATION_WINDOW_HEIGHT - 20.0);
             ui.set_min_size(Vec2::new(avail_w, avail_h));
         } else {
-            ui.set_width(344.0);
+            ui.set_width(NOTIFICATION_WINDOW_WIDTH - 24.0);
             ui.set_height(106.0);
         }
 
@@ -338,7 +347,7 @@ fn render_toast_card(
                             *dismissed = true;
                         }
                         if with_usage_tip(
-                            ui.small_button("Copy"),
+                            ui.small_button("Copy Image"),
                             "Copy Image to Clipboard",
                             "Re-copy this screenshot image for pasting anywhere.",
                         )
@@ -347,6 +356,18 @@ fn render_toast_card(
                             *pending_event =
                                 Some(CaptureToastEvent::CopyImage(prepared.full_image.clone()));
                             *dismissed = true;
+                        }
+                        if let Some(path) = &prepared.saved_path {
+                            if with_usage_tip(
+                                ui.small_button("Copy Path"),
+                                "Copy File Path",
+                                "Copy the full path of this saved screenshot as text.",
+                            )
+                            .clicked()
+                            {
+                                *pending_event = Some(CaptureToastEvent::CopyPath(path.clone()));
+                                *dismissed = true;
+                            }
                         }
                         if with_usage_tip(
                             ui.small_button("Folder"),

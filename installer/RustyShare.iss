@@ -4,9 +4,10 @@
 #ifndef ReleaseDir
   #error ReleaseDir must be set by publish.ps1
 #endif
+#define RustyShareAppId "3CC56F62-8A49-4963-80B3-CF95F68F5B05"
 
 [Setup]
-AppId={{3CC56F62-8A49-4963-80B3-CF95F68F5B05}
+AppId={{{#RustyShareAppId}}
 AppName=RustyShare
 AppVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}
@@ -24,19 +25,73 @@ OutputBaseFilename=RustyShare-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=no
 
-[Tasks]
-Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+[Dirs]
+Name: "{app}"; BeforeInstall: UninstallPrevious
 
 [Files]
 Source: "{#ReleaseDir}\rustyshare.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\rustyshare-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "RustyShare.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"; IconFilename: "{app}\RustyShare.ico"
+Name: "{userdesktop}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"; IconFilename: "{app}\RustyShare.ico"
 
 [Run]
 Filename: "{app}\rustyshare.exe"; Description: "Launch RustyShare"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#RustyShareAppId}}_is1';
+
+procedure RegisterExtraCloseApplicationsResources;
+var
+  PreviousDir: String;
+begin
+  if RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', PreviousDir) and (PreviousDir <> '') then
+  begin
+    PreviousDir := AddBackslash(PreviousDir);
+    RegisterExtraCloseApplicationsResource(False, PreviousDir + 'rustyshare.exe');
+    RegisterExtraCloseApplicationsResource(False, PreviousDir + 'rustyshare-mcp.exe');
+  end;
+end;
+
+procedure UninstallPrevious;
+var
+  Uninstaller, PreviousDir: String;
+  ExitCode, Attempt: Integer;
+begin
+  if not RegKeyExists(HKCU, UninstallKey) then
+    Exit;
+
+  if not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', Uninstaller) then
+    RaiseException('The previous RustyShare installation has no registered uninstaller.');
+  Uninstaller := RemoveQuotes(Uninstaller);
+  if not FileExists(Uninstaller) then
+    RaiseException('The previous RustyShare uninstaller could not be found.');
+
+  PreviousDir := AddBackslash(ExtractFileDir(Uninstaller));
+  Log('Uninstalling the previous RustyShare installation.');
+  if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '',
+    SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    RaiseException('Could not run the previous RustyShare uninstaller: ' + SysErrorMessage(ExitCode));
+  if ExitCode <> 0 then
+    RaiseException('The previous RustyShare uninstaller exited with code ' + IntToStr(ExitCode) + '.');
+
+  // The uninstaller can return before its temporary process has finished cleanup.
+  for Attempt := 1 to 40 do
+  begin
+    if not RegKeyExists(HKCU, UninstallKey) and
+       not FileExists(PreviousDir + 'rustyshare.exe') and
+       not FileExists(PreviousDir + 'rustyshare-mcp.exe') then
+    begin
+      Log('The previous RustyShare installation was removed.');
+      Exit;
+    end;
+    Sleep(250);
+  end;
+  RaiseException('The previous RustyShare installation could not be fully removed.');
+end;

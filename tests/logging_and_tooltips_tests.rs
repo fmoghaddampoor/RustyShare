@@ -132,3 +132,50 @@ fn capture_toast_window_click_emits_open_app_event() {
     );
     assert!(!manager.is_active());
 }
+
+#[test]
+fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
+    let ctx = egui::Context::default();
+    let palette = apply_theme(&ctx, ThemeMode::Dark);
+    let mut manager = CaptureToastManager::new();
+    let image = RgbaImage::from_pixel(320, 180, Rgba([40, 110, 220, 255]));
+    let path = std::env::temp_dir().join(format!("rustyshare-toast-{}.png", uuid::Uuid::new_v4()));
+    image.save(&path).expect("save screenshot fixture");
+    let entry = HistoryEntry::new(path.clone(), None, MediaKind::Image, 320, 180, None);
+    manager.show_capture(entry, &image);
+    std::fs::remove_file(&path).expect("remove screenshot fixture");
+
+    let window_rect = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(NOTIFICATION_WINDOW_WIDTH, NOTIFICATION_WINDOW_HEIGHT),
+    );
+    let output = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {
+        manager.render_window(ctx, &palette);
+    });
+    let button_pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Copy Path" => {
+            let pos = text.pos + text.galley.size() * 0.5;
+            shape.clip_rect.contains(pos).then_some(pos)
+        }
+        _ => None,
+    }).expect("Copy Path button must be visible in the toast");
+
+    let mut triggered = None;
+    for pressed in [true, false] {
+        let input = RawInput {
+            screen_rect: Some(window_rect),
+            events: vec![
+                egui::Event::PointerMoved(button_pos),
+                egui::Event::PointerButton {
+                    pos: button_pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..RawInput::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            triggered = manager.render_window(ctx, &palette);
+        });
+    }
+    assert!(matches!(triggered, Some(CaptureToastEvent::CopyPath(ref captured)) if captured == &path));
+}
