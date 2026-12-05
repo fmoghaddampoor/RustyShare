@@ -2,7 +2,7 @@ use crate::history::HistoryEntry;
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use egui::{
     Align2, Area, Color32, ColorImage, CornerRadius, Order, Pos2, Rect, RichText, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 use image::RgbaImage;
 use std::path::PathBuf;
@@ -226,6 +226,11 @@ fn render_toast_card(
         if standalone {
             ui.set_min_height(ui.available_height());
         }
+        // Extend into the frame padding while leaving room for the close button's glow.
+        let close_rect = Rect::from_min_size(
+            ui.max_rect().right_top() + Vec2::new(3.0 - CLOSE_BUTTON_SIZE.x, -3.0),
+            CLOSE_BUTTON_SIZE,
+        );
 
         let thumb_size = if standalone {
             Vec2::new(132.0, 80.0)
@@ -233,7 +238,7 @@ fn render_toast_card(
             Vec2::new(112.0, 76.0)
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             let (t_rect, t_resp) = ui.allocate_exact_size(thumb_size, egui::Sense::click());
             ui.painter()
                 .rect_filled(t_rect, CornerRadius::same(4), palette.card_bg);
@@ -269,39 +274,26 @@ fn render_toast_card(
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let title_width = (ui.available_width()
-                        - CLOSE_BUTTON_SIZE.x
-                        - ui.spacing().item_spacing.x)
-                        .max(0.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(title_width, CLOSE_BUTTON_SIZE.y),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let title = egui::Label::new(
-                                RichText::new("Screenshot Captured")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            )
-                            .truncate()
-                            .sense(egui::Sense::click());
-                            if ui.add(title).clicked() {
-                                *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
-                                *dismissed = true;
-                            }
-                        },
-                    );
-                    if with_usage_tip(
-                        toast_button(ui, "×", palette.danger, true),
-                        "Dismiss Notification",
-                        "Close this capture preview popup.",
-                    )
-                    .clicked()
-                    {
-                        *dismissed = true;
-                    }
-                });
+                let title_width = (close_rect.left() - ui.cursor().left() - ui.spacing().item_spacing.x)
+                    .max(0.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(title_width, CLOSE_BUTTON_SIZE.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let title = egui::Label::new(
+                            RichText::new("Screenshot Captured")
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click());
+                        if ui.add(title).clicked() {
+                            *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                            *dismissed = true;
+                        }
+                    },
+                );
 
                 let meta_text = format!(
                     "{} ({}×{})",
@@ -396,6 +388,17 @@ fn render_toast_card(
                 *dismissed = true;
             }
         });
+
+        let mut close_ui = ui.new_child(UiBuilder::new().id_salt("toast_dismiss").max_rect(close_rect));
+        if with_usage_tip(
+            toast_button(&mut close_ui, "×", palette.danger, true),
+            "Dismiss Notification",
+            "Close this capture preview popup.",
+        )
+        .clicked()
+        {
+            *dismissed = true;
+        }
     });
 
     // Paint subtle auto-dismiss countdown progress strip along the bottom edge.

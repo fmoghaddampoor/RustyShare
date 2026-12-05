@@ -202,6 +202,11 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
         assert_eq!(halo.len(), 3, "expected a hover glow around {label}");
         assert!(halo.iter().all(|rect| card.contains_rect(rect.expand(stroke_width))),
             "{label} glow exceeds the toast");
+        if label == "×" {
+            let button = halo[0];
+            assert!(button.top() - card.top() <= 9.0, "close button must be at the top of the toast");
+            assert!(card.right() - button.right() <= 9.0, "close button must be at the right of the toast");
+        }
     }
 
     let click = |manager: &mut CaptureToastManager, pos| {
