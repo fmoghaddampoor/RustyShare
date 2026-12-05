@@ -3,13 +3,33 @@ param(
     [string]$Bump = "patch",
     [switch]$SkipBuild,
     [int]$KeepCount = 5,
-    [string]$PublishRoot = (Join-Path $PSScriptRoot "publish")
+    [string]$PublishRoot = (Join-Path $PSScriptRoot "publish"),
+    [string]$InnoSetupCompiler = $env:RUSTYSHARE_ISCC
 )
 
 $ErrorActionPreference = "Stop"
 
 if ($KeepCount -lt 1) {
     throw "KeepCount must be at least 1."
+}
+if ($SkipBuild -and $Bump -ne 'none') {
+    throw '-SkipBuild requires -Bump none so the installer matches the built version.'
+}
+
+if (-not $InnoSetupCompiler) {
+    $iscc = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($iscc) {
+        $InnoSetupCompiler = $iscc.Source
+    } else {
+        $InnoSetupCompiler = @(${env:ProgramFiles(x86)}, $env:ProgramFiles, "$env:LOCALAPPDATA\Programs") |
+            Where-Object { $_ } |
+            ForEach-Object { Join-Path $_ 'Inno Setup 6\ISCC.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+    }
+}
+if (-not $InnoSetupCompiler -or -not (Test-Path -LiteralPath $InnoSetupCompiler -PathType Leaf)) {
+    throw 'Install Inno Setup 6 or pass -InnoSetupCompiler with the path to ISCC.exe.'
 }
 
 $repoRoot = $PSScriptRoot
@@ -33,6 +53,7 @@ $oldVersion = "$major.$minor.$patch"
 if (-not (Test-Path $PublishRoot)) {
     New-Item -ItemType Directory -Path $PublishRoot -Force | Out-Null
 }
+$PublishRoot = (Resolve-Path -LiteralPath $PublishRoot).ProviderPath
 
 if ($Bump -ne "none") {
     switch ($Bump) {
@@ -152,14 +173,52 @@ $buildInfoLines = @(
     "rustyshare.exe: $guiSize bytes (SHA256: $guiHash)"
     "rustyshare-mcp.exe: $mcpSize bytes (SHA256: $mcpHash)"
 )
-$buildInfoText = ($buildInfoLines -join "`r`n").TrimEnd("`r", "`n")
+$installerScript = Join-Path $repoRoot 'installer\RustyShare.iss'
+Write-Host "Building RustyShare installer v$version..." -ForegroundColor Cyan
+& $InnoSetupCompiler '/Qp' "/DAppVersion=$version" "/DReleaseDir=$publishDir" "/O$publishDir" $installerScript
+if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+}
+$versionedInstaller = Join-Path $publishDir "RustyShare-Setup-$version.exe"
+$installerHash = (Get-FileHash -LiteralPath $versionedInstaller -Algorithm SHA256).Hash
+$installerSize = (Get-Item -LiteralPath $versionedInstaller).Length
+$buildInfoLines += "RustyShare-Setup-$version.exe: $installerSize bytes (SHA256: $installerHash)"
+$buildInfoText = $buildInfoLines -join "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $publishDir "BUILD_INFO.txt"), $buildInfoText, $utf8NoBom)
+$installerDir = Join-Path $PublishRoot 'installer'
+New-Item -ItemType Directory -Path $installerDir -Force | Out-Null
+$latestInstaller = Join-Path $installerDir 'RustyShare-Setup.exe'
+$stagedInstaller = Join-Path $installerDir "RustyShare-Setup-$([guid]::NewGuid()).tmp"
+$backupInstaller = "$stagedInstaller.bak"
+try {
+    Copy-Item -LiteralPath $versionedInstaller -Destination $stagedInstaller
+    if ([System.IO.File]::Exists($latestInstaller)) {
+        [System.IO.File]::Replace($stagedInstaller, $latestInstaller, $backupInstaller)
+    } else {
+        [System.IO.File]::Move($stagedInstaller, $latestInstaller)
+    }
+} finally {
+    foreach ($temporaryInstaller in @($stagedInstaller, $backupInstaller)) {
+        if (Test-Path -LiteralPath $temporaryInstaller) {
+            Remove-Item -LiteralPath $temporaryInstaller -Force
+        }
+    }
+}
 try { (Get-Item $publishDir).LastWriteTime = Get-Date } catch {}
+
+function Remove-PublishDirectory($Item) {
+    $resolved = (Resolve-Path -LiteralPath $Item.FullName).ProviderPath
+    if ((Split-Path -Parent $resolved) -ne $PublishRoot -or
+        ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected publish directory: $resolved"
+    }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 
 # Clean up any legacy date-stamped folders (e.g. RustyShare_v0.1.0_2026-11-27_...)
 Get-ChildItem -Path $PublishRoot -Directory -Filter "RustyShare_v*_*" | ForEach-Object {
     try {
-        Remove-Item -Path $_.FullName -Recurse -Force
+        Remove-PublishDirectory $_
         Write-Host "Removed legacy date-stamped folder: $($_.Name)" -ForegroundColor Yellow
     }
     catch {
@@ -177,7 +236,7 @@ $pruned = @($allPublishes | Select-Object -Skip $KeepCount)
 
 foreach ($old in $pruned) {
     try {
-        Remove-Item -Path $old.FullName -Recurse -Force
+        Remove-PublishDirectory $old
         Write-Host "Pruned old publish: $($old.Name)" -ForegroundColor Yellow
     }
     catch {
@@ -186,6 +245,7 @@ foreach ($old in $pruned) {
 }
 
 Write-Host "Published to: $publishDir" -ForegroundColor Green
+Write-Host "Latest installer: $latestInstaller" -ForegroundColor Green
 Write-Host "Retained publishes ($($kept.Count)/$KeepCount):" -ForegroundColor Cyan
 foreach ($item in $kept) {
     Write-Host "  - $($item.FullName)"

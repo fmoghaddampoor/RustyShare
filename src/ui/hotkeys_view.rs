@@ -1,15 +1,17 @@
 use crate::config::{
-    egui_key_to_binding_name, AppSettings, HotkeyAction, HotkeyBinding, HotkeySettings,
-    HotkeyTaskOverride,
+    egui_key_to_binding_name, AppSettings, CustomWorkflow, HotkeyAction, HotkeyBinding,
+    HotkeySettings, HotkeyTaskOverride, WorkflowActionKind,
 };
 use crate::hotkeys::HotkeyManager;
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
 use egui::{CornerRadius, RichText, Stroke, Ui};
 
-/// Interactive ShareX-style Hotkey Settings view with live key recording, conflict detection, and per-hotkey task overrides.
+/// Interactive ShareX-style Hotkey Settings view with live key recording, conflict detection, custom workflows, and task overrides.
 pub struct HotkeysViewState {
     capturing_for: Option<HotkeyAction>,
+    capturing_workflow_id: Option<String>,
     editing_override_for: Option<HotkeyAction>,
+    editing_workflow_override_id: Option<String>,
 }
 
 impl Default for HotkeysViewState {
@@ -23,13 +25,15 @@ impl HotkeysViewState {
     pub fn new() -> Self {
         Self {
             capturing_for: None,
+            capturing_workflow_id: None,
             editing_override_for: None,
+            editing_workflow_override_id: None,
         }
     }
 
     /// Returns true while waiting for the user to press a key combination.
     pub fn is_capturing(&self) -> bool {
-        self.capturing_for.is_some()
+        self.capturing_for.is_some() || self.capturing_workflow_id.is_some()
     }
 
     /// Renders the Hotkey Settings table and returns `true` when bindings changed and should reload.
@@ -43,8 +47,8 @@ impl HotkeysViewState {
     ) -> bool {
         let mut changed = false;
 
-        // Capture pressed key combination when recording a shortcut
-        if let Some(target_action) = self.capturing_for {
+        // Capture pressed key combination when recording a shortcut (built-in or custom workflow)
+        if self.capturing_for.is_some() || self.capturing_workflow_id.is_some() {
             let (escape_pressed, mods, pressed_key) = ctx.input(|i| {
                 let esc = i.key_pressed(egui::Key::Escape);
                 let mut found = None;
@@ -66,16 +70,35 @@ impl HotkeysViewState {
 
             if escape_pressed {
                 self.capturing_for = None;
+                self.capturing_workflow_id = None;
             } else if let Some(key_name) = pressed_key {
-                let binding = settings.hotkeys.get_mut(target_action);
-                binding.enabled = true;
-                binding.ctrl = mods.ctrl || mods.command;
-                binding.shift = mods.shift;
-                binding.alt = mods.alt;
-                binding.super_key = false;
-                binding.key = key_name;
-                self.capturing_for = None;
-                changed = true;
+                if let Some(target_action) = self.capturing_for {
+                    let binding = settings.hotkeys.get_mut(target_action);
+                    binding.enabled = true;
+                    binding.ctrl = mods.ctrl || mods.command;
+                    binding.shift = mods.shift;
+                    binding.alt = mods.alt;
+                    binding.super_key = false;
+                    binding.key = key_name;
+                    self.capturing_for = None;
+                    changed = true;
+                } else if let Some(ref wf_id) = self.capturing_workflow_id {
+                    if let Some(wf) = settings
+                        .hotkeys
+                        .custom_workflows
+                        .iter_mut()
+                        .find(|w| w.id == *wf_id)
+                    {
+                        wf.binding.enabled = true;
+                        wf.binding.ctrl = mods.ctrl || mods.command;
+                        wf.binding.shift = mods.shift;
+                        wf.binding.alt = mods.alt;
+                        wf.binding.super_key = false;
+                        wf.binding.key = key_name;
+                        changed = true;
+                    }
+                    self.capturing_workflow_id = None;
+                }
             }
         }
 
@@ -309,144 +332,215 @@ impl HotkeysViewState {
                     let ov = binding
                         .task_override
                         .get_or_insert_with(HotkeyTaskOverride::default);
+                    let mut close_clicked = false;
+                    changed |= render_override_panel(
+                        ui,
+                        palette,
+                        &format!("Per-Hotkey Task Override — {}", ov_action.label()),
+                        ov,
+                        &mut close_clicked,
+                    );
+                    if close_clicked {
+                        self.editing_override_for = None;
+                    }
+                });
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Custom Workflows (Unlimited Hotkey Profiles)")
+                    .size(16.0)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            if with_usage_tip(
+                ui.button("+ Add Custom Workflow"),
+                "Create custom ShareX-style hotkey workflow",
+                "Bind any action (Scrolling Capture, Color Picker, Light Region, Upload Clipboard, etc.) with custom overrides.",
+            )
+            .clicked()
+            {
+                let idx = settings.hotkeys.custom_workflows.len() + 1;
+                settings.hotkeys.custom_workflows.push(CustomWorkflow {
+                    name: format!("Workflow #{idx}"),
+                    ..CustomWorkflow::default()
+                });
+                changed = true;
+            }
+        });
+
+        let mut remove_wf_id: Option<String> = None;
+        for wf in &mut settings.hotkeys.custom_workflows {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.card_border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Per-Hotkey Task Override — {}", ov_action.label()))
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if with_usage_tip(
-                                ui.button("Close"),
-                                "Close Override Editor",
-                                "Collapse the per-hotkey task override panel (changes auto-save).",
+                        changed |= styled_checkbox(ui, palette, &mut wf.binding.enabled, "").changed();
+                        changed |= ui
+                            .add(egui::TextEdit::singleline(&mut wf.name).desired_width(140.0))
+                            .changed();
+                        let combo = egui::ComboBox::from_id_salt(format!("wf_act_{}", wf.id))
+                            .selected_text(wf.action.label())
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for &act in WorkflowActionKind::all() {
+                                    if ui
+                                        .selectable_value(&mut wf.action, act, act.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        let _ = combo;
+                        let rec = self.capturing_workflow_id.as_deref() == Some(wf.id.as_str());
+                        let sc_txt = if rec {
+                            "Press shortcut...".to_string()
+                        } else {
+                            wf.binding.display_string()
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(sc_txt)
+                                    .fill(if rec { palette.accent } else { palette.card_header_bg })
+                                    .min_size(egui::Vec2::new(150.0, 26.0)),
                             )
                             .clicked()
-                            {
-                                self.editing_override_for = None;
+                        {
+                            self.capturing_workflow_id = if rec { None } else { Some(wf.id.clone()) };
+                            self.capturing_for = None;
+                        }
+                        if let Some(status) = hotkey_mgr.and_then(|m| m.workflow_status(&wf.id)) {
+                            match status {
+                                Ok(()) => {
+                                    ui.colored_label(palette.success, "Active");
+                                }
+                                Err(msg) => {
+                                    ui.colored_label(palette.text_secondary, msg);
+                                }
                             }
-                        });
+                        }
+                        if ui.button("Task").clicked() {
+                            self.editing_workflow_override_id =
+                                if self.editing_workflow_override_id.as_deref() == Some(wf.id.as_str()) {
+                                    None
+                                } else {
+                                    Some(wf.id.clone())
+                                };
+                        }
+                        if ui.button(RichText::new("Delete").color(palette.danger)).clicked() {
+                            remove_wf_id = Some(wf.id.clone());
+                        }
                     });
-                    changed |= with_usage_tip(
-                        styled_checkbox(
+                    if self.editing_workflow_override_id.as_deref() == Some(wf.id.as_str()) {
+                        ui.add_space(6.0);
+                        let mut close = false;
+                        changed |= render_override_panel(
                             ui,
                             palette,
-                            &mut ov.enabled,
-                            "Enable custom overrides when triggered by this hotkey",
-                        ),
-                        "Activate Per-Hotkey Override",
-                        "When checked, captures triggered by this hotkey ignore global defaults in favor of rules below.",
-                    )
-                    .changed();
-                    ui.horizontal(|ui| {
-                        let mut copy_img = ov.copy_image_to_clipboard.unwrap_or(true);
-                        if with_usage_tip(
-                            styled_checkbox(ui, palette, &mut copy_img, "Copy image"),
-                            "Override: Copy Image to Clipboard",
-                            "Force clipboard image copy on or off for this specific hotkey.",
-                        )
-                        .changed()
-                        {
-                            ov.copy_image_to_clipboard = Some(copy_img);
-                            changed = true;
+                            &format!("Workflow Override — {}", wf.name),
+                            &mut wf.task_override,
+                            &mut close,
+                        );
+                        if close {
+                            self.editing_workflow_override_id = None;
                         }
-                        let mut save_img = ov.save_image_to_file.unwrap_or(true);
-                        if with_usage_tip(
-                            styled_checkbox(ui, palette, &mut save_img, "Save file"),
-                            "Override: Save Capture to File",
-                            "Force saving captured file to disk on or off for this hotkey.",
-                        )
-                        .changed()
-                        {
-                            ov.save_image_to_file = Some(save_img);
-                            changed = true;
-                        }
-                        let mut open_ed = ov.open_in_editor.unwrap_or(false);
-                        if with_usage_tip(
-                            styled_checkbox(ui, palette, &mut open_ed, "Open editor"),
-                            "Override: Open in Editor",
-                            "Automatically open captures from this hotkey inside the image editor.",
-                        )
-                        .changed()
-                        {
-                            ov.open_in_editor = Some(open_ed);
-                            changed = true;
-                        }
-                        let mut auto_up = ov.auto_upload.unwrap_or(false);
-                        if with_usage_tip(
-                            styled_checkbox(ui, palette, &mut auto_up, "Auto-upload"),
-                            "Override: Auto-Upload After Capture",
-                            "Upload captures from this hotkey immediately via configured cloud destination.",
-                        )
-                        .changed()
-                        {
-                            ov.auto_upload = Some(auto_up);
-                            changed = true;
-                        }
-                        let mut apply_fx = ov.apply_image_effect.unwrap_or(false);
-                        if with_usage_tip(
-                            styled_checkbox(ui, palette, &mut apply_fx, "Apply Image Effect"),
-                            "Override: Apply Image Effect Preset",
-                            "Apply borders, corners, drop shadow, or resize configured in Tools -> Image Effects.",
-                        )
-                        .changed()
-                        {
-                            ov.apply_image_effect = Some(apply_fx);
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Filename Template Override:");
-                        let mut tmpl = ov.filename_template.clone().unwrap_or_default();
-                        if with_usage_tip(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut tmpl)
-                                    .hint_text("Leave blank to use global template")
-                                    .desired_width(280.0),
-                            ),
-                            "Custom Filename Template for This Hotkey",
-                            "Supports %Y %m %d %H %M %S %t (title) %pn (process) %i (counter) %width %height.",
-                        )
-                        .changed()
-                        {
-                            ov.filename_template = if tmpl.trim().is_empty() {
-                                None
-                            } else {
-                                Some(tmpl)
-                            };
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("External CLI Action:");
-                        let mut cli = ov.external_cli_command.clone().unwrap_or_default();
-                        if with_usage_tip(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut cli)
-                                    .hint_text("e.g. code \"%file%\" or powershell -File hook.ps1 \"%file%\"")
-                                    .desired_width(420.0),
-                            ),
-                            "Post-Capture External CLI Script / App",
-                            "Runs via cmd.exe after saving. Use %file% (full path), %dir% (folder), %name% (filename).",
-                        )
-                        .changed()
-                        {
-                            ov.external_cli_command = if cli.trim().is_empty() {
-                                None
-                            } else {
-                                Some(cli)
-                            };
-                            changed = true;
-                        }
-                    });
-                    ui.label(
-                        RichText::new("CLI Tokens: %file% (full path)  %dir% (folder)  %name% (filename)")
-                            .size(11.0)
-                            .color(palette.text_secondary),
-                    );
+                    }
                 });
+        }
+        if let Some(del_id) = remove_wf_id {
+            settings.hotkeys.custom_workflows.retain(|w| w.id != del_id);
+            changed = true;
         }
 
         changed
     }
+}
+
+fn render_override_panel(
+    ui: &mut Ui,
+    palette: &AppPalette,
+    title: &str,
+    ov: &mut HotkeyTaskOverride,
+    close_clicked: &mut bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().color(palette.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                *close_clicked = true;
+            }
+        });
+    });
+    changed |= styled_checkbox(
+        ui,
+        palette,
+        &mut ov.enabled,
+        "Enable custom overrides when triggered by this hotkey",
+    )
+    .changed();
+    ui.horizontal(|ui| {
+        let mut copy_img = ov.copy_image_to_clipboard.unwrap_or(true);
+        if styled_checkbox(ui, palette, &mut copy_img, "Copy image").changed() {
+            ov.copy_image_to_clipboard = Some(copy_img);
+            changed = true;
+        }
+        let mut save_img = ov.save_image_to_file.unwrap_or(true);
+        if styled_checkbox(ui, palette, &mut save_img, "Save file").changed() {
+            ov.save_image_to_file = Some(save_img);
+            changed = true;
+        }
+        let mut open_ed = ov.open_in_editor.unwrap_or(false);
+        if styled_checkbox(ui, palette, &mut open_ed, "Open editor").changed() {
+            ov.open_in_editor = Some(open_ed);
+            changed = true;
+        }
+        let mut auto_up = ov.auto_upload.unwrap_or(false);
+        if styled_checkbox(ui, palette, &mut auto_up, "Auto-upload").changed() {
+            ov.auto_upload = Some(auto_up);
+            changed = true;
+        }
+        let mut apply_fx = ov.apply_image_effect.unwrap_or(false);
+        if styled_checkbox(ui, palette, &mut apply_fx, "Apply Image Effect").changed() {
+            ov.apply_image_effect = Some(apply_fx);
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Filename Template Override:");
+        let mut tmpl = ov.filename_template.clone().unwrap_or_default();
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut tmpl)
+                    .hint_text("Leave blank to use global template")
+                    .desired_width(280.0),
+            )
+            .changed()
+        {
+            ov.filename_template = if tmpl.trim().is_empty() { None } else { Some(tmpl) };
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("External CLI Action:");
+        let mut cli = ov.external_cli_command.clone().unwrap_or_default();
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut cli)
+                    .hint_text("e.g. code \"%file%\"")
+                    .desired_width(420.0),
+            )
+            .changed()
+        {
+            ov.external_cli_command = if cli.trim().is_empty() { None } else { Some(cli) };
+            changed = true;
+        }
+    });
+    changed
 }

@@ -1,5 +1,6 @@
 use crate::capture::copy_text_to_clipboard;
 use crate::logging::current_session_log_path;
+use crate::tools::check_github_latest_release;
 use crate::ui::icons::paint_rustyshare_emblem;
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use crate::ui::win32_window;
@@ -209,7 +210,30 @@ pub fn render_about_dialog(
                     let _ = copy_text_to_clipboard(&log_str);
                     toast = Some("Copied session log path to clipboard");
                 }
+
+                if with_usage_tip(
+                    ui.button("Check Updates"),
+                    "Check GitHub Releases",
+                    "Queries GitHub Releases for newer RustyShare builds.",
+                )
+                .clicked()
+                {
+                    let status = match check_github_latest_release("fmoghaddampoor/RustyShare") {
+                        Ok(info) if info.is_newer => {
+                            win32_window::open_url_in_browser(&info.release_url);
+                            format!("Update available: v{} (opened release page)", info.latest_version)
+                        }
+                        Ok(info) => format!("Up to date (latest: v{})", info.latest_version),
+                        Err(err) => format!("Update check failed: {err}"),
+                    };
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("about_update_status"), status));
+                }
             });
+
+            if let Some(status) = ctx.data(|d| d.get_temp::<String>(egui::Id::new("about_update_status"))) {
+                ui.add_space(6.0);
+                ui.label(RichText::new(status).size(12.0).color(palette.accent));
+            }
 
             paint_bottom_right_resize_grip(ui, palette);
         });

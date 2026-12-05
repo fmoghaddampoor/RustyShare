@@ -18,4 +18,4 @@ pub mod tools_view;
 pub mod win32_dragdrop;
 pub mod win32_window;
 
-pub use theme::{apply_theme, configure_fonts, styled_checkbox, AppPalette};
+pub use theme::{apply_theme, apply_theme_with_custom, configure_fonts, styled_checkbox, AppPalette};

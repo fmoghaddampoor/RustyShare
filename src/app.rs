@@ -1,13 +1,15 @@
-use crate::audio::{sounds, AudioControlCmd};
+use crate::audio::{sounds, AudioControlCmd, AUDIO_SAMPLE_RATE};
 use crate::capture::{
     capture_active_window, capture_monitor, capture_primary_monitor, capture_rect,
-    capture_scrolling_region_async, capture_virtual_screen, copy_image_to_clipboard,
-    copy_text_to_clipboard, enumerate_monitors, enumerate_visible_windows, get_cursor_screen_pos,
-    get_foreground_window_meta, get_primary_monitor_rect, get_virtual_screen_rect,
-    save_image_to_file, CaptureRect, ScrollingCaptureUpdate,
+    capture_scrolling_region_with_options, capture_virtual_screen, copy_image_to_clipboard,
+    copy_text_to_clipboard, draw_cursor_onto_rgba, enumerate_monitors, enumerate_visible_windows,
+    generate_thumbnail, get_cursor_screen_pos, get_foreground_window_meta, get_primary_monitor_rect,
+    get_virtual_screen_rect, read_image_from_clipboard, read_text_from_clipboard, save_image_to_file,
+    save_image_with_options, CaptureRect, ScrollingCaptureUpdate, ScrollingOptions,
 };
 use crate::config::{
-    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ThemeMode,
+    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting, ThemeMode,
+    TrayClickAction, WorkflowActionKind,
 };
 use crate::editor::rasterize_annotations;
 use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
@@ -18,11 +20,17 @@ use crate::recording::{
     convert_mp4_to_gif, trim_mp4_clip, CompletedRecording, LiveDrawingStroke, PostProcessResult,
     RecordingManager, RecordingMode,
 };
-use crate::tools::{apply_effect_preset, combine_images, decode_qr_from_image, CombineDirection};
-use crate::tray::{TrayAction, TrayController};
+use crate::tools::{
+    apply_effect_layer, apply_effect_preset, apply_effect_stack, check_github_latest_release,
+    combine_images, create_thumbnail_image, decode_qr_from_image, reverse_image_search_url,
+    CombineDirection, ImageEffectLayer, UpdateCheckInfo, WatermarkCorner,
+};
+use crate::tray::{TrayAction, TrayClickKind, TrayController};
 use crate::ui::about_dialog::render_about_dialog;
 use crate::ui::capture_overlay::{CaptureOverlayPurpose, CaptureOverlayState, OverlayOutcome};
-use crate::ui::capture_toast::{CaptureToastEvent, CaptureToastManager};
+use crate::ui::capture_toast::{
+    CaptureToastEvent, CaptureToastManager, NOTIFICATION_WINDOW_HEIGHT, NOTIFICATION_WINDOW_WIDTH,
+};
 use crate::ui::editor_canvas::{AnnotationEditorState, EditorAction};
 use crate::ui::history_view::{HistoryGridEvent, HistoryGridState};
 use crate::ui::home_view::{render_home_shortcuts_card, HomeViewEvent};
@@ -41,11 +49,16 @@ use crate::ui::sidebar::{render_sidebar, DashboardPage, SidebarEvent};
 use crate::ui::tools_view::{ToolsTab, ToolsViewEvent, ToolsViewState};
 use crate::ui::win32_dragdrop;
 use crate::ui::win32_window;
-use crate::ui::{apply_theme, configure_fonts, AppPalette};
+use crate::ui::{apply_theme_with_custom, configure_fonts, AppPalette};
 use crate::ui::theme::with_usage_tip;
 use crate::uploader::{
-    run_external_cli_action, upload_file_with_settings, UploadOutcome, WatchFolderTracker,
+    delete_remote_url, download_url_to_file,
+    format_uploaded_url, run_external_cli_action,
+    shorten_url_with_credentials, upload_file_with_settings, OAuthProvider, UploadOutcome,
+    UploadQueueManager, UrlShortenerProvider, UrlShortenerSettings, WatchFolderTracker,
 };
+use crate::uploader::http_client::{track_upload, UploadTransfer};
+use crate::uploader::oauth::OAuthSession;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText, ViewportCommand, WindowLevel};
 use image::RgbaImage;
@@ -57,12 +70,31 @@ use std::time::{Duration, Instant};
 
 enum BackgroundJobResult {
     Uploaded {
+        queue_id: String,
         entry_id: String,
         copy_url: bool,
+        move_to_folder: Option<PathBuf>,
+        delete_after_upload: bool,
         outcome: Result<UploadOutcome, String>,
     },
+    UrlDownloaded {
+        url: String,
+        result: Result<PathBuf, String>,
+    },
+    OAuthCompleted {
+        provider: OAuthProvider,
+        result: Result<OAuthSession, String>,
+    },
+    OAuthRefreshed {
+        provider: OAuthProvider,
+        previous_token: String,
+        session: OAuthSession,
+    },
+    UpdateChecked(Result<UpdateCheckInfo, String>),
+    UpdateDownloaded(Result<PathBuf, String>),
     TrimmedMp4(Result<PostProcessResult, String>),
     ExportedGif(Result<PostProcessResult, String>),
+    RemoteDeleted(Result<String, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +102,7 @@ enum WindowMode {
     HiddenInTray,
     MainDashboard,
     CaptureOverlay,
+    CaptureNotification,
     RecordingCountdown,
     RecordingHud,
 }
@@ -90,6 +123,7 @@ struct ViewDumpState {
     sample_id: String,
     sample_img_path: PathBuf,
     sample_img: RgbaImage,
+    sample_video_entry: Option<HistoryEntry>,
 }
 
 /// Main RustyShare desktop application managing Tray, Hotkeys, IPC, Recording, Editor, and History UI.
@@ -115,6 +149,9 @@ pub struct RustyShareApp {
     auto_capture_next_at: Option<Instant>,
     auto_capture_count: u32,
     show_about_dialog: bool,
+    available_update: Option<UpdateCheckInfo>,
+    update_downloading: bool,
+    downloaded_update: Option<PathBuf>,
     tray: Option<TrayController>,
     hotkey_mgr: Option<HotkeyManager>,
     recorder: RecordingManager,
@@ -137,12 +174,19 @@ pub struct RustyShareApp {
     active_hotkey_override: Option<HotkeyTaskOverride>,
     bg_job_tx: Sender<BackgroundJobResult>,
     bg_job_rx: Receiver<BackgroundJobResult>,
+    upload_queue: UploadQueueManager,
     watch_tracker: WatchFolderTracker,
     next_watch_poll_at: Instant,
     exiting: bool,
     initial_hide_applied: bool,
     initial_maximize_applied: bool,
     is_dashboard_maximized: bool,
+    overlay_opened_from_dashboard: bool,
+    upload_text_modal: Option<String>,
+    upload_url_modal: Option<String>,
+    oauth_modal: Option<(OAuthProvider, String, String)>,
+    after_capture_menu: Option<(HistoryEntry, RgbaImage)>,
+    pending_startup_cli: Option<(bool, PathBuf)>,
     dump_views: Option<ViewDumpState>,
 }
 
@@ -154,7 +198,7 @@ impl RustyShareApp {
             settings.start_minimized_to_tray = true;
         }
         configure_fonts(&cc.egui_ctx);
-        let palette = apply_theme(&cc.egui_ctx, settings.theme);
+        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.theme, Some(&settings.custom_theme));
         let hwnd = win32_window::extract_hwnd(cc);
 
         let is_hidden_in_tray = Arc::new(AtomicBool::new(settings.start_minimized_to_tray));
@@ -191,7 +235,16 @@ impl RustyShareApp {
                 None
             }
         };
-        let hotkey_mgr = match HotkeyManager::new(&settings.hotkeys) {
+        let hidden_flag_for_hk = Arc::clone(&is_hidden_in_tray);
+        let ctx_for_hk = cc.egui_ctx.clone();
+        let hotkey_mgr = match HotkeyManager::new_with_wake(&settings.hotkeys, move || {
+            if hidden_flag_for_hk.load(Ordering::Relaxed) {
+                if let Some(raw) = hwnd {
+                    win32_window::wake_hidden_window_offscreen(raw);
+                }
+            }
+            ctx_for_hk.request_repaint();
+        }) {
             Ok(m) => Some(m),
             Err(err) => {
                 log::warn!("Global hotkey initialization failed: {err}");
@@ -202,9 +255,19 @@ impl RustyShareApp {
         let (ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<PendingIpcCommand>();
         let wake_stop = Arc::new(AtomicBool::new(false));
         let wake_fn = build_wake_fn(cc.egui_ctx.clone(), hwnd);
+        let hidden_flag_for_ipc = Arc::clone(&is_hidden_in_tray);
+        let ctx_for_ipc = cc.egui_ctx.clone();
+        let ipc_wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if hidden_flag_for_ipc.load(Ordering::Relaxed) {
+                if let Some(raw) = hwnd {
+                    win32_window::wake_hidden_window_offscreen(raw);
+                }
+            }
+            ctx_for_ipc.request_repaint();
+        });
 
         let ipc_server = if settings.mcp_ipc_enabled {
-            match IpcServer::start(settings.mcp_ipc_port, ipc_tx.clone(), Arc::clone(&wake_fn)) {
+            match IpcServer::start(settings.mcp_ipc_port, ipc_tx.clone(), ipc_wake_fn) {
                 Ok(srv) => Some(srv),
                 Err(err) => {
                     log::warn!("Failed to start MCP IPC server: {err}");
@@ -244,6 +307,15 @@ impl RustyShareApp {
         let mut ocr_dialog = OcrDialogState::new();
         ocr_dialog.set_preferred_language(settings.ocr_language.clone());
         let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
+        if settings.check_updates_on_startup {
+            let tx_upd = bg_job_tx.clone();
+            thread::spawn(move || {
+                let res = check_github_latest_release("fmoghaddampoor/RustyShare");
+                let _ = tx_upd.send(BackgroundJobResult::UpdateChecked(res));
+            });
+        }
+        let cli_args: Vec<String> = std::env::args().collect();
+        let pending_startup_cli = parse_startup_cli_action(&cli_args);
 
         Self {
             hwnd,
@@ -267,6 +339,9 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            available_update: None,
+            update_downloading: false,
+            downloaded_update: None,
             tray,
             hotkey_mgr,
             recorder: RecordingManager::new(),
@@ -289,12 +364,19 @@ impl RustyShareApp {
             active_hotkey_override: None,
             bg_job_tx,
             bg_job_rx,
+            upload_queue: UploadQueueManager::new(),
             watch_tracker: WatchFolderTracker::new(),
             next_watch_poll_at: Instant::now() + Duration::from_secs(2),
             exiting: false,
             initial_hide_applied: false,
             initial_maximize_applied: false,
             is_dashboard_maximized: true,
+            overlay_opened_from_dashboard: false,
+            upload_text_modal: None,
+            upload_url_modal: None,
+            oauth_modal: None,
+            after_capture_menu: None,
+            pending_startup_cli,
             dump_views: None,
         }
     }
@@ -307,7 +389,7 @@ impl RustyShareApp {
 
         let settings = AppSettings::default();
         configure_fonts(&cc.egui_ctx);
-        let palette = apply_theme(&cc.egui_ctx, settings.theme);
+        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.theme, Some(&settings.custom_theme));
         let hwnd = win32_window::extract_hwnd(cc);
 
         let mut history = HistoryStore::load_from_path(out_dir.join("_dump_history.json"))
@@ -361,6 +443,32 @@ impl RustyShareApp {
             }
         }
 
+        let sample_video_path = samples_dir.join("Sample_Recorded_Clip_05.mp4");
+        let sample_video_path_bg = sample_video_path.clone();
+        let video_res = thread::Builder::new()
+            .name("rustyshare-dump-sample-mp4".to_string())
+            .spawn(move || create_sample_video_with_waveform(&sample_video_path_bg))
+            .ok()
+            .and_then(|h| h.join().ok());
+        let sample_video_entry = match video_res {
+            Some(Ok(())) => Some(HistoryEntry::new(
+                sample_video_path,
+                None,
+                MediaKind::Video,
+                640,
+                360,
+                Some(1.5),
+            )),
+            Some(Err(err)) => {
+                log::warn!("Failed creating dump-views sample MP4: {err}");
+                None
+            }
+            None => {
+                log::warn!("Sample MP4 creation thread failed to complete");
+                None
+            }
+        };
+
         let (_ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<PendingIpcCommand>();
         let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
         let mut ocr_dialog = OcrDialogState::new();
@@ -388,6 +496,9 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            available_update: None,
+            update_downloading: false,
+            downloaded_update: None,
             tray: None,
             hotkey_mgr: None,
             recorder: RecordingManager::new(),
@@ -410,12 +521,19 @@ impl RustyShareApp {
             active_hotkey_override: None,
             bg_job_tx,
             bg_job_rx,
+            upload_queue: UploadQueueManager::new(),
             watch_tracker: WatchFolderTracker::new(),
             next_watch_poll_at: Instant::now() + Duration::from_secs(60),
             exiting: false,
             initial_hide_applied: true,
             initial_maximize_applied: true,
             is_dashboard_maximized: false,
+            overlay_opened_from_dashboard: false,
+            upload_text_modal: None,
+            upload_url_modal: None,
+            oauth_modal: None,
+            after_capture_menu: None,
+            pending_startup_cli: None,
             dump_views: Some(ViewDumpState {
                 out_dir,
                 step_idx: 0,
@@ -425,6 +543,7 @@ impl RustyShareApp {
                 sample_id: first_id,
                 sample_img_path: first_path,
                 sample_img: first_img,
+                sample_video_entry,
             }),
         }
     }
@@ -434,6 +553,23 @@ impl RustyShareApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
+        if self.upload_queue.active_count() > 0 {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if let Some((is_upload, path)) = self.pending_startup_cli.take() {
+            if is_upload {
+                match self.ingest_external_file(&path, true) {
+                    Ok(entry) => {
+                        self.set_status(format!("Uploading {}", entry.file_name));
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Upload failed: {err}"));
+                    }
+                }
+            } else {
+                self.open_image_file_in_editor(ctx, &path);
+            }
+        }
         if let Some((target_at, purpose)) = self.pending_delayed_capture {
             let now = Instant::now();
             if now >= target_at {
@@ -508,14 +644,14 @@ impl RustyShareApp {
                     self.settings.after_capture.save_image_to_file,
                 ) {
                     Ok(entry) => {
-                        self.notify_snapshot_completed(&entry, &img);
                         self.set_status(format!("Saved scrolling capture {}", entry.file_name));
-                        if self.settings.after_capture.open_in_editor {
-                            self.open_image_file_in_editor(ctx, &entry.file_path);
-                        } else {
-                            self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
-                            self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
-                        }
+                        self.finish_snapshot_capture(
+                            ctx,
+                            entry,
+                            img,
+                            self.settings.after_capture.open_in_editor,
+                            false,
+                        );
                     }
                     Err(err) => {
                         self.set_status(format!("Scrolling save failed: {err}"));
@@ -538,22 +674,52 @@ impl RustyShareApp {
         while let Ok(job) = self.bg_job_rx.try_recv() {
             match job {
                 BackgroundJobResult::Uploaded {
+                    queue_id,
                     entry_id,
                     copy_url,
+                    move_to_folder,
+                    delete_after_upload,
                     outcome,
                 } => match outcome {
                     Ok(res) => {
-                        let _ = self.history.set_uploaded_url(&entry_id, res.final_url.clone());
+                        self.upload_queue.mark_completed(
+                            &queue_id,
+                            res.final_url.clone(),
+                            res.deletion_url.clone(),
+                        );
+                        if self.settings.play_capture_sound {
+                            sounds::play_upload_done_with(
+                                self.settings.custom_upload_sound_wav.as_deref(),
+                            );
+                        }
+                        let _ = self.history.set_uploaded_result(
+                            &entry_id,
+                            res.final_url.clone(),
+                            res.deletion_url.clone(),
+                        );
                         if let Some(ref mut v) = self.viewer {
                             if v.entry.id == entry_id {
                                 v.entry.uploaded_url = Some(res.final_url.clone());
+                                v.entry.deletion_url = res.deletion_url.clone();
                             }
                         }
+                        let (file_name, local_path) = self
+                            .history
+                            .find_by_id(&entry_id)
+                            .map(|e| (e.file_name.clone(), Some(e.file_path.clone())))
+                            .unwrap_or_else(|| ("capture".to_string(), None));
                         if copy_url {
-                            let _ = copy_text_to_clipboard(&res.final_url);
+                            let formatted = format_uploaded_url(
+                                &res.final_url,
+                                &file_name,
+                                self.settings.after_upload.copy_url_format,
+                            );
+                            let _ = copy_text_to_clipboard(&formatted);
                             self.set_status(format!(
-                                "Uploaded via {} (URL copied): {}",
-                                res.provider_name, res.final_url
+                                "Uploaded via {} (copied {}): {}",
+                                res.provider_name,
+                                self.settings.after_upload.copy_url_format.label(),
+                                res.final_url
                             ));
                         } else {
                             self.set_status(format!(
@@ -561,8 +727,109 @@ impl RustyShareApp {
                                 res.provider_name, res.final_url
                             ));
                         }
+                        if self.settings.after_upload.open_url_in_browser {
+                            win32_window::open_url_in_browser(&res.final_url);
+                        }
+                        if self.settings.after_upload.show_qr_after_upload {
+                            self.tools_view.show_qr_for_text(&res.final_url);
+                            self.show_dashboard(ctx, DashboardPage::Tools);
+                        }
+                        if let Some(dest_dir) = move_to_folder {
+                            if let Some(ref src_p) = local_path {
+                                if src_p.exists() && std::fs::create_dir_all(&dest_dir).is_ok() {
+                                    let target = dest_dir.join(&file_name);
+                                    if std::fs::rename(src_p, &target).is_err()
+                                        && std::fs::copy(src_p, &target).is_ok()
+                                    {
+                                        let _ = std::fs::remove_file(src_p);
+                                    }
+                                }
+                            }
+                        } else if self.settings.after_upload.delete_local_after_upload
+                            || delete_after_upload
+                        {
+                            if let Some(p) = local_path {
+                                if p.exists() {
+                                    let _ = std::fs::remove_file(&p);
+                                }
+                            }
+                        }
                     }
-                    Err(err) => self.set_status(format!("Upload failed: {err}")),
+                    Err(err) => {
+                        self.upload_queue.mark_failed(&queue_id, err.clone());
+                        if err == "Upload cancelled by user" {
+                            self.set_status("Upload cancelled");
+                            continue;
+                        }
+                        if self.settings.play_capture_sound {
+                            sounds::play_error_with(
+                                self.settings.custom_error_sound_wav.as_deref(),
+                            );
+                        }
+                        self.set_status(format!("Upload failed: {err}"));
+                    }
+                },
+                BackgroundJobResult::UrlDownloaded { url, result } => match result {
+                    Ok(path) => {
+                        match self.ingest_external_file(&path, true) {
+                            Ok(entry) => {
+                                self.set_status(format!(
+                                    "Downloaded & queued upload from {url}: {}",
+                                    entry.file_name
+                                ));
+                            }
+                            Err(err) => self.set_status(format!("Downloaded ingest error: {err}")),
+                        }
+                    }
+                    Err(err) => self.set_status(format!("Download from URL failed: {err}")),
+                },
+                BackgroundJobResult::OAuthCompleted { provider, result } => match result {
+                    Ok(session) => {
+                        self.settings.uploader.oauth_access_token(provider).clone_from(&session.access_token);
+                        self.settings.uploader.oauth_sessions.insert(provider, session);
+                        let _ = self.settings.save();
+                        self.set_status(format!("Connected {} OAuth account", provider.label()));
+                    }
+                    Err(err) => self.set_status(format!("{} OAuth failed: {err}", provider.label())),
+                },
+                BackgroundJobResult::OAuthRefreshed { provider, previous_token, session } => {
+                    let token = self.settings.uploader.oauth_access_token(provider);
+                    if *token == previous_token {
+                        token.clone_from(&session.access_token);
+                        self.settings.uploader.oauth_sessions.insert(provider, session);
+                        let _ = self.settings.save();
+                    }
+                }
+                BackgroundJobResult::UpdateChecked(res) => match res {
+                    Ok(info) => {
+                        if info.is_newer {
+                            self.set_status(format!(
+                                "Update available: v{} (current v{})",
+                                info.latest_version, info.current_version
+                            ));
+                            self.available_update = Some(info);
+                        } else {
+                            self.set_status(format!(
+                                "RustyShare v{} is up to date",
+                                info.current_version
+                            ));
+                        }
+                    }
+                    Err(err) => self.set_status(format!("Update check failed: {err}")),
+                },
+                BackgroundJobResult::UpdateDownloaded(result) => {
+                    self.update_downloading = false;
+                    match result {
+                        Ok(path) => {
+                            self.downloaded_update = Some(path);
+                            self.set_status("Update ready to install");
+                        }
+                        Err(err) => self.set_status(format!("Update download failed: {err}")),
+                    }
+                }
+                BackgroundJobResult::RemoteDeleted(res) => match res {
+                    Ok(msg) => self.set_status(msg),
+                    Err(err) => self.set_status(format!("Remote delete failed: {err}")),
                 },
                 BackgroundJobResult::TrimmedMp4(Ok(res)) => {
                     let entry = HistoryEntry::new(
@@ -628,6 +895,14 @@ impl RustyShareApp {
             for hk in hotkeys {
                 self.handle_hotkey_action(ctx, hk);
             }
+            let wf_ids = self
+                .hotkey_mgr
+                .as_ref()
+                .map(|m| m.poll_triggered_workflows())
+                .unwrap_or_default();
+            for wf_id in wf_ids {
+                self.handle_custom_workflow(ctx, &wf_id);
+            }
         }
 
         while let Ok(cmd) = self.ipc_rx.try_recv() {
@@ -646,8 +921,22 @@ impl RustyShareApp {
                     win32_window::bring_to_foreground(hwnd);
                 }
             }
+            TrayAction::TrayClick(kind) => {
+                let configured = match kind {
+                    TrayClickKind::LeftClick => self.settings.tray_left_click,
+                    TrayClickKind::MiddleClick => self.settings.tray_middle_click,
+                    TrayClickKind::DoubleClick => self.settings.tray_double_click,
+                };
+                self.dispatch_tray_click_action(ctx, configured);
+            }
             TrayAction::CaptureRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
+            }
+            TrayAction::CaptureRegionLight => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotLight);
+            }
+            TrayAction::PinRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PinRegion);
             }
             TrayAction::CaptureFullscreen => {
                 self.capture_non_interactive(ctx, "fullscreen", None, None);
@@ -675,6 +964,19 @@ impl RustyShareApp {
             }
             TrayAction::ColorPicker => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::ColorPicker);
+            }
+            TrayAction::UploadFile => {
+                self.prompt_and_upload_file();
+            }
+            TrayAction::UploadClipboard => {
+                self.upload_clipboard_content();
+            }
+            TrayAction::UploadText => {
+                self.upload_text_modal = Some(String::new());
+                self.show_dashboard(ctx, self.dashboard_page.clone());
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
             }
             TrayAction::RecordVideoRegion => {
                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickVideoRegion);
@@ -729,6 +1031,21 @@ impl RustyShareApp {
     }
 
     fn handle_hotkey_action(&mut self, ctx: &egui::Context, action: HotkeyAction) {
+        if self.mode == WindowMode::CaptureOverlay
+            && matches!(
+                action,
+                HotkeyAction::CaptureRegion
+                    | HotkeyAction::OcrRegion
+                    | HotkeyAction::RecordVideoRegion
+                    | HotkeyAction::RecordGifRegion
+            )
+        {
+            log::info!(
+                "Ignoring {:?} hotkey while capture overlay is already active",
+                action
+            );
+            return;
+        }
         log::info!("HotkeyAction triggered: {:?}", action);
         set_crash_breadcrumb(format!("hotkey:{action:?}"));
         self.active_hotkey_override = self
@@ -943,13 +1260,24 @@ impl RustyShareApp {
                     elapsed_secs: None,
                 }
             }
+            IpcRequest::UploadFile { file_path } => match self.ingest_external_file(&file_path, true) {
+                Ok(entry) => IpcResponse::Ok {
+                    message: format!("Uploading {}", entry.file_name),
+                    entry: Some(entry),
+                    is_recording: self.recorder.is_recording(),
+                    recording_mode: self.recorder.state().map(|s| s.mode),
+                    output_path: Some(file_path),
+                    elapsed_secs: None,
+                },
+                Err(message) => IpcResponse::Error { message },
+            },
             IpcRequest::ReloadFromDisk => {
                 let reloaded = AppSettings::load();
                 let theme_changed = reloaded.theme != self.settings.theme;
                 let hotkeys_changed = reloaded.hotkeys != self.settings.hotkeys;
                 self.settings = reloaded;
                 if theme_changed {
-                    self.palette = apply_theme(ctx, self.settings.theme);
+                    self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
                 }
                 if hotkeys_changed {
                     if let Some(ref mut mgr) = self.hotkey_mgr {
@@ -1028,9 +1356,25 @@ impl RustyShareApp {
     }
 
     fn open_capture_overlay(&mut self, ctx: &egui::Context, purpose: CaptureOverlayPurpose) {
-        log::info!("open_capture_overlay(purpose={:?})", purpose);
+        let keep_rustyshare_visible = self.settings.capture_rustyshare_window
+            && !matches!(
+                purpose,
+                CaptureOverlayPurpose::PickVideoRegion | CaptureOverlayPurpose::PickGifRegion
+            );
+        self.overlay_opened_from_dashboard = self.mode == WindowMode::MainDashboard;
+        log::info!(
+            "open_capture_overlay(purpose={:?}, keep_rustyshare_visible={}, from_dashboard={})",
+            purpose,
+            keep_rustyshare_visible,
+            self.overlay_opened_from_dashboard
+        );
         set_crash_breadcrumb(format!("open_capture_overlay:{purpose:?}"));
-        if self.mode == WindowMode::MainDashboard {
+        if (self.mode == WindowMode::MainDashboard && !keep_rustyshare_visible)
+            || self.mode == WindowMode::CaptureNotification
+        {
+            if self.mode == WindowMode::CaptureNotification {
+                self.capture_toast.dismiss();
+            }
             self.mode = WindowMode::HiddenInTray;
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
@@ -1039,10 +1383,25 @@ impl RustyShareApp {
         }
         let virtual_rect = get_virtual_screen_rect();
         let monitors = enumerate_monitors();
-        let windows = enumerate_visible_windows(self.hwnd);
+        let exclude_hwnd = if keep_rustyshare_visible {
+            None
+        } else {
+            self.hwnd
+        };
+        let windows = enumerate_visible_windows(exclude_hwnd);
         let cursor_pos = get_cursor_screen_pos();
         match capture_virtual_screen().and_then(|f| f.into_rgba_image()) {
-            Ok(img) => {
+            Ok(mut img) => {
+                if self.settings.capture_cursor_in_screenshots
+                    && matches!(
+                        purpose,
+                        CaptureOverlayPurpose::SnapshotAnnotate
+                            | CaptureOverlayPurpose::SnapshotLight
+                            | CaptureOverlayPurpose::PinRegion
+                    )
+                {
+                    draw_cursor_onto_rgba(&mut img, virtual_rect.x, virtual_rect.y);
+                }
                 log::info!(
                     "Captured virtual desktop bitmap {}x{} for overlay ({} monitors, {} windows)",
                     img.width(),
@@ -1091,12 +1450,23 @@ impl RustyShareApp {
         monitor_index: Option<usize>,
     ) {
         let was_dashboard = self.mode == WindowMode::MainDashboard;
-        if was_dashboard {
+        let hide_before_capture = (was_dashboard && !self.settings.capture_rustyshare_window)
+            || self.mode == WindowMode::CaptureNotification;
+        if hide_before_capture {
+            if self.mode == WindowMode::CaptureNotification {
+                self.capture_toast.dismiss();
+            }
             self.mode = WindowMode::HiddenInTray;
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
             }
             thread::sleep(Duration::from_millis(120));
+        } else if !was_dashboard {
+            if let Some(hwnd) = self.hwnd {
+                if win32_window::is_window_visible(hwnd) {
+                    win32_window::hide_window(hwnd);
+                }
+            }
         }
 
         let ov = self.active_hotkey_override.take();
@@ -1118,13 +1488,9 @@ impl RustyShareApp {
             &[],
         ) {
             Ok((entry, img)) => {
-                self.notify_snapshot_completed(&entry, &img);
                 self.set_status(format!("Captured {}", entry.file_name));
-                if open_ed_final {
-                    self.open_image_file_in_editor(ctx, &entry.file_path);
-                } else if was_dashboard {
-                    self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
-                }
+                let stay_on_dashboard = was_dashboard && self.settings.capture_rustyshare_window;
+                self.finish_snapshot_capture(ctx, entry, img, open_ed_final, stay_on_dashboard);
             }
             Err(err) => {
                 self.set_status(format!("Capture failed: {err}"));
@@ -1135,9 +1501,104 @@ impl RustyShareApp {
         }
     }
 
+    fn show_capture_notification(&mut self, ctx: &egui::Context) {
+        log::info!("show_capture_notification (prev_mode={:?})", self.mode);
+        set_crash_breadcrumb("show_capture_notification");
+        self.mode = WindowMode::CaptureNotification;
+        self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        if let Some(hwnd) = self.hwnd {
+            win32_window::set_exclude_from_capture(hwnd, false);
+            win32_window::show_notification_window_bottom_right(
+                hwnd,
+                NOTIFICATION_WINDOW_WIDTH,
+                NOTIFICATION_WINDOW_HEIGHT,
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    fn finish_snapshot_capture(
+        &mut self,
+        ctx: &egui::Context,
+        entry: HistoryEntry,
+        image: RgbaImage,
+        open_in_editor: bool,
+        stay_on_visible_dashboard: bool,
+    ) {
+        if self.settings.play_capture_sound {
+            sounds::play_capture_shutter_with(self.settings.custom_capture_sound_wav.as_deref());
+        }
+        if open_in_editor {
+            self.open_image_file_in_editor(ctx, &entry.file_path);
+            if self.settings.show_capture_toast {
+                self.capture_toast.show_capture(entry, &image);
+            }
+            return;
+        }
+        if self.settings.after_capture.show_action_menu {
+            self.after_capture_menu = Some((entry.clone(), image.clone()));
+            self.show_dashboard(ctx, self.dashboard_page.clone());
+            if let Some(hwnd) = self.hwnd {
+                win32_window::bring_to_foreground(hwnd);
+            }
+        }
+        if stay_on_visible_dashboard || self.settings.show_main_window_after_capture {
+            if self.settings.show_capture_toast {
+                self.capture_toast.show_capture(entry, &image);
+            }
+            let next_page = if stay_on_visible_dashboard {
+                self.dashboard_page.clone()
+            } else {
+                DashboardPage::History(MediaFilter::All)
+            };
+            self.show_dashboard(ctx, next_page);
+            return;
+        }
+        if self.settings.show_capture_toast {
+            self.capture_toast.show_capture(entry, &image);
+            self.show_capture_notification(ctx);
+        } else {
+            self.hide_to_tray(ctx);
+        }
+    }
+
+    fn handle_capture_toast_event(&mut self, ctx: &egui::Context, tev: CaptureToastEvent) {
+        match tev {
+            CaptureToastEvent::OpenApp(_entry) => {
+                self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
+            }
+            CaptureToastEvent::CopyImage(img) => {
+                let _ = copy_image_to_clipboard(&img);
+                self.set_status("Copied captured image to clipboard");
+            }
+            CaptureToastEvent::OpenInEditor(entry) => {
+                self.open_image_file_in_editor(ctx, &entry.file_path);
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
+            }
+            CaptureToastEvent::PinImage(img, title) => {
+                self.pinned_snips.pin_image(img, title);
+                self.set_status("Pinned screenshot to screen");
+                if self.mode == WindowMode::CaptureNotification {
+                    self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+                }
+            }
+            CaptureToastEvent::RevealInExplorer(entry) => {
+                win32_window::reveal_file_in_explorer(&entry.file_path);
+            }
+        }
+    }
+
     fn notify_snapshot_completed(&mut self, entry: &HistoryEntry, image: &RgbaImage) {
         if self.settings.play_capture_sound {
-            sounds::play_capture_shutter();
+            sounds::play_capture_shutter_with(self.settings.custom_capture_sound_wav.as_deref());
         }
         if self.settings.show_capture_toast {
             self.capture_toast.show_capture(entry.clone(), image);
@@ -1150,7 +1611,17 @@ impl RustyShareApp {
             win32_window::flush_dwm();
         }
         self.set_status("Scrolling capture running... (press Esc to stop early)");
-        self.scrolling_rx = Some(capture_scrolling_region_async(rect, 20, 280));
+        let opts = ScrollingOptions {
+            method: self.settings.scroll_method.to_scroll_method(),
+            max_frames: self.settings.scroll_max_frames,
+            delay_ms: self.settings.scroll_delay_ms,
+            horizontal: self.settings.scroll_horizontal,
+            top_trim_px: self.settings.scroll_top_trim_px,
+            bottom_trim_px: self.settings.scroll_bottom_trim_px,
+            right_trim_px: self.settings.scroll_right_trim_px,
+            overlap_px: Some(self.settings.scroll_overlap_px).filter(|&px| px > 0),
+        };
+        self.scrolling_rx = Some(capture_scrolling_region_with_options(rect, opts));
         ctx.request_repaint();
     }
 
@@ -1186,6 +1657,9 @@ impl RustyShareApp {
             _ => capture_virtual_screen()?,
         };
         let mut image = frame.to_rgba_image()?;
+        if self.settings.capture_cursor_in_screenshots {
+            draw_cursor_onto_rgba(&mut image, frame.origin_x, frame.origin_y);
+        }
         if !annotations.is_empty() {
             image = rasterize_annotations(&image, annotations);
         }
@@ -1193,8 +1667,22 @@ impl RustyShareApp {
         let apply_fx = ov
             .and_then(|o| o.apply_image_effect)
             .unwrap_or(self.settings.image_effect_preset.enabled);
-        if apply_fx {
-            image = apply_effect_preset(&image, &self.settings.image_effect_preset);
+        if apply_fx || !self.settings.effect_layers.is_empty() {
+            let mut preset_for_stack = self.settings.image_effect_preset.clone();
+            preset_for_stack.enabled = apply_fx;
+            image = apply_effect_stack(&image, &preset_for_stack, &self.settings.effect_layers);
+        }
+        if self.settings.after_capture.apply_watermark
+            && !self.settings.after_capture.watermark_text.trim().is_empty()
+        {
+            let wm_layer = ImageEffectLayer::TextWatermark {
+                text: self.settings.after_capture.watermark_text.clone(),
+                font_size: 20.0,
+                color: [255, 255, 255, 190],
+                corner: WatermarkCorner::BottomRight,
+                margin: 16,
+            };
+            image = apply_effect_layer(&image, &wm_layer);
         }
         let save_file = ov
             .and_then(|o| o.save_image_to_file)
@@ -1249,11 +1737,30 @@ impl RustyShareApp {
         {
             settings_for_path.filename_template = tmpl.clone();
         }
-        let output_path = settings_for_path.generate_output_path_with_context(ext, &fn_ctx)?;
-        log::info!("Writing screenshot to {}", output_path.display());
-        save_image_to_file(image, &output_path, self.settings.image_format)?;
+        let requested_path = settings_for_path.generate_output_path_with_context(ext, &fn_ctx)?;
+        self.settings.sync_filename_counter();
+        let _ = self.settings.save();
+        log::info!("Writing screenshot to {}", requested_path.display());
+        let output_path = save_image_with_options(
+            image,
+            &requested_path,
+            self.settings.image_format,
+            self.settings.optimize_png,
+            self.settings.auto_jpeg_threshold_kb,
+        )?;
         if self.settings.after_capture.copy_file_path_to_clipboard {
             let _ = copy_text_to_clipboard(&output_path.to_string_lossy());
+        }
+        if self.settings.after_capture.save_thumbnail {
+            let sibling_thumb = output_path.with_file_name(format!(
+                "{}_thumb.png",
+                output_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("snap")
+            ));
+            let thumb_img = create_thumbnail_image(image, 480, 300);
+            let _ = save_image_to_file(&thumb_img, &sibling_thumb, ImageFormatSetting::Png);
         }
         let thumb_name = format!(
             "{}_thumb.png",
@@ -1262,7 +1769,7 @@ impl RustyShareApp {
                 .and_then(|s| s.to_str())
                 .unwrap_or("snap")
         );
-        let thumb_path = crate::capture::generate_thumbnail(
+        let thumb_path = generate_thumbnail(
             image,
             &AppSettings::thumbnails_directory().join(thumb_name),
             480,
@@ -1279,7 +1786,30 @@ impl RustyShareApp {
         );
         let added = self.history.add_entry(entry)?;
         log::info!("Snapshot saved and indexed in history: {}", added.file_name);
-        if let Some(cli) = ov.as_ref().and_then(|o| o.external_cli_command.as_deref()) {
+        if self.settings.after_capture.print_image {
+            win32_window::print_image_file(&added.file_path);
+        }
+        if self.settings.after_capture.perform_ocr {
+            self.ocr_dialog.run_on_image_with_prefs(
+                added.file_name.clone(),
+                image.clone(),
+                self.settings.ocr_language.as_deref(),
+                self.settings.ocr_auto_copy,
+            );
+        }
+        let effective_cli = ov
+            .as_ref()
+            .and_then(|o| o.external_cli_command.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let g = self.settings.after_capture.global_external_cli.trim();
+                if g.is_empty() {
+                    None
+                } else {
+                    Some(g)
+                }
+            });
+        if let Some(cli) = effective_cli {
             if let Err(err) = run_external_cli_action(cli, &added.file_path) {
                 log::warn!("External CLI action error: {err}");
             }
@@ -1564,7 +2094,7 @@ impl RustyShareApp {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
-        self.palette = apply_theme(ctx, self.settings.theme);
+        self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
         let _ = self.settings.save();
     }
 
@@ -1616,7 +2146,7 @@ impl eframe::App for RustyShareApp {
 
         let expect_dark = self.settings.theme == ThemeMode::Dark;
         if ctx.style().visuals.dark_mode != expect_dark {
-            self.palette = apply_theme(ctx, self.settings.theme);
+            self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
         }
 
         if !self.initial_hide_applied && self.mode == WindowMode::HiddenInTray {
@@ -1676,29 +2206,43 @@ impl eframe::App for RustyShareApp {
                             self.overlay = Some(overlay);
                         }
                         OverlayOutcome::Cancelled => {
-                            self.show_dashboard(ctx, self.dashboard_page.clone());
+                            if self.overlay_opened_from_dashboard {
+                                self.show_dashboard(ctx, self.dashboard_page.clone());
+                            } else {
+                                self.hide_to_tray(ctx);
+                            }
                         }
                         OverlayOutcome::SnapshotCompleted {
                             image,
                             copy_to_clipboard,
                             save_to_file,
                         } => {
+                            let open_ed_final = self
+                                .active_hotkey_override
+                                .as_ref()
+                                .and_then(|o| o.open_in_editor)
+                                .unwrap_or(self.settings.after_capture.open_in_editor);
+                            let stay_on_dashboard = self.overlay_opened_from_dashboard
+                                && self.settings.capture_rustyshare_window;
                             log::info!(
-                                "OverlayOutcome::SnapshotCompleted ({}x{}, copy={}, save={})",
+                                "OverlayOutcome::SnapshotCompleted ({}x{}, copy={}, save={}, open_editor={})",
                                 image.width(),
                                 image.height(),
                                 copy_to_clipboard,
-                                save_to_file
+                                save_to_file,
+                                open_ed_final
                             );
                             set_crash_breadcrumb("overlay_snapshot_completed");
                             match self.save_snapshot_image(&image, copy_to_clipboard, save_to_file)
                             {
                                 Ok(entry) => {
-                                    self.notify_snapshot_completed(&entry, &image);
                                     self.set_status(format!("Saved {}", entry.file_name));
-                                    self.show_dashboard(
+                                    self.finish_snapshot_capture(
                                         ctx,
-                                        DashboardPage::History(MediaFilter::All),
+                                        entry,
+                                        image,
+                                        open_ed_final,
+                                        stay_on_dashboard,
                                     );
                                 }
                                 Err(err) => {
@@ -1755,6 +2299,7 @@ impl eframe::App for RustyShareApp {
                             self.show_dashboard(ctx, DashboardPage::Tools);
                         }
                         OverlayOutcome::ColorPicked(hex) => {
+                            self.tools_view.set_picked_hex(&hex);
                             self.set_status(format!("Copied color {hex} to clipboard"));
                             self.show_dashboard(ctx, self.dashboard_page.clone());
                         }
@@ -1868,12 +2413,20 @@ impl eframe::App for RustyShareApp {
                     self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
                 }
             }
+            WindowMode::CaptureNotification => {
+                if let Some(tev) = self.capture_toast.render_window(ctx, &self.palette) {
+                    self.handle_capture_toast_event(ctx, tev);
+                }
+                if self.mode == WindowMode::CaptureNotification && !self.capture_toast.is_active() {
+                    self.hide_to_tray(ctx);
+                }
+            }
             WindowMode::MainDashboard => {
                 self.render_dashboard(ctx);
             }
         }
 
-        // Render always-on-top floating pinned snips and capture preview toast across all modes
+        // Render always-on-top floating pinned snips and in-app dashboard toast overlay
         let pin_events = self.pinned_snips.render_all(ctx, &self.palette);
         for pev in pin_events {
             match pev {
@@ -1885,25 +2438,9 @@ impl eframe::App for RustyShareApp {
                 }
             }
         }
-        if let Some(tev) = self.capture_toast.render(ctx, &self.palette) {
-            match tev {
-                CaptureToastEvent::CopyImage(img) => {
-                    let _ = copy_image_to_clipboard(&img);
-                    self.set_status("Copied captured image to clipboard");
-                }
-                CaptureToastEvent::OpenInEditor(entry) => {
-                    self.open_image_file_in_editor(ctx, &entry.file_path);
-                    if let Some(hwnd) = self.hwnd {
-                        win32_window::bring_to_foreground(hwnd);
-                    }
-                }
-                CaptureToastEvent::PinImage(img, title) => {
-                    self.pinned_snips.pin_image(img, title);
-                    self.set_status("Pinned screenshot to screen");
-                }
-                CaptureToastEvent::RevealInExplorer(entry) => {
-                    win32_window::reveal_file_in_explorer(&entry.file_path);
-                }
+        if self.mode == WindowMode::MainDashboard {
+            if let Some(tev) = self.capture_toast.render(ctx, &self.palette) {
+                self.handle_capture_toast_event(ctx, tev);
             }
         }
 
@@ -1915,7 +2452,7 @@ impl eframe::App for RustyShareApp {
 
 impl RustyShareApp {
     fn step_view_dump(&mut self, ctx: &egui::Context) {
-        const STEP_NAMES: [&str; 19] = [
+        const STEP_NAMES: [&str; 21] = [
             "01_home",
             "02_history_grid",
             "03_history_list",
@@ -1935,6 +2472,8 @@ impl RustyShareApp {
             "17_settings_mcp",
             "18_about_dialog",
             "19_ocr_dialog",
+            "20_video_viewer_waveform",
+            "21_capture_notification",
         ];
 
         let Some(mut st) = self.dump_views.take() else {
@@ -2088,12 +2627,37 @@ impl RustyShareApp {
                         false,
                     );
                 }
+                19 => {
+                    if let Some(entry) = st.sample_video_entry.clone() {
+                        let vid_id = entry.id.clone();
+                        self.viewer = Some(MediaViewerState::open(ctx, entry));
+                        self.dashboard_page = DashboardPage::Viewer(vid_id);
+                    }
+                }
+                20 => {
+                    if let Some(entry) = self.history.find_by_id(&st.sample_id).cloned() {
+                        self.capture_toast.show_capture(entry, &st.sample_img);
+                        self.show_capture_notification(ctx);
+                    }
+                }
                 _ => {}
             }
         }
 
         st.frames_in_step += 1;
-        if st.frames_in_step >= 5 {
+        let ready_to_capture = if st.step_idx == 19 {
+            let waveform_done = self
+                .viewer
+                .as_ref()
+                .map(|v| v.is_video_waveform_ready())
+                .unwrap_or(true);
+            (waveform_done && st.frames_in_step >= 12) || st.frames_in_step >= 45
+        } else if st.step_idx == 20 {
+            st.frames_in_step >= 8
+        } else {
+            st.frames_in_step >= 5
+        };
+        if ready_to_capture {
             st.waiting_screenshot = true;
             st.requested_at = Instant::now();
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
@@ -2103,15 +2667,6 @@ impl RustyShareApp {
     }
     fn render_dashboard(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
-        if self.dashboard_page != DashboardPage::Editor {
-            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-            for f in dropped {
-                if let Some(path) = f.path {
-                    self.open_image_file_in_editor(ctx, &path);
-                    break;
-                }
-            }
-        }
 
         // Integrated custom title bar: Logo + Title on left, [Theme] [Pin] | [Min] [Max] [Close] on right
         egui::TopBottomPanel::top("rustyshare_header")
@@ -2133,6 +2688,12 @@ impl RustyShareApp {
                             .size(15.5)
                             .strong()
                             .color(palette.accent),
+                    );
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(11.5)
+                            .strong()
+                            .color(palette.text_secondary),
                     );
                     ui.label(
                         RichText::new("Capture · Edit · Record · OCR · MCP")
@@ -2351,6 +2912,7 @@ impl RustyShareApp {
                             is_rec,
                             &mut self.capture_delay_secs,
                             has_last_region,
+                            self.upload_queue.active_count(),
                         )
                     })
                     .inner;
@@ -2361,6 +2923,15 @@ impl RustyShareApp {
                                 ctx,
                                 CaptureOverlayPurpose::SnapshotAnnotate,
                             );
+                        }
+                        SidebarEvent::CaptureRegionLight => {
+                            self.schedule_or_open_capture_overlay(
+                                ctx,
+                                CaptureOverlayPurpose::SnapshotLight,
+                            );
+                        }
+                        SidebarEvent::PinRegion => {
+                            self.open_capture_overlay(ctx, CaptureOverlayPurpose::PinRegion);
                         }
                         SidebarEvent::RepeatLastRegion => {
                             if let Some(rect) = self.last_capture_region {
@@ -2393,6 +2964,22 @@ impl RustyShareApp {
                         }
                         SidebarEvent::ColorPicker => {
                             self.open_capture_overlay(ctx, CaptureOverlayPurpose::ColorPicker);
+                        }
+                        SidebarEvent::UploadFile => {
+                            self.prompt_and_upload_file();
+                        }
+                        SidebarEvent::UploadClipboard => {
+                            self.upload_clipboard_content();
+                        }
+                        SidebarEvent::UploadText => {
+                            self.upload_text_modal = Some(String::new());
+                        }
+                        SidebarEvent::UploadFromUrl => {
+                            self.upload_url_modal = Some(String::new());
+                        }
+                        SidebarEvent::OpenUploadQueue => {
+                            self.tools_view.active_tab = ToolsTab::UploadQueue;
+                            self.dashboard_page = DashboardPage::Tools;
                         }
                         SidebarEvent::RecordVideoRegion => {
                             self.schedule_or_open_capture_overlay(
@@ -2554,6 +3141,29 @@ impl RustyShareApp {
                             Some(MediaViewerEvent::CopyUrl(url)) => {
                                 let _ = copy_text_to_clipboard(&url);
                                 self.set_status("Copied uploaded URL to clipboard");
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::OpenUrl(url)) => {
+                                win32_window::open_url_in_browser(&url);
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::DeleteRemote(id)) => {
+                                self.delete_remote_entry(&id);
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::PrintImage(path)) => {
+                                win32_window::print_image_file(&path);
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::ReverseImageSearch { id, engine }) => {
+                                if let Some(url) =
+                                    self.history.find_by_id(&id).and_then(|e| e.uploaded_url.clone())
+                                {
+                                    let search_url = reverse_image_search_url(&url, engine);
+                                    win32_window::open_url_in_browser(&search_url);
+                                } else {
+                                    self.set_status("Upload image first to run reverse image search");
+                                }
                                 self.viewer = Some(viewer);
                             }
                             Some(MediaViewerEvent::TrimVideo {
@@ -2726,6 +3336,21 @@ impl RustyShareApp {
                             EditorAction::Cancel => {
                                 self.dashboard_page = DashboardPage::History(MediaFilter::All);
                             }
+                            EditorAction::Print => {
+                                let rendered = editor.document.render_flattened();
+                                let print_path = std::env::temp_dir().join("rustyshare_print.png");
+                                if save_image_to_file(
+                                    &rendered,
+                                    &print_path,
+                                    ImageFormatSetting::Png,
+                                )
+                                .is_ok()
+                                {
+                                    win32_window::print_image_file(&print_path);
+                                    self.set_status("Opened Windows print dialog");
+                                }
+                                self.editor = Some(editor);
+                            }
                         }
                     } else {
                         self.dashboard_page = DashboardPage::History(MediaFilter::All);
@@ -2740,10 +3365,17 @@ impl RustyShareApp {
                         &mut self.settings,
                         is_ac,
                         self.auto_capture_count,
+                        &self.upload_queue,
                     ) {
                         match ev {
                             ToolsViewEvent::ScanQrFromScreen => {
                                 self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScanQrRegion);
+                            }
+                            ToolsViewEvent::LaunchScreenColorPicker => {
+                                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ColorPicker);
+                            }
+                            ToolsViewEvent::CaptureWindowRect(rect) => {
+                                self.capture_non_interactive(ctx, "region", Some(rect), None);
                             }
                             ToolsViewEvent::CopyImage(img) => {
                                 let _ = copy_image_to_clipboard(&img);
@@ -2785,6 +3417,29 @@ impl RustyShareApp {
                                 self.auto_capture_next_at = None;
                                 self.set_status("Stopped Auto Capture");
                             }
+                            ToolsViewEvent::UploadFromUrl(url) => {
+                                self.spawn_upload_url_download(url);
+                            }
+                            ToolsViewEvent::CancelUploadTask(qid) => {
+                                if self.upload_queue.cancel(&qid) {
+                                    self.set_status("Cancelling upload task…");
+                                }
+                            }
+                            ToolsViewEvent::RetryUploadTask(qid) => {
+                                if let Some((entry_id, file_path, copy_url)) =
+                                    self.upload_queue.retry_payload(&qid)
+                                {
+                                    self.spawn_upload_job(entry_id, file_path, copy_url);
+                                }
+                            }
+                            ToolsViewEvent::ClearUploadQueue => {
+                                self.upload_queue.clear_finished();
+                                self.set_status("Cleared finished uploads");
+                            }
+                            ToolsViewEvent::CopyText(text) => {
+                                let _ = copy_text_to_clipboard(&text);
+                                self.set_status("Copied text to clipboard");
+                            }
                             ToolsViewEvent::Status(msg) => {
                                 self.set_status(msg);
                             }
@@ -2825,9 +3480,28 @@ impl RustyShareApp {
                                 self.set_status("Settings saved");
                             }
                             SettingsEvent::ThemeChanged(mode) => {
-                                self.palette = apply_theme(ctx, mode);
+                                self.palette = apply_theme_with_custom(
+                                    ctx,
+                                    mode,
+                                    Some(&self.settings.custom_theme),
+                                );
                                 let _ = self.settings.save();
                                 self.set_status("Theme updated");
+                            }
+                            SettingsEvent::StartOAuth(provider) => {
+                                let preset_id = match provider {
+                                    OAuthProvider::Imgur => self.settings.uploader.imgur_client_id.clone(),
+                                    _ => String::new(),
+                                };
+                                self.oauth_modal = Some((provider, preset_id, String::new()));
+                            }
+                            SettingsEvent::CheckUpdates => {
+                                let tx = self.bg_job_tx.clone();
+                                self.set_status("Checking GitHub Releases for updates...");
+                                thread::spawn(move || {
+                                    let res = check_github_latest_release("fmoghaddampoor/RustyShare");
+                                    let _ = tx.send(BackgroundJobResult::UpdateChecked(res));
+                                });
                             }
                             SettingsEvent::IpcConfigChanged => {
                                 let _ = self.settings.save();
@@ -2838,10 +3512,276 @@ impl RustyShareApp {
                                 let _ = copy_text_to_clipboard(&text);
                                 self.set_status("Copied MCP config to clipboard");
                             }
+                            SettingsEvent::Status(msg) => {
+                                self.set_status(msg);
+                            }
                         }
                     }
                 }
             });
+
+        if self.dashboard_page != DashboardPage::Editor {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            for file in dropped {
+                if let Some(path) = file.path {
+                    match self.ingest_external_file(&path, self.settings.after_capture.auto_upload) {
+                        Ok(entry) => self.set_status(format!("Added {}", entry.file_name)),
+                        Err(err) => self.set_status(format!("Drop error: {err}")),
+                    }
+                }
+            }
+        }
+
+        if let Some(mut buf) = self.upload_text_modal.take() {
+            let mut keep_open = true;
+            let mut submit = false;
+            let mut cancel_clicked = false;
+            egui::Window::new("Upload Text / Snippet")
+                .collapsible(false)
+                .resizable(true)
+                .default_size([480.0, 260.0])
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Paste text to save as .txt and upload to your configured destination:",
+                        )
+                        .color(palette.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut buf)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(7),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Upload Text").clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            if submit {
+                if buf.trim().is_empty() {
+                    self.set_status("Enter text before uploading");
+                    self.upload_text_modal = Some(buf);
+                } else {
+                    self.upload_raw_text(&buf);
+                }
+            } else if keep_open && !cancel_clicked {
+                self.upload_text_modal = Some(buf);
+            }
+        }
+
+        if let Some(mut url_buf) = self.upload_url_modal.take() {
+            let mut keep_open = true;
+            let mut submit = false;
+            let mut cancel_clicked = false;
+            egui::Window::new("Upload From URL")
+                .collapsible(false)
+                .resizable(false)
+                .default_size([460.0, 120.0])
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Enter an HTTP/HTTPS file or image URL to download and upload:")
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut url_buf)
+                            .hint_text("https://example.com/image.png")
+                            .desired_width(420.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Download & Upload").clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            if submit {
+                if url_buf.trim().is_empty() {
+                    self.set_status("Enter a URL first");
+                    self.upload_url_modal = Some(url_buf);
+                } else {
+                    self.spawn_upload_url_download(url_buf);
+                }
+            } else if keep_open && !cancel_clicked {
+                self.upload_url_modal = Some(url_buf);
+            }
+        }
+
+        if let Some((provider, mut client_id, mut client_secret)) = self.oauth_modal.take() {
+            let mut keep_open = true;
+            let mut launch = false;
+            let mut cancel_clicked = false;
+            egui::Window::new(format!("{} OAuth Browser Sign-In", provider.label()))
+                .collapsible(false)
+                .resizable(false)
+                .default_size([440.0, 170.0])
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Redirect URI: http://127.0.0.1:48271/callback")
+                            .monospace()
+                            .color(palette.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Client ID:");
+                        ui.add(egui::TextEdit::singleline(&mut client_id).desired_width(300.0));
+                    });
+                    if provider != OAuthProvider::Imgur {
+                        ui.horizontal(|ui| {
+                            ui.label("Client Secret:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut client_secret)
+                                    .password(true)
+                                    .desired_width(280.0),
+                            );
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Browser & Listen").clicked() {
+                            launch = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            if launch {
+                if client_id.trim().is_empty() {
+                    self.set_status("Enter an OAuth Client ID");
+                    self.oauth_modal = Some((provider, client_id, client_secret));
+                } else {
+                    self.launch_oauth_flow(provider, client_id, client_secret);
+                }
+            } else if keep_open && !cancel_clicked {
+                self.oauth_modal = Some((provider, client_id, client_secret));
+            }
+        }
+
+        if let Some((entry, image)) = self.after_capture_menu.take() {
+            let mut keep_open = true;
+            let mut close_clicked = false;
+            egui::Window::new("After-Capture Quick Actions")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({} x {})",
+                            entry.file_name, entry.width, entry.height
+                        ))
+                        .strong()
+                        .color(palette.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Copy Image").clicked() {
+                            let _ = copy_image_to_clipboard(&image);
+                            self.set_status("Copied image to clipboard");
+                            close_clicked = true;
+                        }
+                        if ui.button("Open in Editor").clicked() {
+                            self.open_image_file_in_editor(ctx, &entry.file_path);
+                            close_clicked = true;
+                        }
+                        if ui.button("Upload Now").clicked() {
+                            self.spawn_upload_job(
+                                entry.id.clone(),
+                                entry.file_path.clone(),
+                                self.settings.after_capture.auto_copy_uploaded_url,
+                            );
+                            close_clicked = true;
+                        }
+                        if ui.button("Pin to Screen").clicked() {
+                            self.pinned_snips.pin_image(image.clone(), entry.file_name.clone());
+                            self.set_status("Pinned screenshot to screen");
+                            close_clicked = true;
+                        }
+                        if ui.button("OCR Text").clicked() {
+                            self.ocr_dialog.run_on_image_with_prefs(
+                                entry.file_name.clone(),
+                                image.clone(),
+                                self.settings.ocr_language.as_deref(),
+                                self.settings.ocr_auto_copy,
+                            );
+                            close_clicked = true;
+                        }
+                        if ui.button("Print").clicked() {
+                            win32_window::print_image_file(&entry.file_path);
+                            close_clicked = true;
+                        }
+                        if ui.button("Reveal in Explorer").clicked() {
+                            win32_window::reveal_file_in_explorer(&entry.file_path);
+                            close_clicked = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            if keep_open && !close_clicked {
+                self.after_capture_menu = Some((entry, image));
+            }
+        }
+
+        if let Some(info) = self.available_update.clone() {
+            let mut open = true;
+            let mut install = false;
+            egui::Window::new("RustyShare update")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("RustyShare v{} is available", info.latest_version));
+                    if !info.notes_summary.is_empty() {
+                        ui.label(&info.notes_summary);
+                    }
+                    ui.hyperlink_to("View release on GitHub", &info.release_url);
+                    if self.downloaded_update.is_some() {
+                        install = ui.button("Quit RustyShare and run installer").clicked();
+                    } else if self.update_downloading {
+                        ui.spinner();
+                        ui.label("Downloading installer…");
+                        ctx.request_repaint_after(Duration::from_millis(150));
+                    } else if info.installer_sha256.is_some() && ui.button("Download installer").clicked() {
+                        self.update_downloading = true;
+                        let tx = self.bg_job_tx.clone();
+                        thread::spawn(move || {
+                            let result = crate::tools::updater::download_verified_installer(&info);
+                            let _ = tx.send(BackgroundJobResult::UpdateDownloaded(result));
+                        });
+                    }
+                });
+            if install {
+                if let Some(path) = &self.downloaded_update {
+                    match std::process::Command::new(path).spawn() {
+                        Ok(_) => self.exit_application(ctx),
+                        Err(err) => self.set_status(format!("Could not run update installer: {err}")),
+                    }
+                }
+            }
+            if !open && !self.update_downloading {
+                self.available_update = None;
+            }
+        }
 
         if let Some(toast) = render_about_dialog(ctx, &palette, &mut self.show_about_dialog) {
             self.set_status(toast);
@@ -2994,6 +3934,74 @@ impl RustyShareApp {
                     self.set_status("Copied uploaded URL to clipboard");
                 }
             }
+            HistoryGridEvent::CopyFormattedUrl { id, format } => {
+                if let Some(entry) = self.history.find_by_id(&id) {
+                    if let Some(ref url) = entry.uploaded_url {
+                        let formatted = format_uploaded_url(url, &entry.file_name, format);
+                        let _ = copy_text_to_clipboard(&formatted);
+                        self.set_status(format!("Copied URL as {}", format.label()));
+                    }
+                }
+            }
+            HistoryGridEvent::OpenUploadedUrl(id) => {
+                if let Some(url) = self.history.find_by_id(&id).and_then(|e| e.uploaded_url.clone()) {
+                    win32_window::open_url_in_browser(&url);
+                }
+            }
+            HistoryGridEvent::DeleteRemoteUrl(id) => {
+                self.delete_remote_entry(&id);
+            }
+            HistoryGridEvent::ReverseImageSearch { id, engine } => {
+                if let Some(url) = self.history.find_by_id(&id).and_then(|e| e.uploaded_url.clone()) {
+                    win32_window::open_url_in_browser(&reverse_image_search_url(&url, engine));
+                } else {
+                    self.set_status("Upload image first to run reverse image search");
+                }
+            }
+            HistoryGridEvent::ExportHistoryCsv => {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("rustyshare_history.csv")
+                    .save_file()
+                {
+                    match self.history.export_csv(&dest) {
+                        Ok(()) => self.set_status(format!("Exported CSV -> {}", dest.display())),
+                        Err(err) => self.set_status(err),
+                    }
+                }
+            }
+            HistoryGridEvent::ExportHistoryHtml => {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("HTML", &["html"])
+                    .set_file_name("rustyshare_history.html")
+                    .save_file()
+                {
+                    match self.history.export_html(&dest) {
+                        Ok(()) => self.set_status(format!("Exported HTML -> {}", dest.display())),
+                        Err(err) => self.set_status(err),
+                    }
+                }
+            }
+            HistoryGridEvent::ExportHistoryJson => {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .set_file_name("rustyshare_history.json")
+                    .save_file()
+                {
+                    match self.history.export_json(&dest) {
+                        Ok(()) => self.set_status(format!("Exported JSON -> {}", dest.display())),
+                        Err(err) => self.set_status(err),
+                    }
+                }
+            }
+            HistoryGridEvent::ImportHistoryJson => {
+                if let Some(src) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                    match self.history.import_json(&src) {
+                        Ok(cnt) => self.set_status(format!("Imported {cnt} history entry(s)")),
+                        Err(err) => self.set_status(err),
+                    }
+                }
+            }
             HistoryGridEvent::RevealInExplorer(id) => {
                 if let Some(entry) = self.history.find_by_id(&id) {
                     win32_window::reveal_file_in_explorer(&entry.file_path);
@@ -3008,23 +4016,121 @@ impl RustyShareApp {
     }
 
     fn spawn_upload_job(&mut self, entry_id: String, file_path: PathBuf, copy_url: bool) {
-        let up_settings = self.settings.uploader.clone();
+        self.spawn_upload_job_with_options(entry_id, file_path, copy_url, None, false);
+    }
+
+    fn spawn_upload_job_with_options(
+        &mut self,
+        entry_id: String,
+        file_path: PathBuf,
+        copy_url: bool,
+        move_to_folder: Option<PathBuf>,
+        delete_after_upload: bool,
+    ) {
+        let mut up_settings = self.settings.uploader.clone();
         let short_settings = self.settings.url_shortener.clone();
+        let shortener_api_key = self.settings.shortener_api_key.clone();
+        let shortener_endpoint_url = self.settings.shortener_endpoint_url.clone();
         let tx = self.bg_job_tx.clone();
+        let provider = crate::uploader::resolve_provider_for_kind(
+            &up_settings,
+            crate::uploader::UploadContentKind::from_path(&file_path),
+        );
+        let (queue_id, bytes_sent, cancel_flag) = self.upload_queue.enqueue(
+            entry_id.clone(),
+            file_path.clone(),
+            provider.label(),
+            copy_url,
+        );
         self.set_status(format!(
             "Uploading {} via {}...",
             file_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("capture"),
-            up_settings.provider.label()
+            provider.label()
         ));
         thread::spawn(move || {
-            let outcome = upload_file_with_settings(&file_path, &up_settings, &short_settings);
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = tx.send(BackgroundJobResult::Uploaded {
+                    queue_id,
+                    entry_id,
+                    copy_url,
+                    move_to_folder,
+                    delete_after_upload,
+                    outcome: Err("Upload cancelled by user".to_string()),
+                });
+                return;
+            }
+            let mut outcome = (|| {
+                if let Some(oauth_provider) = OAuthProvider::for_uploader(provider) {
+                    let previous_token = up_settings.oauth_access_token(oauth_provider).clone();
+                    if let Some(session) = up_settings.oauth_sessions.get(&oauth_provider)
+                        .filter(|session| session.access_token == previous_token)
+                    {
+                        if let Some(session) = session.refresh_if_needed(oauth_provider)? {
+                            up_settings.oauth_access_token(oauth_provider).clone_from(&session.access_token);
+                            let _ = tx.send(BackgroundJobResult::OAuthRefreshed {
+                                provider: oauth_provider, previous_token, session,
+                            });
+                        }
+                    }
+                }
+                track_upload(UploadTransfer { bytes_sent, cancel: cancel_flag.clone() }, || {
+                    upload_file_with_settings(&file_path, &up_settings, &UrlShortenerSettings::default())
+                })
+            })();
+            if let Ok(ref mut res) = outcome {
+                if short_settings.provider != UrlShortenerProvider::None
+                    && !cancel_flag.load(Ordering::Relaxed)
+                {
+                    if let Ok(short) = shorten_url_with_credentials(
+                        &res.direct_url,
+                        &short_settings,
+                        &shortener_api_key,
+                        &shortener_endpoint_url,
+                    ) {
+                        res.shortened_url = Some(short.clone());
+                        res.final_url = short;
+                    }
+                }
+            }
             let _ = tx.send(BackgroundJobResult::Uploaded {
+                queue_id,
                 entry_id,
                 copy_url,
+                move_to_folder,
+                delete_after_upload,
                 outcome,
+            });
+        });
+    }
+
+    fn spawn_upload_url_download(&mut self, url: String) {
+        let dest_dir = self.settings.output_directory.clone();
+        let tx = self.bg_job_tx.clone();
+        self.set_status(format!("Downloading {url}..."));
+        thread::spawn(move || {
+            let result = download_url_to_file(&url, &dest_dir);
+            let _ = tx.send(BackgroundJobResult::UrlDownloaded { url, result });
+        });
+    }
+
+    fn launch_oauth_flow(
+        &mut self,
+        provider: OAuthProvider,
+        client_id: String,
+        client_secret: String,
+    ) {
+        let tx = self.bg_job_tx.clone();
+        self.set_status(format!("Complete {} sign-in in browser...", provider.label()));
+        thread::spawn(move || {
+            let res = crate::uploader::oauth::browser_sign_in(
+                provider, &client_id, &client_secret, win32_window::open_url_in_browser,
+            ).and_then(|tokens| OAuthSession::from_sign_in(tokens, client_id, client_secret));
+            let _ = tx.send(BackgroundJobResult::OAuthCompleted {
+                provider,
+                result: res,
             });
         });
     }
@@ -3038,7 +4144,7 @@ impl RustyShareApp {
             .unwrap_or_default();
         let kind = match ext.as_str() {
             "gif" => MediaKind::Gif,
-            "mp4" | "webm" => MediaKind::Video,
+            "mp4" | "webm" | "mkv" | "mov" => MediaKind::Video,
             "wav" | "m4a" => MediaKind::Audio,
             _ => MediaKind::Image,
         };
@@ -3067,10 +4173,325 @@ impl RustyShareApp {
         if let Ok(added) = self.history.add_entry(entry) {
             self.set_status(format!("Watch folder ingested {}", added.file_name));
             if hit.auto_upload {
-                self.spawn_upload_job(added.id, added.file_path, hit.copy_url);
+                self.spawn_upload_job_with_options(
+                    added.id,
+                    added.file_path,
+                    hit.copy_url,
+                    hit.move_to_folder,
+                    hit.delete_after_upload,
+                );
+            } else if let Some(dest_dir) = hit.move_to_folder {
+                if std::fs::create_dir_all(&dest_dir).is_ok() {
+                    let target = dest_dir.join(&added.file_name);
+                    if std::fs::rename(&added.file_path, &target).is_err()
+                        && std::fs::copy(&added.file_path, &target).is_ok()
+                    {
+                        let _ = std::fs::remove_file(&added.file_path);
+                    }
+                }
             }
         }
     }
+
+    fn handle_custom_workflow(&mut self, ctx: &egui::Context, workflow_id: &str) {
+        let Some(wf) = self
+            .settings
+            .hotkeys
+            .custom_workflows
+            .iter()
+            .find(|w| w.id == workflow_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !wf.binding.enabled {
+            return;
+        }
+        self.active_hotkey_override = Some(wf.task_override.clone()).filter(|ov| ov.enabled);
+        log::info!("Dispatching custom workflow '{}' ({:?})", wf.name, wf.action);
+        match wf.action {
+            WorkflowActionKind::CaptureRegion => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
+            }
+            WorkflowActionKind::CaptureRegionLight => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotLight);
+            }
+            WorkflowActionKind::CaptureFullscreen => {
+                self.capture_non_interactive(ctx, "fullscreen", None, None);
+            }
+            WorkflowActionKind::CaptureMonitor => {
+                self.capture_non_interactive(
+                    ctx,
+                    "monitor",
+                    None,
+                    Some(self.settings.capture_monitor_index),
+                );
+            }
+            WorkflowActionKind::CaptureActiveWindow => {
+                self.capture_non_interactive(ctx, "active_window", None, None);
+            }
+            WorkflowActionKind::RepeatLastRegion => {
+                if let Some(r) = self.last_capture_region {
+                    self.capture_non_interactive(ctx, "region", Some(r), None);
+                } else {
+                    self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
+                }
+            }
+            WorkflowActionKind::ScrollingCapture => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::PickScrollingRegion);
+            }
+            WorkflowActionKind::PinRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PinRegion);
+            }
+            WorkflowActionKind::OcrRegion => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::OcrRegion);
+            }
+            WorkflowActionKind::ColorPicker => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ColorPicker);
+            }
+            WorkflowActionKind::ScreenRuler => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScreenRuler);
+            }
+            WorkflowActionKind::ScanQrRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ScanQrRegion);
+            }
+            WorkflowActionKind::RecordVideoRegion => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::PickVideoRegion);
+            }
+            WorkflowActionKind::RecordVideoFullscreen => {
+                let rect = get_primary_monitor_rect();
+                self.begin_video_recording(ctx, rect, None);
+            }
+            WorkflowActionKind::RecordGifRegion => {
+                self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::PickGifRegion);
+            }
+            WorkflowActionKind::RecordAudio => {
+                self.begin_audio_recording(ctx);
+            }
+            WorkflowActionKind::StopRecording => {
+                self.active_hotkey_override = None;
+                self.stop_active_recording(ctx);
+            }
+            WorkflowActionKind::TogglePauseRecording => {
+                self.active_hotkey_override = None;
+                if let Some(paused) = self.recorder.toggle_pause() {
+                    self.set_status(if paused {
+                        "Recording paused"
+                    } else {
+                        "Recording resumed"
+                    });
+                }
+            }
+            WorkflowActionKind::ToggleAutoCapture => {
+                self.active_hotkey_override = None;
+                if self.auto_capture_region.is_some() {
+                    self.auto_capture_region = None;
+                    self.auto_capture_next_at = None;
+                    self.set_status("Stopped Auto Capture");
+                } else {
+                    self.auto_capture_region = Some(get_primary_monitor_rect());
+                    self.auto_capture_next_at = Some(Instant::now());
+                    self.auto_capture_count = 0;
+                    self.set_status("Started fullscreen Auto Capture");
+                }
+            }
+            WorkflowActionKind::UploadFile => {
+                self.active_hotkey_override = None;
+                self.prompt_and_upload_file();
+            }
+            WorkflowActionKind::UploadClipboard => {
+                self.active_hotkey_override = None;
+                self.upload_clipboard_content();
+            }
+            WorkflowActionKind::OpenLastInEditor => {
+                self.active_hotkey_override = None;
+                if let Some(latest) = self.history.latest_image().cloned() {
+                    self.open_image_file_in_editor(ctx, &latest.file_path);
+                }
+            }
+        }
+    }
+
+    fn dispatch_tray_click_action(&mut self, ctx: &egui::Context, action: TrayClickAction) {
+        match action {
+            TrayClickAction::OpenDashboard => {
+                self.show_dashboard(ctx, self.dashboard_page.clone());
+                if let Some(hwnd) = self.hwnd {
+                    win32_window::bring_to_foreground(hwnd);
+                }
+            }
+            TrayClickAction::CaptureRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotAnnotate);
+            }
+            TrayClickAction::CaptureRegionLight => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::SnapshotLight);
+            }
+            TrayClickAction::CaptureFullscreen => {
+                self.capture_non_interactive(ctx, "fullscreen", None, None);
+            }
+            TrayClickAction::CaptureActiveWindow => {
+                self.capture_non_interactive(ctx, "active_window", None, None);
+            }
+            TrayClickAction::ScrollingCapture => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickScrollingRegion);
+            }
+            TrayClickAction::OcrRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::OcrRegion);
+            }
+            TrayClickAction::ColorPicker => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::ColorPicker);
+            }
+            TrayClickAction::RecordVideoRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickVideoRegion);
+            }
+            TrayClickAction::RecordGifRegion => {
+                self.open_capture_overlay(ctx, CaptureOverlayPurpose::PickGifRegion);
+            }
+            TrayClickAction::UploadClipboard => {
+                self.upload_clipboard_content();
+            }
+            TrayClickAction::UploadFile => {
+                self.prompt_and_upload_file();
+            }
+            TrayClickAction::None => {}
+        }
+    }
+
+    fn ingest_external_file(
+        &mut self,
+        path: &Path,
+        auto_upload: bool,
+    ) -> Result<HistoryEntry, String> {
+        if !path.exists() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = match ext.as_str() {
+            "gif" => MediaKind::Gif,
+            "mp4" | "webm" | "mkv" | "mov" => MediaKind::Video,
+            "wav" | "m4a" | "mp3" | "ogg" => MediaKind::Audio,
+            _ => MediaKind::Image,
+        };
+        let (mut w, mut h) = (0u32, 0u32);
+        let mut thumb = None;
+        if kind == MediaKind::Image {
+            if let Ok(img) = image::open(path) {
+                let rgba = img.to_rgba8();
+                w = rgba.width();
+                h = rgba.height();
+                let tname = format!("{}_thumb.png", uuid::Uuid::new_v4());
+                thumb = generate_thumbnail(
+                    &rgba,
+                    &AppSettings::thumbnails_directory().join(tname),
+                    480,
+                    300,
+                )
+                .ok();
+            }
+        }
+        let entry = HistoryEntry::new(path.to_path_buf(), thumb, kind, w, h, None);
+        let added = self.history.add_entry(entry)?;
+        if auto_upload {
+            self.spawn_upload_job(
+                added.id.clone(),
+                added.file_path.clone(),
+                self.settings.after_capture.auto_copy_uploaded_url,
+            );
+        }
+        Ok(added)
+    }
+
+    fn prompt_and_upload_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            match self.ingest_external_file(&path, true) {
+                Ok(entry) => self.set_status(format!("Uploading {}", entry.file_name)),
+                Err(err) => self.set_status(format!("Upload failed: {err}")),
+            }
+        }
+    }
+
+    fn upload_clipboard_content(&mut self) {
+        if let Ok(img) = read_image_from_clipboard() {
+            match self.save_snapshot_image(&img, false, true) {
+                Ok(entry) => {
+                    self.spawn_upload_job(
+                        entry.id,
+                        entry.file_path,
+                        self.settings.after_capture.auto_copy_uploaded_url,
+                    );
+                }
+                Err(err) => self.set_status(format!("Clipboard upload failed: {err}")),
+            }
+            return;
+        }
+        match read_text_from_clipboard() {
+            Ok(text) if !text.trim().is_empty() => {
+                self.upload_raw_text(&text);
+            }
+            Ok(_) => self.set_status("Clipboard text is empty"),
+            Err(err) => self.set_status(format!("Clipboard empty: {err}")),
+        }
+    }
+
+    fn upload_raw_text(&mut self, text: &str) {
+        let out_path = match self.settings.generate_output_path("txt") {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_status(format!("Failed to create text upload path: {err}"));
+                return;
+            }
+        };
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = std::fs::write(&out_path, text.as_bytes()) {
+            self.set_status(format!("Failed to write text file: {err}"));
+            return;
+        }
+        match self.ingest_external_file(&out_path, true) {
+            Ok(entry) => self.set_status(format!("Uploading {}", entry.file_name)),
+            Err(err) => self.set_status(format!("Text upload failed: {err}")),
+        }
+    }
+
+    fn delete_remote_entry(&mut self, id: &str) {
+        let Some(entry) = self.history.find_by_id(id).cloned() else {
+            return;
+        };
+        let Some(del_url) = entry.deletion_url.clone() else {
+            self.set_status("No remote deletion URL is stored for this item");
+            return;
+        };
+        let tx = self.bg_job_tx.clone();
+        let fname = entry.file_name.clone();
+        self.set_status(format!("Requesting remote delete for {fname}..."));
+        thread::spawn(move || {
+            let res = delete_remote_url(&del_url)
+                .map(|()| format!("Remote upload deleted for {fname}"));
+            let _ = tx.send(BackgroundJobResult::RemoteDeleted(res));
+        });
+    }
+}
+
+fn parse_startup_cli_action(args: &[String]) -> Option<(bool, PathBuf)> {
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--upload" {
+            if let Some(p) = args.get(i + 1) {
+                return Some((true, PathBuf::from(p)));
+            }
+        } else if args[i] == "--edit" {
+            if let Some(p) = args.get(i + 1) {
+                return Some((false, PathBuf::from(p)));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn resolve_rect(rect: Option<CaptureRect>, monitor_index: Option<usize>) -> CaptureRect {
@@ -3189,4 +4610,64 @@ fn build_wake_fn(ctx: egui::Context, hwnd: Option<isize>) -> Arc<dyn Fn() + Send
             win32_window::wake_hidden_window(raw);
         }
     })
+}
+
+fn create_sample_video_with_waveform(path: &std::path::Path) -> Result<(), String> {
+    let width = 640u32;
+    let height = 360u32;
+    let fps = 30u32;
+    let total_frames = 45i64;
+    let writer = crate::recording::video_mp4::Mp4SinkWriter::create(
+        path, width, height, fps, 1_500, true,
+    )?;
+
+    let stride = (width * 4) as usize;
+    let mut frame_bgra = vec![0u8; stride * (height as usize)];
+    for y in 0..(height as usize) {
+        for x in 0..(width as usize) {
+            let off = y * stride + x * 4;
+            let header = (40..78).contains(&y) && (44..596).contains(&x);
+            let card = (40..320).contains(&y) && (44..596).contains(&x);
+            if header {
+                frame_bgra[off] = 246;
+                frame_bgra[off + 1] = 124;
+                frame_bgra[off + 2] = 47;
+            } else if card {
+                frame_bgra[off] = 52;
+                frame_bgra[off + 1] = 44;
+                frame_bgra[off + 2] = 36;
+            } else {
+                frame_bgra[off] = 34;
+                frame_bgra[off + 1] = 26;
+                frame_bgra[off + 2] = 22;
+            }
+            frame_bgra[off + 3] = 255;
+        }
+    }
+
+    let frame_dur_hns = 10_000_000i64 / (fps as i64);
+    for idx in 0..total_frames {
+        writer.write_video_frame(&frame_bgra, idx * frame_dur_hns, frame_dur_hns)?;
+    }
+
+    let chunk_frames = (AUDIO_SAMPLE_RATE / 50) as usize;
+    let mut pcm = vec![0i16; chunk_frames * 2];
+    for chunk_idx in 0..75i64 {
+        let phase_sec = (chunk_idx as f32) * 0.02;
+        // Modulate amplitude over time (loud bursts + brief quiet dip) so waveform bars show clear shape.
+        let envelope = if (0.88..=1.08).contains(&phase_sec) {
+            0.0
+        } else {
+            0.35 + 0.65 * (phase_sec * 5.2).sin().abs()
+        };
+        for i in 0..chunk_frames {
+            let t = ((chunk_idx as usize * chunk_frames + i) as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 18_000.0 * envelope) as i16;
+            pcm[i * 2] = sample;
+            pcm[i * 2 + 1] = sample;
+        }
+        writer.write_audio_pcm(&pcm, chunk_idx * 200_000, 200_000)?;
+    }
+
+    writer.finalize()
 }

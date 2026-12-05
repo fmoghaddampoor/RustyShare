@@ -5,12 +5,53 @@ use std::thread;
 use std::time::Duration;
 
 const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+const VK_NEXT: u8 = 0x22;
+const VK_DOWN: u8 = 0x28;
 
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(vKey: i32) -> i16;
     fn mouse_event(dwFlags: u32, dx: i32, dy: i32, dwData: u32, dwExtraInfo: usize);
+    fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
     fn SetCursorPos(X: i32, Y: i32) -> i32;
+}
+
+/// Scroll input strategy used during automated scrolling capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollMethod {
+    #[default]
+    MouseWheel,
+    PageDown,
+    DownArrow,
+}
+
+/// Configuration for `capture_scrolling_region_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollingOptions {
+    pub max_frames: usize,
+    pub delay_ms: u64,
+    pub method: ScrollMethod,
+    pub horizontal: bool,
+    pub top_trim_px: u32,
+    pub bottom_trim_px: u32,
+    pub right_trim_px: u32,
+    pub overlap_px: Option<u32>,
+}
+
+impl Default for ScrollingOptions {
+    fn default() -> Self {
+        Self {
+            max_frames: 30,
+            delay_ms: 280,
+            method: ScrollMethod::MouseWheel,
+            horizontal: false,
+            top_trim_px: 0,
+            bottom_trim_px: 0,
+            right_trim_px: 0,
+            overlap_px: None,
+        }
+    }
 }
 
 /// Progress / result event emitted by a background scrolling capture worker.
@@ -123,6 +164,10 @@ fn detect_vertical_overlap(prev: &RgbaImage, next: &RgbaImage) -> Option<u32> {
 
 /// Stitches consecutive vertically-scrolled screenshots into a single tall `RgbaImage`.
 pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> RgbaImage {
+    stitch_vertical_with_overlap(frames, None)
+}
+
+fn stitch_vertical_with_overlap(frames: &[RgbaImage], overlap: Option<u32>) -> RgbaImage {
     let Some(first) = frames.first() else {
         return RgbaImage::new(1, 1);
     };
@@ -131,7 +176,7 @@ pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> RgbaImage {
     }
 
     let w = first.width();
-    let mut slices: Vec<(RgbaImage, u32)> = vec![(first.clone(), 0)];
+    let mut slices = vec![(first, 0)];
     let mut prev = first;
 
     for next in &frames[1..] {
@@ -141,12 +186,12 @@ pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> RgbaImage {
         if frames_nearly_identical(prev, next) {
             continue;
         }
-        let start_y = match detect_vertical_overlap(prev, next) {
+        let start_y = match overlap.map(|n| n.min(next.height() - 1)).or_else(|| detect_vertical_overlap(prev, next)) {
             Some(ov) if ov < next.height() => ov,
             _ => 0,
         };
         if start_y < next.height() {
-            slices.push((next.clone(), start_y));
+            slices.push((next, start_y));
         }
         prev = next;
     }
@@ -162,12 +207,93 @@ pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> RgbaImage {
     for (img, start_y) in slices {
         let copy_h = img.height().saturating_sub(start_y);
         if copy_h > 0 {
-            let sub = imageops::crop_imm(&img, 0, start_y, w, copy_h).to_image();
+            let sub = imageops::crop_imm(img, 0, start_y, w, copy_h).to_image();
             imageops::replace(&mut out, &sub, 0, dst_y);
             dst_y += copy_h as i64;
         }
     }
     out
+}
+
+/// Stitches horizontally scrolled frames left-to-right into one panoramic `RgbaImage`.
+pub fn stitch_horizontal_frames(frames: &[RgbaImage]) -> RgbaImage {
+    stitch_horizontal_with_overlap(frames, None)
+}
+
+fn stitch_horizontal_with_overlap(frames: &[RgbaImage], overlap: Option<u32>) -> RgbaImage {
+    if frames.is_empty() {
+        return RgbaImage::new(1, 1);
+    }
+    if frames.len() == 1 {
+        return frames[0].clone();
+    }
+    let w = frames[0].width();
+    let h = frames[0].height();
+    let mut slices = vec![(&frames[0], 0)];
+    for frame in &frames[1..] {
+        if frame.width() != w || frame.height() != h {
+            continue;
+        }
+        let prev = slices.last().unwrap().0;
+        if frames_nearly_identical(prev, frame) {
+            continue;
+        }
+        let overlap_col = overlap.map(|n| n.min(w.saturating_sub(1))).or_else(|| find_horizontal_overlap(prev, frame));
+        let start_x = overlap_col.unwrap_or(0);
+        if start_x < w {
+            slices.push((frame, start_x));
+        }
+    }
+    let total_w: u32 = slices
+        .iter()
+        .map(|(img, sx)| img.width().saturating_sub(*sx))
+        .sum::<u32>()
+        .max(1);
+    let mut out = RgbaImage::new(total_w, h);
+    let mut dst_x = 0i64;
+    for (img, start_x) in slices {
+        let copy_w = img.width().saturating_sub(start_x);
+        if copy_w > 0 {
+            let sub = imageops::crop_imm(img, start_x, 0, copy_w, h).to_image();
+            imageops::replace(&mut out, &sub, dst_x, 0);
+            dst_x += copy_w as i64;
+        }
+    }
+    out
+}
+
+fn find_horizontal_overlap(prev: &RgbaImage, next: &RgbaImage) -> Option<u32> {
+    let w = prev.width();
+    let h = prev.height();
+    let sample_h = h.min(120);
+    let y_step = (h / sample_h.max(1)).max(1);
+    let band_w = (w / 4).clamp(16, 80);
+    if w <= band_w + 8 {
+        return None;
+    }
+    let src_x = w - band_w;
+    let mut best_x = None;
+    let mut best_err = u64::MAX;
+    for cand_x in 0..(w - band_w) {
+        let mut err = 0u64;
+        let mut count = 0u64;
+        for dx in (0..band_w).step_by(2) {
+            for y in (0..h).step_by(y_step as usize) {
+                let p1 = prev.get_pixel(src_x + dx, y).0;
+                let p2 = next.get_pixel(cand_x + dx, y).0;
+                err += (p1[0] as i32 - p2[0] as i32).unsigned_abs() as u64
+                    + (p1[1] as i32 - p2[1] as i32).unsigned_abs() as u64
+                    + (p1[2] as i32 - p2[2] as i32).unsigned_abs() as u64;
+                count += 3;
+            }
+        }
+        let avg = err / count.max(1);
+        if avg < 8 && err < best_err {
+            best_err = err;
+            best_x = Some(cand_x + band_w);
+        }
+    }
+    best_x
 }
 
 /// Starts a background scrolling capture session over `rect` and streams status/result updates.
@@ -176,14 +302,39 @@ pub fn capture_scrolling_region_async(
     max_frames: usize,
     delay_ms: u64,
 ) -> Receiver<ScrollingCaptureUpdate> {
+    capture_scrolling_region_with_options(
+        rect,
+        ScrollingOptions {
+            max_frames,
+            delay_ms,
+            ..ScrollingOptions::default()
+        },
+    )
+}
+
+/// Starts a background scrolling capture session using explicit `ScrollingOptions`.
+pub fn capture_scrolling_region_with_options(
+    rect: CaptureRect,
+    options: ScrollingOptions,
+) -> Receiver<ScrollingCaptureUpdate> {
     let (tx, rx) = crossbeam_channel::unbounded();
-    let max_frames = max_frames.clamp(2, 40);
-    let delay_ms = delay_ms.clamp(120, 1500);
+    let max_frames = options.max_frames.clamp(2, 100);
+    let delay_ms = options.delay_ms.clamp(120, 1500);
+    let method = options.method;
+    let horizontal = options.horizontal;
+    let top_trim = options.top_trim_px;
+    let bottom_trim = options.bottom_trim_px;
+
+    let available_trim = rect.height.saturating_sub(16);
+    let top = top_trim.min(available_trim);
+    let bottom = bottom_trim.min(available_trim - top);
+    let right = options.right_trim_px.min(rect.width.saturating_sub(16));
+    let eff_rect = CaptureRect::new(rect.x, rect.y + top as i32, rect.width - right, rect.height - top - bottom);
 
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
         let mut frames: Vec<RgbaImage> = Vec::with_capacity(max_frames);
-        match capture_rect(rect).and_then(|f| f.to_rgba_image()) {
+        match capture_rect(eff_rect).and_then(|f| f.to_rgba_image()) {
             Ok(first) => {
                 frames.push(first);
                 let _ = tx.send(ScrollingCaptureUpdate::Progress { frames: 1 });
@@ -194,13 +345,13 @@ pub fn capture_scrolling_region_async(
             }
         }
 
-        let center_x = rect.x + (rect.width as i32) / 2;
-        let center_y = rect.y + (rect.height as i32) / 2;
+        let center_x = eff_rect.x + (eff_rect.width as i32) / 2;
+        let center_y = eff_rect.y + (eff_rect.height as i32) / 2;
         let mut unchanged_streak = 0u32;
 
         for _ in 1..max_frames {
-            // Allow Esc key at any time to stop scrolling cleanly and stitch what was captured so far
             const VK_ESCAPE: i32 = 0x1B;
+            const VK_RIGHT: u8 = 0x27;
             let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 };
             if esc_down {
                 break;
@@ -208,11 +359,32 @@ pub fn capture_scrolling_region_async(
 
             unsafe {
                 let _ = SetCursorPos(center_x, center_y);
-                mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (-360i32) as u32, 0);
+                if horizontal {
+                    for _ in 0..4 {
+                        keybd_event(VK_RIGHT, 0, 0, 0);
+                        keybd_event(VK_RIGHT, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                } else {
+                    match method {
+                        ScrollMethod::MouseWheel => {
+                            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (-360i32) as u32, 0);
+                        }
+                        ScrollMethod::PageDown => {
+                            keybd_event(VK_NEXT, 0, 0, 0);
+                            keybd_event(VK_NEXT, 0, KEYEVENTF_KEYUP, 0);
+                        }
+                        ScrollMethod::DownArrow => {
+                            for _ in 0..3 {
+                                keybd_event(VK_DOWN, 0, 0, 0);
+                                keybd_event(VK_DOWN, 0, KEYEVENTF_KEYUP, 0);
+                            }
+                        }
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(delay_ms));
 
-            match capture_rect(rect).and_then(|f| f.to_rgba_image()) {
+            match capture_rect(eff_rect).and_then(|f| f.to_rgba_image()) {
                 Ok(next) => {
                     let same = frames
                         .last()
@@ -234,7 +406,11 @@ pub fn capture_scrolling_region_async(
             }
         }
 
-        let stitched = stitch_vertical_frames(&frames);
+        let stitched = if horizontal {
+            stitch_horizontal_with_overlap(&frames, options.overlap_px)
+        } else {
+            stitch_vertical_with_overlap(&frames, options.overlap_px)
+        };
         let _ = tx.send(ScrollingCaptureUpdate::Completed(stitched));
     });
 

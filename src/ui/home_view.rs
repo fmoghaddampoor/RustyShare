@@ -40,23 +40,37 @@ pub fn render_home_shortcuts_card(
                     ui.set_width(card_w);
 
                     ui.vertical_centered(|ui| {
-                        ui.horizontal(|ui| {
-                            let badge_w = 24.0;
-                            let total_w = 215.0;
-                            let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
-                            ui.add_space(pad);
-                            let (kb_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(badge_w, 16.0),
-                                egui::Sense::hover(),
-                            );
-                            paint_keyboard_glyph(ui.painter(), kb_rect, palette.accent);
-                            ui.label(
-                                RichText::new("RustyShare hotkeys")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                        });
+                        let title_galley = egui::WidgetText::from(
+                            RichText::new("RustyShare hotkeys")
+                                .size(20.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Body,
+                        );
+                        let icon_w = 24.0;
+                        let icon_h = 16.0;
+                        let gap = 8.0;
+                        let row_w = icon_w + gap + title_galley.size().x;
+                        let row_h = title_galley.size().y.max(icon_h);
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(row_w, row_h),
+                            egui::Sense::hover(),
+                        );
+                        let kb_rect = egui::Rect::from_center_size(
+                            Pos2::new(row_rect.min.x + icon_w * 0.5, row_rect.center().y + 1.0),
+                            Vec2::new(icon_w, icon_h),
+                        );
+                        paint_keyboard_glyph(ui.painter(), kb_rect, palette.accent);
+                        let text_pos = Pos2::new(
+                            row_rect.min.x + icon_w + gap,
+                            row_rect.center().y - title_galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(text_pos, title_galley, palette.text_primary);
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Use a hotkey to capture or record. Your results will appear in History as thumbnails.")

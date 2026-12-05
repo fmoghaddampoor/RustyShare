@@ -31,8 +31,14 @@ fn settings_and_theme_roundtrip_and_unique_paths() {
     assert_eq!(log_path.extension().unwrap(), "log");
 
     let mut settings = AppSettings::default();
+    assert!(!settings.capture_rustyshare_window);
+    assert!(settings.show_capture_toast);
+    assert!(!settings.show_main_window_after_capture);
     settings.theme = ThemeMode::Light;
     settings.always_on_top = true;
+    settings.capture_rustyshare_window = true;
+    settings.show_capture_toast = false;
+    settings.show_main_window_after_capture = true;
     settings.output_directory = temp_dir.join("captures");
     settings.filename_template = "FixedCaptureName".to_string();
     settings.save_to_path(&settings_path).unwrap();
@@ -40,6 +46,9 @@ fn settings_and_theme_roundtrip_and_unique_paths() {
     let loaded = AppSettings::load_from_path(&settings_path).unwrap();
     assert_eq!(loaded.theme, ThemeMode::Light);
     assert!(loaded.always_on_top);
+    assert!(loaded.capture_rustyshare_window);
+    assert!(!loaded.show_capture_toast);
+    assert!(loaded.show_main_window_after_capture);
     assert_eq!(loaded.output_directory, settings.output_directory);
 
     let p1 = loaded.generate_output_path("png").unwrap();
@@ -74,6 +83,10 @@ fn hotkey_bindings_display_and_convert_to_global_hotkey() {
     let custom = HotkeyBinding::new(true, true, false, false, "PrintScreen");
     assert_eq!(custom.display_string(), "Ctrl + Shift + PrintScreen");
     assert!(custom.to_global_hotkey().unwrap().is_some());
+
+    let ctrl_one = HotkeyBinding::new(true, false, false, false, "1");
+    assert_eq!(ctrl_one.display_string(), "Ctrl + 1");
+    assert!(ctrl_one.to_global_hotkey().unwrap().is_some());
 
     let disabled = HotkeyBinding::disabled();
     assert_eq!(disabled.display_string(), "None");

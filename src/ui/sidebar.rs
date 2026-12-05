@@ -1,4 +1,4 @@
-use crate::config::AppSettings;
+use crate::config::{tr, AppSettings};
 use crate::history::MediaFilter;
 use crate::ui::icons::{paint_sidebar_icon, SidebarIcon};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
@@ -20,6 +20,8 @@ pub enum DashboardPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarEvent {
     CaptureRegion,
+    CaptureRegionLight,
+    PinRegion,
     CaptureFullscreen,
     CaptureActiveWindow,
     ScrollingCapture,
@@ -27,6 +29,11 @@ pub enum SidebarEvent {
     ScanQrRegion,
     OcrRegion,
     ColorPicker,
+    UploadFile,
+    UploadClipboard,
+    UploadText,
+    UploadFromUrl,
+    OpenUploadQueue,
     RepeatLastRegion,
     RecordVideoRegion,
     RecordVideoFullscreen,
@@ -49,23 +56,37 @@ pub fn render_sidebar(
     is_recording: bool,
     capture_delay_secs: &mut u64,
     has_last_region: bool,
+    active_uploads: usize,
 ) -> Option<SidebarEvent> {
     let mut event: Option<SidebarEvent> = None;
+    let mut changed = false;
+    let lang = settings.ui_language;
 
     ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.5);
     ui.add_space(1.0);
 
-    section_label(ui, palette, "CAPTURE");
+    section_label(ui, palette, tr(lang, "section.capture"));
     if sidebar_button(
         ui,
         palette,
         SidebarIcon::CaptureRegion,
-        "Capture Region",
+        tr(lang, "capture.region"),
         false,
         "Region Snapshot & Live Annotation",
         "Drag any box or click a highlighted window. Draw arrows/blur before saving.",
     ) {
         event = Some(SidebarEvent::CaptureRegion);
+    }
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::CaptureRegion,
+        "Region (Light / Pin)",
+        false,
+        "Instant Light Region Capture",
+        "Drag a box and save/copy immediately without opening the annotation toolbar (right-click or Tray for Pin Region).",
+    ) {
+        event = Some(SidebarEvent::CaptureRegionLight);
     }
     if has_last_region
         && sidebar_button(
@@ -218,6 +239,22 @@ pub fn render_sidebar(
         },
     );
 
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        changed |= with_usage_tip(
+            styled_checkbox(
+                ui,
+                palette,
+                &mut settings.capture_rustyshare_window,
+                "Capture RustyShare UI",
+            ),
+            "Include RustyShare Window in Screenshots",
+            "Keep RustyShare visible when capturing so you can take screenshots of RustyShare itself.",
+        )
+        .changed();
+    });
+
     ui.add_space(2.0);
     section_label(ui, palette, "RECORDING");
     if !is_recording {
@@ -288,7 +325,73 @@ pub fn render_sidebar(
     ui.separator();
     ui.add_space(2.0);
 
-    section_label(ui, palette, "LIBRARY & TOOLS");
+    section_label(ui, palette, tr(lang, "section.upload"));
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::Folder,
+        tr(lang, "upload.file"),
+        false,
+        "Upload Any Local File",
+        "Pick an image, document, or archive to upload via your configured File/Image destination.",
+    ) {
+        event = Some(SidebarEvent::UploadFile);
+    }
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::ImageEditor,
+        tr(lang, "upload.clipboard"),
+        false,
+        "Upload Clipboard Image or Text",
+        "Reads an image or text from your clipboard, saves it, and uploads immediately.",
+    ) {
+        event = Some(SidebarEvent::UploadClipboard);
+    }
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::OcrRegion,
+        tr(lang, "upload.text"),
+        false,
+        "Paste & Upload Text Snippet",
+        "Opens a quick text box to upload snippets to Pastebin, GitHub Gist, or your Text Uploader.",
+    ) {
+        event = Some(SidebarEvent::UploadText);
+    }
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::CaptureRegion,
+        tr(lang, "upload.url"),
+        false,
+        "Download & Upload From URL",
+        "Downloads a remote HTTP/HTTPS file or image and uploads/imports it into RustyShare.",
+    ) {
+        event = Some(SidebarEvent::UploadFromUrl);
+    }
+    let queue_label = if active_uploads > 0 {
+        format!("{} ({active_uploads})", tr(lang, "upload.queue"))
+    } else {
+        tr(lang, "upload.queue").to_string()
+    };
+    if sidebar_button(
+        ui,
+        palette,
+        SidebarIcon::History,
+        &queue_label,
+        false,
+        "Live Upload Queue & Progress",
+        "Monitor active, finished, or failed uploads, cancel in-flight transfers, or retry errors.",
+    ) {
+        event = Some(SidebarEvent::OpenUploadQueue);
+    }
+
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(2.0);
+
+    section_label(ui, palette, tr(lang, "section.library"));
     let is_home = matches!(current_page, DashboardPage::Home);
     if sidebar_button(
         ui,
@@ -388,7 +491,7 @@ pub fn render_sidebar(
         ui,
         palette,
         SidebarIcon::Tools,
-        "Tools & Utilities",
+        tr(lang, "nav.tools"),
         is_tools,
         "ShareX Image & Automation Tools",
         "QR Generator/Scanner, Image Combiner, Grid Splitter & Thumbnails, Effects & Timelapse.",
@@ -400,8 +503,7 @@ pub fn render_sidebar(
     ui.separator();
     ui.add_space(2.0);
 
-    section_label(ui, palette, "AFTER CAPTURE");
-    let mut changed = false;
+    section_label(ui, palette, tr(lang, "section.after_capture"));
     ui.horizontal(|ui| {
         ui.add_space(6.0);
         ui.vertical(|ui| {
@@ -438,6 +540,17 @@ pub fn render_sidebar(
                 "Automatically opens the Image Editor right after capturing a screenshot.",
             )
             .changed();
+            changed |= with_usage_tip(
+                styled_checkbox(
+                    ui,
+                    palette,
+                    &mut settings.show_capture_toast,
+                    "Show capture notification",
+                ),
+                "Show Screenshot Notification Popup",
+                "Shows a bottom-right preview popup with the captured screenshot; click it to open RustyShare.",
+            )
+            .changed();
         });
     });
     if changed && event.is_none() {
@@ -448,13 +561,13 @@ pub fn render_sidebar(
     ui.separator();
     ui.add_space(2.0);
 
-    section_label(ui, palette, "CONFIGURATION");
+    section_label(ui, palette, tr(lang, "section.config"));
     let is_settings = matches!(current_page, DashboardPage::Settings);
     if sidebar_button(
         ui,
         palette,
         SidebarIcon::Settings,
-        "Application settings...",
+        tr(lang, "nav.settings"),
         is_settings,
         "Configure RustyShare Settings",
         "Customize output paths, filename tokens, video codecs, webcam PiP, uploaders & MCP.",

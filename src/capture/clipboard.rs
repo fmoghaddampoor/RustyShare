@@ -35,3 +35,12 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         .set_text(text.to_string())
         .map_err(|err| format!("Failed to copy text to clipboard: {err}"))
 }
+
+/// Reads a plain text string currently stored on the Windows clipboard, if any.
+pub fn read_text_from_clipboard() -> Result<String, String> {
+    let mut clipboard =
+        Clipboard::new().map_err(|err| format!("Failed to open clipboard: {err}"))?;
+    clipboard
+        .get_text()
+        .map_err(|err| format!("No text on clipboard: {err}"))
+}

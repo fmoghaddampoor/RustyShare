@@ -379,3 +379,132 @@ pub fn get_foreground_window_meta() -> (Option<String>, Option<String>) {
         (title, proc_name)
     }
 }
+
+/// Detailed desktop window metadata used by the Window Inspector utility.
+#[derive(Debug, Clone)]
+pub struct DetailedWindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub class_name: String,
+    pub pid: u32,
+    pub rect: CaptureRect,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn WindowFromPoint(Point: POINT) -> HWND;
+    fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+}
+
+/// Returns the child control / sub-window rectangle under `(vx, vy)` for `Ctrl`-hover snapping.
+pub fn get_child_control_rect_at(vx: i32, vy: i32) -> Option<(String, CaptureRect)> {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x: vx, y: vy });
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cls_buf[..clen as usize])
+        } else {
+            "Control".to_string()
+        };
+        let mut txt_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, &mut txt_buf);
+        let txt = if tlen > 0 {
+            String::from_utf16_lossy(&txt_buf[..tlen as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let label = if txt.is_empty() {
+            format!("[{cls}]")
+        } else {
+            format!("{txt} [{cls}]")
+        };
+        Some((label, CaptureRect::new(rect.left, rect.top, w as u32, h as u32)))
+    }
+}
+
+struct EnumDetailedState {
+    exclude_hwnd: Option<isize>,
+    windows: Vec<DetailedWindowInfo>,
+}
+
+unsafe extern "system" fn enum_detailed_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut EnumDetailedState);
+    if state.exclude_hwnd == Some(hwnd.0 as isize) {
+        return BOOL(1);
+    }
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+    if title.is_empty() {
+        return BOOL(1);
+    }
+    let mut cls_buf = [0u16; 128];
+    let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    let class_name = if clen > 0 {
+        String::from_utf16_lossy(&cls_buf[..clen as usize])
+    } else {
+        String::new()
+    };
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return BOOL(1);
+    }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd.0, &mut pid);
+    state.windows.push(DetailedWindowInfo {
+        hwnd: hwnd.0 as isize,
+        title,
+        class_name,
+        pid,
+        rect: CaptureRect::new(rect.left, rect.top, w, h),
+    });
+    BOOL(1)
+}
+
+/// Enumerates visible windows with HWND, class name, PID, and bounds for Window Inspector.
+pub fn enumerate_detailed_windows(exclude_hwnd: Option<isize>) -> Vec<DetailedWindowInfo> {
+    let mut state = EnumDetailedState {
+        exclude_hwnd,
+        windows: Vec::new(),
+    };
+    let ptr = &mut state as *mut EnumDetailedState as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_detailed_proc), LPARAM(ptr));
+    }
+    state.windows
+}

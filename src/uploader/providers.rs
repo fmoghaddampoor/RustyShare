@@ -1,5 +1,7 @@
+use crate::config::UrlCopyFormat;
 use crate::uploader::crypto::{base64_encode, sign_s3_v4_put, url_encode};
-use crate::uploader::http_client::{build_multipart_form, send_http_request};
+use crate::uploader::http_client::{build_multipart_form, send_http_request, upload_cancelled};
+use crate::uploader::sxcu::{upload_via_sxcu, SxcuUploader};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -9,7 +11,7 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Cloud, code-paste, FTP, or custom HTTP destination provider.
+/// Cloud, code-paste, FTP, Discord, `.sxcu`, or custom HTTP destination provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UploaderProvider {
@@ -17,12 +19,18 @@ pub enum UploaderProvider {
     None,
     Imgur,
     S3Compatible,
+    BackblazeB2,
+    AzureBlob,
+    Chevereto,
     FtpSftp,
     Dropbox,
     OneDrive,
     GoogleDrive,
     GitHubGist,
     Pastebin,
+    DiscordWebhook,
+    SmtpEmail,
+    SxcuCustom,
     CustomHttp,
 }
 
@@ -33,12 +41,18 @@ impl UploaderProvider {
             UploaderProvider::None,
             UploaderProvider::Imgur,
             UploaderProvider::S3Compatible,
+            UploaderProvider::BackblazeB2,
+            UploaderProvider::AzureBlob,
+            UploaderProvider::Chevereto,
             UploaderProvider::FtpSftp,
             UploaderProvider::Dropbox,
             UploaderProvider::OneDrive,
             UploaderProvider::GoogleDrive,
             UploaderProvider::GitHubGist,
             UploaderProvider::Pastebin,
+            UploaderProvider::DiscordWebhook,
+            UploaderProvider::SmtpEmail,
+            UploaderProvider::SxcuCustom,
             UploaderProvider::CustomHttp,
         ]
     }
@@ -49,13 +63,46 @@ impl UploaderProvider {
             UploaderProvider::None => "Disabled (Local only)",
             UploaderProvider::Imgur => "Imgur",
             UploaderProvider::S3Compatible => "Amazon S3 / Cloudflare R2",
+            UploaderProvider::BackblazeB2 => "Backblaze B2",
+            UploaderProvider::AzureBlob => "Azure Blob Storage (SAS)",
+            UploaderProvider::Chevereto => "Chevereto",
             UploaderProvider::FtpSftp => "FTP / FTPS / SFTP",
             UploaderProvider::Dropbox => "Dropbox",
             UploaderProvider::OneDrive => "Microsoft OneDrive",
             UploaderProvider::GoogleDrive => "Google Drive",
             UploaderProvider::GitHubGist => "GitHub Gist",
             UploaderProvider::Pastebin => "Pastebin",
+            UploaderProvider::DiscordWebhook => "Discord Webhook",
+            UploaderProvider::SmtpEmail => "SMTP Email Attachment",
+            UploaderProvider::SxcuCustom => "ShareX Custom Uploader (.sxcu)",
             UploaderProvider::CustomHttp => "Custom HTTP / REST",
+        }
+    }
+}
+
+/// Content category used by ShareX-style independent destination routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadContentKind {
+    Image,
+    Text,
+    File,
+}
+
+impl UploadContentKind {
+    /// Classifies a file path by extension into Image, Text, or generic File.
+    pub fn from_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" => {
+                UploadContentKind::Image
+            }
+            "txt" | "md" | "log" | "json" | "xml" | "csv" | "rs" | "cs" | "py" | "js" | "ts"
+            | "html" | "css" | "yaml" | "yml" | "toml" => UploadContentKind::Text,
+            _ => UploadContentKind::File,
         }
     }
 }
@@ -95,6 +142,12 @@ pub enum CustomHttpBodyMode {
 #[serde(default)]
 pub struct UploaderSettings {
     pub provider: UploaderProvider,
+    #[serde(default)]
+    pub text_provider: Option<UploaderProvider>,
+    #[serde(default)]
+    pub file_provider: Option<UploaderProvider>,
+    #[serde(default)]
+    pub oauth_sessions: std::collections::HashMap<crate::uploader::oauth::OAuthProvider, crate::uploader::oauth::OAuthSession>,
     // Imgur
     pub imgur_client_id: String,
     pub imgur_bearer_token: String,
@@ -126,6 +179,42 @@ pub struct UploaderSettings {
     // Pastebin
     pub pastebin_api_dev_key: String,
     pub pastebin_expire: String,
+    // Discord Webhook
+    #[serde(default)]
+    pub discord_webhook_url: String,
+    // Backblaze B2
+    #[serde(default)]
+    pub b2_key_id: String,
+    #[serde(default)]
+    pub b2_app_key: String,
+    #[serde(default)]
+    pub b2_bucket_id: String,
+    #[serde(default)]
+    pub b2_bucket_name: String,
+    // Azure Blob (Container SAS URL)
+    #[serde(default)]
+    pub azure_sas_url: String,
+    // Chevereto
+    #[serde(default)]
+    pub chevereto_url: String,
+    #[serde(default)]
+    pub chevereto_api_key: String,
+    // SMTP Email
+    #[serde(default)]
+    pub smtp_host: String,
+    #[serde(default)]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub smtp_user: String,
+    #[serde(default)]
+    pub smtp_pass: String,
+    #[serde(default)]
+    pub smtp_to: String,
+    // ShareX .sxcu Custom Uploaders
+    #[serde(default)]
+    pub sxcu_profiles: Vec<SxcuUploader>,
+    #[serde(default)]
+    pub active_sxcu_name: String,
     // Custom HTTP / REST
     pub custom_url: String,
     pub custom_method: String,
@@ -136,10 +225,25 @@ pub struct UploaderSettings {
     pub custom_url_prefix: String,
 }
 
+impl UploaderSettings {
+    pub(crate) fn oauth_access_token(&mut self, provider: crate::uploader::oauth::OAuthProvider) -> &mut String {
+        use crate::uploader::oauth::OAuthProvider::*;
+        match provider {
+            Imgur => &mut self.imgur_bearer_token,
+            Dropbox => &mut self.dropbox_access_token,
+            OneDrive => &mut self.onedrive_access_token,
+            GoogleDrive => &mut self.gdrive_access_token,
+        }
+    }
+}
+
 impl Default for UploaderSettings {
     fn default() -> Self {
         Self {
+            oauth_sessions: Default::default(),
             provider: UploaderProvider::None,
+            text_provider: None,
+            file_provider: None,
             imgur_client_id: String::new(),
             imgur_bearer_token: String::new(),
             s3_endpoint_url: "https://s3.amazonaws.com".to_string(),
@@ -166,6 +270,21 @@ impl Default for UploaderSettings {
             github_gist_public: false,
             pastebin_api_dev_key: String::new(),
             pastebin_expire: "1M".to_string(),
+            discord_webhook_url: String::new(),
+            b2_key_id: String::new(),
+            b2_app_key: String::new(),
+            b2_bucket_id: String::new(),
+            b2_bucket_name: String::new(),
+            azure_sas_url: String::new(),
+            chevereto_url: String::new(),
+            chevereto_api_key: String::new(),
+            smtp_host: String::new(),
+            smtp_port: 587,
+            smtp_user: String::new(),
+            smtp_pass: String::new(),
+            smtp_to: String::new(),
+            sxcu_profiles: Vec::new(),
+            active_sxcu_name: String::new(),
             custom_url: String::new(),
             custom_method: "POST".to_string(),
             custom_headers: String::new(),
@@ -186,6 +305,10 @@ pub enum UrlShortenerProvider {
     TinyUrl,
     IsGd,
     CleanUri,
+    Bitly,
+    Kutt,
+    Shlink,
+    Yourls,
     Custom,
 }
 
@@ -197,6 +320,10 @@ impl UrlShortenerProvider {
             UrlShortenerProvider::TinyUrl,
             UrlShortenerProvider::IsGd,
             UrlShortenerProvider::CleanUri,
+            UrlShortenerProvider::Bitly,
+            UrlShortenerProvider::Kutt,
+            UrlShortenerProvider::Shlink,
+            UrlShortenerProvider::Yourls,
             UrlShortenerProvider::Custom,
         ]
     }
@@ -208,6 +335,10 @@ impl UrlShortenerProvider {
             UrlShortenerProvider::TinyUrl => "TinyURL",
             UrlShortenerProvider::IsGd => "is.gd",
             UrlShortenerProvider::CleanUri => "CleanURI",
+            UrlShortenerProvider::Bitly => "Bitly (API Token)",
+            UrlShortenerProvider::Kutt => "Kutt.it / Self-hosted",
+            UrlShortenerProvider::Shlink => "Shlink REST API",
+            UrlShortenerProvider::Yourls => "YOURLS Signature API",
             UrlShortenerProvider::Custom => "Custom GET Endpoint",
         }
     }
@@ -239,6 +370,8 @@ pub struct UploadOutcome {
     pub direct_url: String,
     pub shortened_url: Option<String>,
     pub final_url: String,
+    pub thumbnail_url: Option<String>,
+    pub deletion_url: Option<String>,
 }
 
 /// Extracts a string value from a parsed JSON object using a dot-separated path (e.g. `data.link`).
@@ -262,13 +395,69 @@ pub fn extract_json_path(value: &serde_json::Value, dot_path: &str) -> Option<St
     }
 }
 
-/// Uploads `file_path` to the configured destination and optionally shortens the resulting URL.
+/// Resolves which `UploaderProvider` handles `kind` (falling back to the primary `provider`).
+pub fn resolve_provider_for_kind(
+    settings: &UploaderSettings,
+    kind: UploadContentKind,
+) -> UploaderProvider {
+    match kind {
+        UploadContentKind::Image => settings.provider,
+        UploadContentKind::Text => settings.text_provider.unwrap_or(settings.provider),
+        UploadContentKind::File => settings.file_provider.unwrap_or(settings.provider),
+    }
+}
+
+/// Formats an uploaded URL using Raw, Markdown, HTML, or BBCode template.
+pub fn format_uploaded_url(url: &str, alt: &str, format: UrlCopyFormat) -> String {
+    match format {
+        UrlCopyFormat::RawUrl => url.to_string(),
+        UrlCopyFormat::Markdown => format!("![{alt}]({url})"),
+        UrlCopyFormat::Html => format!("<img src=\"{url}\" alt=\"{alt}\" />"),
+        UrlCopyFormat::BbCode => format!("[img]{url}[/img]"),
+    }
+}
+
+/// Requests remote deletion of an uploaded asset via its recorded `deletion_url`.
+pub fn delete_remote_url(deletion_url: &str) -> Result<(), String> {
+    let url = deletion_url.trim();
+    if url.is_empty() {
+        return Err("No remote deletion URL is recorded for this item".to_string());
+    }
+    let resp = send_http_request("DELETE", url, &[], &[], 20_000)
+        .or_else(|_| send_http_request("GET", url, &[], &[], 20_000))?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(format!("Remote delete HTTP {}: {}", resp.status, resp.body_text()))
+    }
+}
+
+/// Uploads `file_path` to the destination resolved from its content type (`Image`, `Text`, or `File`).
 pub fn upload_file_with_settings(
     file_path: &Path,
     settings: &UploaderSettings,
     shortener: &UrlShortenerSettings,
 ) -> Result<UploadOutcome, String> {
-    if settings.provider == UploaderProvider::None {
+    upload_file_for_kind(
+        file_path,
+        UploadContentKind::from_path(file_path),
+        settings,
+        shortener,
+    )
+}
+
+/// Uploads `file_path` explicitly using the destination configured for `kind`.
+pub fn upload_file_for_kind(
+    file_path: &Path,
+    kind: UploadContentKind,
+    settings: &UploaderSettings,
+    shortener: &UrlShortenerSettings,
+) -> Result<UploadOutcome, String> {
+    if upload_cancelled() {
+        return Err("Upload cancelled by user".to_string());
+    }
+    let provider = resolve_provider_for_kind(settings, kind);
+    if provider == UploaderProvider::None {
         return Err("No uploader destination configured in Settings -> Uploaders & Watch".to_string());
     }
     let file_bytes = fs::read(file_path)
@@ -280,16 +469,41 @@ pub fn upload_file_with_settings(
         .to_string();
     let mime = guess_mime_type(file_path);
 
-    let direct_url = match settings.provider {
+    let mut thumb_url: Option<String> = None;
+    let mut del_url: Option<String> = None;
+    let direct_url = match provider {
         UploaderProvider::None => unreachable!(),
-        UploaderProvider::Imgur => upload_imgur(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::Imgur => {
+            let (url, del) = upload_imgur(&file_name, mime, &file_bytes, settings)?;
+            del_url = del;
+            url
+        }
         UploaderProvider::S3Compatible => upload_s3(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::BackblazeB2 => upload_backblaze_b2(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::AzureBlob => upload_azure_blob(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::Chevereto => upload_chevereto(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::FtpSftp => upload_ftp_curl(file_path, &file_name, settings)?,
         UploaderProvider::Dropbox => upload_dropbox(&file_name, &file_bytes, settings)?,
         UploaderProvider::OneDrive => upload_onedrive(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::GoogleDrive => upload_google_drive(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::GitHubGist => upload_github_gist(&file_name, &file_bytes, settings)?,
         UploaderProvider::Pastebin => upload_pastebin(&file_name, &file_bytes, settings)?,
+        UploaderProvider::DiscordWebhook => {
+            upload_discord_webhook(&file_name, mime, &file_bytes, settings)?
+        }
+        UploaderProvider::SmtpEmail => upload_smtp_email(file_path, &file_name, settings)?,
+        UploaderProvider::SxcuCustom => {
+            let sxcu = settings
+                .sxcu_profiles
+                .iter()
+                .find(|p| p.name == settings.active_sxcu_name)
+                .or_else(|| settings.sxcu_profiles.first())
+                .ok_or_else(|| "No .sxcu custom uploader profile imported".to_string())?;
+            let (u, t, d) = upload_via_sxcu(sxcu, &file_name, mime, &file_bytes)?;
+            thumb_url = t;
+            del_url = d;
+            u
+        }
         UploaderProvider::CustomHttp => upload_custom_http(&file_name, mime, &file_bytes, settings)?,
     };
 
@@ -301,15 +515,27 @@ pub fn upload_file_with_settings(
     let final_url = shortened_url.clone().unwrap_or_else(|| direct_url.clone());
 
     Ok(UploadOutcome {
-        provider_name: settings.provider.label().to_string(),
+        provider_name: provider.label().to_string(),
         direct_url,
         shortened_url,
         final_url,
+        thumbnail_url: thumb_url,
+        deletion_url: del_url,
     })
 }
 
 /// Shortens `long_url` using the configured URL shortener service.
 pub fn shorten_url(long_url: &str, settings: &UrlShortenerSettings) -> Result<String, String> {
+    shorten_url_with_credentials(long_url, settings, "", "")
+}
+
+/// Shortens `long_url` using `settings` plus API key / endpoint for Bitly, Kutt, Shlink, or YOURLS.
+pub fn shorten_url_with_credentials(
+    long_url: &str,
+    settings: &UrlShortenerSettings,
+    api_key: &str,
+    endpoint_url: &str,
+) -> Result<String, String> {
     let encoded = url_encode(long_url);
     match settings.provider {
         UrlShortenerProvider::None => Ok(long_url.to_string()),
@@ -344,6 +570,95 @@ pub fn shorten_url(long_url: &str, settings: &UrlShortenerSettings) -> Result<St
             extract_json_path(&json, "result_url")
                 .ok_or_else(|| "CleanURI response missing result_url".to_string())
         }
+        UrlShortenerProvider::Bitly => {
+            let token = api_key.trim();
+            if token.is_empty() {
+                return Err("Bitly API token is required in Settings".to_string());
+            }
+            let payload = serde_json::json!({ "long_url": long_url }).to_string();
+            let headers = vec![
+                ("Authorization".to_string(), format!("Bearer {token}")),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            let resp = send_http_request(
+                "POST",
+                "https://api-ssl.bitly.com/v4/shorten",
+                &headers,
+                payload.as_bytes(),
+                15_000,
+            )?;
+            ensure_http_ok(&resp, "Bitly")?;
+            let json: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|err| format!("Bitly invalid JSON: {err}"))?;
+            extract_json_path(&json, "link")
+                .ok_or_else(|| "Bitly response missing link".to_string())
+        }
+        UrlShortenerProvider::Kutt => {
+            let key = api_key.trim();
+            if key.is_empty() {
+                return Err("Kutt API key is required in Settings".to_string());
+            }
+            let base = if endpoint_url.trim().is_empty() {
+                "https://kutt.it"
+            } else {
+                endpoint_url.trim().trim_end_matches('/')
+            };
+            let payload = serde_json::json!({ "target": long_url }).to_string();
+            let headers = vec![
+                ("X-API-Key".to_string(), key.to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            let resp = send_http_request(
+                "POST",
+                &format!("{base}/api/v2/links"),
+                &headers,
+                payload.as_bytes(),
+                15_000,
+            )?;
+            ensure_http_ok(&resp, "Kutt")?;
+            let json: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|err| format!("Kutt invalid JSON: {err}"))?;
+            extract_json_path(&json, "link")
+                .ok_or_else(|| "Kutt response missing link".to_string())
+        }
+        UrlShortenerProvider::Shlink => {
+            let key = api_key.trim();
+            let base = endpoint_url.trim().trim_end_matches('/');
+            if key.is_empty() || base.is_empty() {
+                return Err("Shlink requires Endpoint URL and API key".to_string());
+            }
+            let payload = serde_json::json!({ "longUrl": long_url }).to_string();
+            let headers = vec![
+                ("X-Api-Key".to_string(), key.to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            let resp = send_http_request(
+                "POST",
+                &format!("{base}/rest/v3/short-urls"),
+                &headers,
+                payload.as_bytes(),
+                15_000,
+            )?;
+            ensure_http_ok(&resp, "Shlink")?;
+            let json: serde_json::Value = serde_json::from_slice(&resp.body)
+                .map_err(|err| format!("Shlink invalid JSON: {err}"))?;
+            extract_json_path(&json, "shortUrl")
+                .ok_or_else(|| "Shlink response missing shortUrl".to_string())
+        }
+        UrlShortenerProvider::Yourls => {
+            let sig = api_key.trim();
+            let base = endpoint_url.trim().trim_end_matches('/');
+            if sig.is_empty() || base.is_empty() {
+                return Err("YOURLS requires API endpoint URL and signature token".to_string());
+            }
+            let req_url = format!(
+                "{base}?signature={}&action=shorturl&format=simple&url={encoded}",
+                url_encode(sig)
+            );
+            let resp = send_http_request("GET", &req_url, &[], &[], 15_000)?;
+            ensure_http_ok(&resp, "YOURLS")?;
+            Ok(resp.body_text().trim().to_string())
+        }
         UrlShortenerProvider::Custom => {
             let tmpl = settings.custom_url_template.trim();
             if tmpl.is_empty() {
@@ -367,6 +682,55 @@ pub fn shorten_url(long_url: &str, settings: &UrlShortenerSettings) -> Result<St
             }
         }
     }
+}
+
+/// Downloads a remote HTTP/HTTPS URL into `dest_dir` so it can be added to History or re-uploaded.
+pub fn download_url_to_file(url: &str, dest_dir: &Path) -> Result<std::path::PathBuf, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    let resp = send_http_request("GET", trimmed, &[], &[], 60_000)?;
+    ensure_http_ok(&resp, "Download URL")?;
+    let raw_name = trimmed
+        .split('?')
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit('/')
+        .next()
+        .unwrap_or("downloaded_file")
+        .trim();
+    let clean_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if clean_name.contains('.') && clean_name.len() > 2 {
+        clean_name
+    } else if resp
+        .header("Content-Type")
+        .is_some_and(|ct| ct.contains("png"))
+    {
+        format!("{}.png", if clean_name.is_empty() { "remote" } else { &clean_name })
+    } else if resp
+        .header("Content-Type")
+        .is_some_and(|ct| ct.contains("jpeg"))
+    {
+        format!("{}.jpg", if clean_name.is_empty() { "remote" } else { &clean_name })
+    } else {
+        format!("{}.bin", if clean_name.is_empty() { "remote" } else { &clean_name })
+    };
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("Failed to create download dir {}: {err}", dest_dir.display()))?;
+    let out = dest_dir.join(final_name);
+    fs::write(&out, &resp.body)
+        .map_err(|err| format!("Failed to save downloaded file {}: {err}", out.display()))?;
+    Ok(out)
 }
 
 /// Runs a configured external CLI command template asynchronously after capture (`%file%`, `%dir%`, `%name%`).
@@ -402,7 +766,7 @@ fn upload_imgur(
     mime: &str,
     file_bytes: &[u8],
     settings: &UploaderSettings,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let auth = if !settings.imgur_bearer_token.trim().is_empty() {
         format!("Bearer {}", settings.imgur_bearer_token.trim())
     } else if !settings.imgur_client_id.trim().is_empty() {
@@ -425,8 +789,11 @@ fn upload_imgur(
     ensure_http_ok(&resp, "Imgur")?;
     let json: serde_json::Value =
         serde_json::from_slice(&resp.body).map_err(|err| format!("Imgur JSON parse error: {err}"))?;
-    extract_json_path(&json, "data.link")
-        .ok_or_else(|| format!("Imgur response missing data.link: {}", resp.body_text()))
+    let link = extract_json_path(&json, "data.link")
+        .ok_or_else(|| format!("Imgur response missing data.link: {}", resp.body_text()))?;
+    let del = extract_json_path(&json, "data.deletehash")
+        .map(|dh| format!("https://imgur.com/delete/{dh}"));
+    Ok((link, del))
 }
 
 fn upload_s3(
@@ -850,6 +1217,196 @@ fn upload_custom_http(
     }
 }
 
+fn upload_discord_webhook(
+    file_name: &str,
+    mime: &str,
+    file_bytes: &[u8],
+    settings: &UploaderSettings,
+) -> Result<String, String> {
+    let webhook = settings.discord_webhook_url.trim();
+    if webhook.is_empty() {
+        return Err("Discord Webhook URL is required".to_string());
+    }
+    let sep = if webhook.contains('?') { '&' } else { '?' };
+    let target = if webhook.contains("wait=") {
+        webhook.to_string()
+    } else {
+        format!("{webhook}{sep}wait=true")
+    };
+    let (ctype, body) = build_multipart_form("file", file_name, mime, file_bytes, &[]);
+    let headers = vec![("Content-Type".to_string(), ctype)];
+    let resp = send_http_request("POST", &target, &headers, &body, 60_000)?;
+    ensure_http_ok(&resp, "Discord Webhook")?;
+    let json: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|err| format!("Discord JSON parse error: {err}"))?;
+    extract_json_path(&json, "attachments.0.url")
+        .ok_or_else(|| "Discord response missing attachments.0.url".to_string())
+}
+
+fn upload_backblaze_b2(
+    file_name: &str,
+    mime: &str,
+    file_bytes: &[u8],
+    settings: &UploaderSettings,
+) -> Result<String, String> {
+    let kid = settings.b2_key_id.trim();
+    let app_key = settings.b2_app_key.trim();
+    let bucket_id = settings.b2_bucket_id.trim();
+    if kid.is_empty() || app_key.is_empty() || bucket_id.is_empty() {
+        return Err("Backblaze B2 requires Key ID, Application Key, and Bucket ID".to_string());
+    }
+    let basic = base64_encode(format!("{kid}:{app_key}").as_bytes());
+    let auth_resp = send_http_request(
+        "GET",
+        "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+        &[("Authorization".to_string(), format!("Basic {basic}"))],
+        &[],
+        30_000,
+    )?;
+    ensure_http_ok(&auth_resp, "Backblaze B2 Auth")?;
+    let auth_json: serde_json::Value = serde_json::from_slice(&auth_resp.body)
+        .map_err(|err| format!("B2 Auth JSON error: {err}"))?;
+    let api_url = extract_json_path(&auth_json, "apiUrl")
+        .ok_or_else(|| "B2 Auth missing apiUrl".to_string())?;
+    let auth_tok = extract_json_path(&auth_json, "authorizationToken")
+        .ok_or_else(|| "B2 Auth missing authorizationToken".to_string())?;
+    let dl_url = extract_json_path(&auth_json, "downloadUrl").unwrap_or(api_url.clone());
+
+    let get_up_body = serde_json::json!({ "bucketId": bucket_id }).to_string();
+    let up_url_resp = send_http_request(
+        "POST",
+        &format!("{api_url}/b2api/v2/b2_get_upload_url"),
+        &[
+            ("Authorization".to_string(), auth_tok),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ],
+        get_up_body.as_bytes(),
+        30_000,
+    )?;
+    ensure_http_ok(&up_url_resp, "Backblaze B2 GetUploadUrl")?;
+    let up_json: serde_json::Value = serde_json::from_slice(&up_url_resp.body)
+        .map_err(|err| format!("B2 GetUploadUrl JSON error: {err}"))?;
+    let upload_url = extract_json_path(&up_json, "uploadUrl")
+        .ok_or_else(|| "B2 missing uploadUrl".to_string())?;
+    let upload_tok = extract_json_path(&up_json, "authorizationToken")
+        .ok_or_else(|| "B2 missing upload authorizationToken".to_string())?;
+
+    let sha1 = crate::tools::sha1_hex(file_bytes);
+    let headers = vec![
+        ("Authorization".to_string(), upload_tok),
+        ("X-Bz-File-Name".to_string(), url_encode(file_name)),
+        ("Content-Type".to_string(), mime.to_string()),
+        ("X-Bz-Content-Sha1".to_string(), sha1),
+    ];
+    let resp = send_http_request("POST", &upload_url, &headers, file_bytes, 90_000)?;
+    ensure_http_ok(&resp, "Backblaze B2 Upload")?;
+    let bucket_name = settings.b2_bucket_name.trim();
+    if bucket_name.is_empty() {
+        Ok(format!("{dl_url}/b2api/v2/b2_download_file_by_id?fileId={}", extract_json_path(&serde_json::from_slice(&resp.body).unwrap_or_default(), "fileId").unwrap_or_default()))
+    } else {
+        Ok(format!("{dl_url}/file/{bucket_name}/{}", url_encode(file_name)))
+    }
+}
+
+fn upload_azure_blob(
+    file_name: &str,
+    mime: &str,
+    file_bytes: &[u8],
+    settings: &UploaderSettings,
+) -> Result<String, String> {
+    let sas = settings.azure_sas_url.trim();
+    if sas.is_empty() {
+        return Err("Azure Blob Storage Container SAS URL is required".to_string());
+    }
+    let (base, query) = sas.split_once('?').unwrap_or((sas, ""));
+    let blob_url = format!("{}/{}", base.trim_end_matches('/'), url_encode(file_name));
+    let target = if query.is_empty() {
+        blob_url.clone()
+    } else {
+        format!("{blob_url}?{query}")
+    };
+    let headers = vec![
+        ("x-ms-blob-type".to_string(), "BlockBlob".to_string()),
+        ("Content-Type".to_string(), mime.to_string()),
+    ];
+    let resp = send_http_request("PUT", &target, &headers, file_bytes, 60_000)?;
+    ensure_http_ok(&resp, "Azure Blob")?;
+    Ok(blob_url)
+}
+
+fn upload_chevereto(
+    file_name: &str,
+    mime: &str,
+    file_bytes: &[u8],
+    settings: &UploaderSettings,
+) -> Result<String, String> {
+    let base = settings.chevereto_url.trim().trim_end_matches('/');
+    let key = settings.chevereto_api_key.trim();
+    if base.is_empty() || key.is_empty() {
+        return Err("Chevereto requires Site URL and API Key".to_string());
+    }
+    let endpoint = format!("{base}/api/1/upload");
+    let (ctype, body) = build_multipart_form("source", file_name, mime, file_bytes, &[]);
+    let headers = vec![
+        ("X-API-Key".to_string(), key.to_string()),
+        ("Content-Type".to_string(), ctype),
+    ];
+    let resp = send_http_request("POST", &endpoint, &headers, &body, 60_000)?;
+    ensure_http_ok(&resp, "Chevereto")?;
+    let json: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|err| format!("Chevereto JSON error: {err}"))?;
+    extract_json_path(&json, "image.url")
+        .or_else(|| extract_json_path(&json, "url"))
+        .ok_or_else(|| "Chevereto response missing image.url".to_string())
+}
+
+fn upload_smtp_email(
+    file_path: &Path,
+    file_name: &str,
+    settings: &UploaderSettings,
+) -> Result<String, String> {
+    let host = settings.smtp_host.trim();
+    let user = settings.smtp_user.trim();
+    let pass = settings.smtp_pass.trim();
+    let to = settings.smtp_to.trim();
+    if host.is_empty() || user.is_empty() || pass.is_empty() || to.is_empty() {
+        return Err("SMTP Email requires Host, Username, Password, and Recipient".to_string());
+    }
+    let port = if settings.smtp_port == 0 { 587 } else { settings.smtp_port };
+    let script = format!(
+        "$sec = ConvertTo-SecureString '{}' -AsPlainText -Force; \
+         $cred = New-Object System.Management.Automation.PSCredential('{}', $sec); \
+         Send-MailMessage -From '{}' -To '{}' -Subject 'RustyShare: {}' -Body 'Sent from RustyShare.' \
+         -Attachments '{}' -SmtpServer '{}' -Port {} -UseSsl -Credential $cred",
+        user.replace('\'', "''"),
+        user.replace('\'', "''"),
+        user.replace('\'', "''"),
+        to.replace('\'', "''"),
+        file_name.replace('\'', "''"),
+        file_path.to_string_lossy().replace('\'', "''"),
+        host.replace('\'', "''"),
+        port
+    );
+    let _ = pass; // Credential uses password directly in Send-MailMessage below:
+    let script_with_pass = script.replacen(
+        &user.replace('\'', "''"),
+        &pass.replace('\'', "''"),
+        1,
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script_with_pass])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("Failed to invoke PowerShell SMTP sender: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "SMTP send failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("mailto:{to}?subject={}", url_encode(file_name)))
+}
+
 fn ensure_http_ok(resp: &crate::uploader::http_client::HttpResponse, label: &str) -> Result<(), String> {
     if (200..300).contains(&resp.status) {
         Ok(())
@@ -872,11 +1429,15 @@ fn guess_mime_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tiff") | Some("tif") => "image/tiff",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
         Some("wav") => "audio/wav",
         Some("m4a") => "audio/mp4",
         Some("txt") | Some("md") | Some("log") => "text/plain",
+        Some("json") => "application/json",
         _ => "application/octet-stream",
     }
 }

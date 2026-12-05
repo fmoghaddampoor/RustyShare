@@ -2,13 +2,15 @@ use crate::audio::{
     list_desktop_output_devices, list_microphone_devices, AudioDeviceInfo,
 };
 use crate::config::{
-    AppSettings, AudioOnlyFormat, ImageFormatSetting, ThemeMode, VideoCodec, VideoContainer,
+    AppSettings, AudioOnlyFormat, FfmpegVideoCodec, ImageFormatSetting, ScrollMethodSetting,
+    ThemeMode, TrayClickAction, UiLanguage, UrlCopyFormat, VideoCodec, VideoContainer,
     WebcamCorner,
 };
 use crate::recording::{list_webcam_devices, WebcamDeviceInfo};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
 use crate::uploader::{
-    CustomHttpBodyMode, FtpProtocol, UploaderProvider, UrlShortenerProvider, WatchFolderRule,
+    parse_sxcu_json, serialize_sxcu_json, CustomHttpBodyMode, FtpProtocol, OAuthProvider,
+    UploaderProvider, UrlShortenerProvider, WatchFolderRule,
 };
 use egui::{CornerRadius, RichText, Stroke, Ui};
 
@@ -28,7 +30,10 @@ pub enum SettingsEvent {
     Saved,
     ThemeChanged(ThemeMode),
     IpcConfigChanged,
+    StartOAuth(OAuthProvider),
+    CheckUpdates,
     CopyText(String),
+    Status(String),
 }
 
 /// Stateful helper holding refreshed WASAPI & webcam device lists for the Settings UI.
@@ -179,6 +184,59 @@ impl SettingsViewState {
                             theme_changed = Some(ThemeMode::Light);
                             changed = true;
                         }
+                        ui.add_space(10.0);
+                        ui.label("UI Language:");
+                        egui::ComboBox::from_id_salt("ui_language_combo")
+                            .selected_text(settings.ui_language.label())
+                            .show_ui(ui, |ui| {
+                                for &lang in UiLanguage::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut settings.ui_language,
+                                            lang,
+                                            lang.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        if styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.custom_theme.enabled,
+                            "Custom Theme Colors:",
+                        )
+                        .changed()
+                        {
+                            theme_changed = Some(settings.theme);
+                            changed = true;
+                        }
+                        if settings.custom_theme.enabled {
+                            ui.label("Accent:");
+                            if ui.color_edit_button_srgb(&mut settings.custom_theme.accent).changed() {
+                                theme_changed = Some(settings.theme);
+                                changed = true;
+                            }
+                            ui.label("Window:");
+                            if ui.color_edit_button_srgb(&mut settings.custom_theme.window_bg).changed() {
+                                theme_changed = Some(settings.theme);
+                                changed = true;
+                            }
+                            ui.label("Sidebar:");
+                            if ui.color_edit_button_srgb(&mut settings.custom_theme.sidebar_bg).changed() {
+                                theme_changed = Some(settings.theme);
+                                changed = true;
+                            }
+                            ui.label("Card:");
+                            if ui.color_edit_button_srgb(&mut settings.custom_theme.card_bg).changed() {
+                                theme_changed = Some(settings.theme);
+                                changed = true;
+                            }
+                        }
                     });
                     changed |= with_usage_tip(
                         styled_checkbox(
@@ -223,6 +281,19 @@ impl SettingsViewState {
                         }
                     });
                     ui.horizontal(|ui| {
+                        ui.label("Subfolder Template:");
+                        changed |= with_usage_tip(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut settings.subfolder_template)
+                                    .hint_text("e.g. %Y-%m-%d (blank = flat folder)")
+                                    .desired_width(220.0),
+                            ),
+                            "Date/Folder grouping template",
+                            "Chrono pattern appended under Output Folder (blank saves directly in Output Folder).",
+                        )
+                        .changed();
+                    });
+                    ui.horizontal(|ui| {
                         ui.label("Filename Template:");
                         changed |= with_usage_tip(
                             ui.add(
@@ -230,15 +301,37 @@ impl SettingsViewState {
                                     .desired_width(260.0),
                             ),
                             "Auto-naming template with ShareX tokens",
-                            "Customize names with %Y %m %d %H %M %S, %t (window), %pn (process), %i (counter), %width, %height.",
+                            "Customize names with %Y %m %d %H %M %S, %t (window), %pn (process), %i (counter), %ra, %rn, %ul, %width, %height.",
                         )
                         .changed();
                     });
                     ui.label(
-                        RichText::new("Tokens: %Y %m %d %H %M %S  ·  %t (window title)  %pn (process)  %i (counter)  %width  %height")
+                        RichText::new("Tokens: %Y %m %d %H %M %S  ·  %t (title)  %pn (proc)  %i (counter)  %ra (rand alnum)  %rn (rand num)  %ul (uuid)  %width  %height")
                             .size(11.0)
                             .color(palette.text_secondary),
                     );
+                    changed |= with_usage_tip(
+                        styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.use_dxgi_capture,
+                            "Use DXGI Desktop Duplication when available (auto-fallback to GDI)",
+                        ),
+                        "GPU-accelerated screen capture",
+                        "Uses DXGI Desktop Duplication for smooth recording and falls back to GDI over RDP/VMs.",
+                    )
+                    .changed();
+                    changed |= with_usage_tip(
+                        styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.capture_cursor_in_screenshots,
+                            "Include mouse cursor in captured screenshots",
+                        ),
+                        "Capture cursor pointer in snapshots",
+                        "Draws the current mouse pointer onto region, window, and fullscreen screenshots.",
+                    )
+                    .changed();
                     let monitors = crate::capture::enumerate_monitors();
                     if !monitors.is_empty() {
                         if settings.capture_monitor_index >= monitors.len() {
@@ -324,6 +417,138 @@ impl SettingsViewState {
                         "When checked, clicking × hides to tray so global hotkeys keep running; use Tray -> Exit to quit.",
                     )
                     .changed();
+                    changed |= with_usage_tip(
+                        styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.capture_rustyshare_window,
+                            "Keep RustyShare window visible during screenshots (capture RustyShare UI)",
+                        ),
+                        "Allow Capturing RustyShare Window",
+                        "When checked, region/window/fullscreen screenshots keep the RustyShare UI on screen instead of hiding it first.",
+                    )
+                    .changed();
+                    if with_usage_tip(
+                        styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.explorer_context_menu,
+                            "Add 'Upload with RustyShare' & 'Edit with RustyShare' to Windows Explorer menu",
+                        ),
+                        "Windows Explorer right-click integration",
+                        "Registers per-user HKCU shell verbs so you can upload or edit any file from File Explorer.",
+                    )
+                    .changed()
+                    {
+                        match crate::ui::win32_window::set_explorer_context_menu(
+                            settings.explorer_context_menu,
+                        ) {
+                            Ok(()) => changed = true,
+                            Err(err) => {
+                                settings.explorer_context_menu = !settings.explorer_context_menu;
+                                event = Some(SettingsEvent::Status(format!(
+                                    "Explorer menu error: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    if styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.send_to_menu_enabled,
+                        "Add 'RustyShare' shortcut to Windows Send-To menu",
+                    )
+                    .changed()
+                    {
+                        match crate::ui::win32_window::set_sendto_menu(settings.send_to_menu_enabled) {
+                            Ok(()) => changed = true,
+                            Err(err) => {
+                                settings.send_to_menu_enabled = !settings.send_to_menu_enabled;
+                                event = Some(SettingsEvent::Status(format!(
+                                    "Send-To menu error: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.check_updates_on_startup,
+                            "Check GitHub Releases for updates automatically on startup",
+                        )
+                        .changed();
+                        if ui.button("Check Updates Now").clicked() {
+                            event = Some(SettingsEvent::CheckUpdates);
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Tray Left Click:");
+                        changed |= tray_click_combo(ui, "tray_left_combo", &mut settings.tray_left_click);
+                        ui.label("Middle:");
+                        changed |= tray_click_combo(ui, "tray_mid_combo", &mut settings.tray_middle_click);
+                        ui.label("Double:");
+                        changed |= tray_click_combo(ui, "tray_dbl_combo", &mut settings.tray_double_click);
+                    });
+
+                    ui.horizontal(|ui| {
+                        let mut portable = AppSettings::is_portable_mode();
+                        if with_usage_tip(
+                            styled_checkbox(ui, palette, &mut portable, "Portable Mode (store config beside .exe)"),
+                            "Portable Configuration Folder",
+                            "Creates portable.txt next to rustyshare.exe to store settings & history in RustyShare_Data.",
+                        )
+                        .changed()
+                        {
+                            match AppSettings::set_portable_mode(portable) {
+                                Ok(dir) => {
+                                    let _ = settings.save();
+                                    event = Some(SettingsEvent::Status(format!(
+                                        "Config directory: {}",
+                                        dir.display()
+                                    )));
+                                }
+                                Err(err) => {
+                                    event = Some(SettingsEvent::Status(err));
+                                }
+                            }
+                        }
+                        if ui.button("Export Settings...").clicked() {
+                            if let Some(dest) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .set_file_name("rustyshare_settings_backup.json")
+                                .save_file()
+                            {
+                                match settings.export_settings_bundle(&dest) {
+                                    Ok(()) => {
+                                        event = Some(SettingsEvent::Status(format!(
+                                            "Exported settings to {}",
+                                            dest.display()
+                                        )));
+                                    }
+                                    Err(err) => event = Some(SettingsEvent::Status(err)),
+                                }
+                            }
+                        }
+                        if ui.button("Import Settings...").clicked() {
+                            if let Some(src) = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .pick_file()
+                            {
+                                match AppSettings::import_settings_bundle(&src) {
+                                    Ok(loaded) => {
+                                        *settings = loaded;
+                                        changed = true;
+                                        event = Some(SettingsEvent::Status(
+                                            "Imported settings backup".to_string(),
+                                        ));
+                                    }
+                                    Err(err) => event = Some(SettingsEvent::Status(err)),
+                                }
+                            }
+                        }
+                    });
 
                     ui.add_space(10.0);
                     ui.separator();
@@ -389,10 +614,21 @@ impl SettingsViewState {
                             ui,
                             palette,
                             &mut settings.show_capture_toast,
-                            "Show bottom-right capture notification preview toast",
+                            "Show capture notification with screenshot (click to open RustyShare)",
                         ),
                         "Show corner preview popup",
-                        "Check to display a clickable 5s thumbnail preview popup with Edit/Pin/Copy buttons after captures.",
+                        "Check to display a clickable 5s screenshot preview notification; click it to open RustyShare or Edit/Pin/Copy.",
+                    )
+                    .changed();
+                    changed |= with_usage_tip(
+                        styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.show_main_window_after_capture,
+                            "Open RustyShare main window immediately after capture",
+                        ),
+                        "Auto-Open Dashboard After Capture",
+                        "When unchecked (default), captures show only the corner screenshot notification until you click it.",
                     )
                     .changed();
                     changed |= with_usage_tip(
@@ -406,18 +642,156 @@ impl SettingsViewState {
                         "Check to play brief notification tones when snapping screenshots or toggling recordings.",
                     )
                     .changed();
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.after_capture.show_action_menu,
+                        "Show 'After Capture' quick action menu popup",
+                    )
+                    .changed();
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.after_capture.perform_ocr,
+                        "Automatically run Windows OCR after every capture",
+                    )
+                    .changed();
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.after_capture.print_image,
+                        "Print screenshot automatically after capture",
+                    )
+                    .changed();
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.after_capture.save_thumbnail,
+                        "Also save a *_thumb.png thumbnail copy beside the screenshot",
+                    )
+                    .changed();
+                    ui.horizontal(|ui| {
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.after_capture.apply_watermark,
+                            "Stamp watermark:",
+                        )
+                        .changed();
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut settings.after_capture.watermark_text)
+                                    .desired_width(180.0),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Global Post-Capture CLI:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut settings.after_capture.global_external_cli)
+                                    .hint_text("Optional command (%file%, %dir%, %name%)")
+                                    .desired_width(300.0),
+                            )
+                            .changed();
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Custom Audio Feedback (.wav) & Scrolling Capture").strong().color(palette.text_primary));
+                    for (lbl, slot) in [
+                        ("Capture Sound (.wav):", &mut settings.custom_capture_sound_wav),
+                        ("Upload Done Sound (.wav):", &mut settings.custom_upload_sound_wav),
+                        ("Error Sound (.wav):", &mut settings.custom_error_sound_wav),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(lbl);
+                            let cur = slot
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "(Built-in Tone)".to_string());
+                            ui.label(RichText::new(cur).monospace().color(palette.text_secondary));
+                            if ui.small_button("Browse...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_file() {
+                                    *slot = Some(p);
+                                    changed = true;
+                                }
+                            }
+                            if slot.is_some() && ui.small_button("Reset").clicked() {
+                                *slot = None;
+                                changed = true;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Scroll Method:");
+                        for &m in ScrollMethodSetting::all() {
+                            if choice_btn(
+                                ui,
+                                palette,
+                                settings.scroll_method == m,
+                                m.label(),
+                                m.label(),
+                                "Choose how Scrolling Capture scrolls target windows.",
+                            ) {
+                                settings.scroll_method = m;
+                                changed = true;
+                            }
+                        }
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.scroll_horizontal,
+                            "Horizontal Scroll",
+                        )
+                        .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        let mut mf = settings.scroll_max_frames as u32;
+                        if ui.add(egui::Slider::new(&mut mf, 3..=100).text("Max Frames")).changed() {
+                            settings.scroll_max_frames = mf as usize;
+                            changed = true;
+                        }
+                        let mut dl = settings.scroll_delay_ms as u32;
+                        if ui.add(egui::Slider::new(&mut dl, 80..=1500).text("Delay ms")).changed() {
+                            settings.scroll_delay_ms = dl as u64;
+                            changed = true;
+                        }
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut settings.scroll_top_trim_px).range(0..=300).prefix("Top trim px: "))
+                            .changed();
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut settings.scroll_bottom_trim_px).range(0..=300).prefix("Bottom trim px: "))
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::DragValue::new(&mut settings.scroll_right_trim_px)
+                            .range(0..=300).prefix("Right trim px: "))
+                            .on_hover_text("Trim the right edge to remove a vertical scrollbar.").changed();
+                        changed |= ui.add(egui::DragValue::new(&mut settings.scroll_overlap_px)
+                            .range(0..=8192).prefix("Overlap px: "))
+                            .on_hover_text("Use 0 for automatic overlap, or set a fixed number of pixels between frames.").changed();
+                    });
 
                     if let Some(mode) = theme_changed {
                         event = Some(SettingsEvent::ThemeChanged(mode));
-                    } else if changed {
+                    } else if changed && event.is_none() {
                         event = Some(SettingsEvent::Saved);
+                    } else if changed {
+                        let _ = settings.save();
                     }
                 }
                 SettingsTab::ImageAndGif => {
                     let mut changed = false;
                     ui.label(RichText::new("Snapshot Image Format").strong().color(palette.text_primary));
                     let is_png = matches!(settings.image_format, ImageFormatSetting::Png);
-                    ui.horizontal(|ui| {
+                    let is_jpg = matches!(settings.image_format, ImageFormatSetting::Jpeg { .. });
+                    let is_webp = matches!(settings.image_format, ImageFormatSetting::WebP);
+                    let is_bmp = matches!(settings.image_format, ImageFormatSetting::Bmp);
+                    let is_tiff = matches!(settings.image_format, ImageFormatSetting::Tiff);
+                    let is_gif = matches!(settings.image_format, ImageFormatSetting::Gif);
+                    ui.horizontal_wrapped(|ui| {
                         if choice_btn(
                             ui,
                             palette,
@@ -433,13 +807,61 @@ impl SettingsViewState {
                         if choice_btn(
                             ui,
                             palette,
-                            !is_png,
+                            is_jpg,
                             "JPEG",
                             "Save compressed JPEG screenshots",
                             "Smaller files for photos and web sharing; quality configurable below.",
-                        ) && is_png
+                        ) && !is_jpg
                         {
                             settings.image_format = ImageFormatSetting::Jpeg { quality: 92 };
+                            changed = true;
+                        }
+                        if choice_btn(
+                            ui,
+                            palette,
+                            is_webp,
+                            "WebP",
+                            "Save modern WebP screenshots",
+                            "Compact web-friendly format with full alpha transparency.",
+                        ) && !is_webp
+                        {
+                            settings.image_format = ImageFormatSetting::WebP;
+                            changed = true;
+                        }
+                        if choice_btn(
+                            ui,
+                            palette,
+                            is_bmp,
+                            "BMP",
+                            "Save uncompressed BMP screenshots",
+                            "Legacy lossless bitmap format.",
+                        ) && !is_bmp
+                        {
+                            settings.image_format = ImageFormatSetting::Bmp;
+                            changed = true;
+                        }
+                        if choice_btn(
+                            ui,
+                            palette,
+                            is_tiff,
+                            "TIFF",
+                            "Save archival TIFF screenshots",
+                            "High-fidelity uncompressed/lossless archival format.",
+                        ) && !is_tiff
+                        {
+                            settings.image_format = ImageFormatSetting::Tiff;
+                            changed = true;
+                        }
+                        if choice_btn(
+                            ui,
+                            palette,
+                            is_gif,
+                            "GIF",
+                            "Save static GIF screenshots",
+                            "8-bit palette GIF image.",
+                        ) && !is_gif
+                        {
+                            settings.image_format = ImageFormatSetting::Gif;
                             changed = true;
                         }
                     });
@@ -451,6 +873,19 @@ impl SettingsViewState {
                         )
                         .changed();
                     }
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.optimize_png,
+                        "Optimize PNG compression (Best zlib + adaptive filtering)",
+                    )
+                    .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut settings.auto_jpeg_threshold_kb, 0..=4096)
+                                .text("Auto-switch PNG -> JPEG above KB (0 = disabled)"),
+                        )
+                        .changed();
 
                     ui.add_space(12.0);
                     ui.separator();
@@ -478,8 +913,10 @@ impl SettingsViewState {
                     )
                     .changed();
 
-                    if changed {
+                    if changed && event.is_none() {
                         event = Some(SettingsEvent::Saved);
+                    } else if changed {
+                        let _ = settings.save();
                     }
                 }
                 SettingsTab::VideoAndAudio => {
@@ -603,18 +1040,43 @@ impl SettingsViewState {
                         "Check to display pressed shortcuts (e.g. Ctrl+C) inside the recording HUD.",
                     )
                     .changed();
+                    changed |= styled_checkbox(
+                        ui,
+                        palette,
+                        &mut settings.video.use_hardware_encoder,
+                        "Enable GPU hardware video encoding (NVENC / QSV / AMF with automatic software fallback)",
+                    )
+                    .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Optional FFmpeg Path:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut settings.video.ffmpeg_custom_path)
+                                    .hint_text("e.g. C:\\ffmpeg\\bin\\ffmpeg.exe (blank uses PATH)")
+                                    .desired_width(260.0),
+                            )
+                            .changed();
+                        ui.label("Args:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut settings.video.ffmpeg_custom_args)
+                                    .hint_text("-preset fast -crf 22")
+                                    .desired_width(150.0),
+                            )
+                            .changed();
+                    });
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Container:");
-                        for c in [VideoContainer::Mp4, VideoContainer::Webm] {
+                        for c in [VideoContainer::Mp4, VideoContainer::Webm, VideoContainer::Mkv] {
                             if choice_btn(
                                 ui,
                                 palette,
                                 settings.video.container == c,
                                 c.label(),
                                 &format!("Record into {} container", c.label()),
-                                "Click to choose MP4 (broad compatibility) or WebM (web-optimized).",
+                                "Click to choose MP4, WebM, or Matroska MKV.",
                             ) {
                                 settings.video.container = c;
                                 if c == VideoContainer::Webm {
@@ -641,6 +1103,44 @@ impl SettingsViewState {
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.video.ffmpeg_use_for_recording,
+                            "Use FFmpeg Screen Recording Pipeline (x264/x265/NVENC/AMF/QSV/VP9/AV1)",
+                        )
+                        .changed();
+                        if settings.video.ffmpeg_use_for_recording || settings.video.container == VideoContainer::Mkv {
+                            egui::ComboBox::from_id_salt("ffmpeg_rec_codec")
+                                .selected_text(settings.video.ffmpeg_codec.label())
+                                .show_ui(ui, |ui| {
+                                    for &fc in FfmpegVideoCodec::all() {
+                                        if ui
+                                            .selectable_value(&mut settings.video.ffmpeg_codec, fc, fc.label())
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            changed |= ui
+                                .add(egui::Slider::new(&mut settings.video.ffmpeg_crf, 12..=40).text("CRF"))
+                                .changed();
+                            ui.label("Preset:");
+                            changed |= ui
+                                .add(egui::TextEdit::singleline(&mut settings.video.ffmpeg_preset).desired_width(80.0))
+                                .changed();
+                        }
+                    });
+                    if settings.video.ffmpeg_use_for_recording || settings.video.container == VideoContainer::Mkv {
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.video.ffmpeg_separate_audio_tracks,
+                            "Include separate desktop and microphone audio tracks",
+                        ).changed();
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Audio-Only Format:");
                         for fmt in [AudioOnlyFormat::Wav, AudioOnlyFormat::M4a] {
@@ -803,8 +1303,10 @@ impl SettingsViewState {
                     )
                     .changed();
 
-                    if changed {
+                    if changed && event.is_none() {
                         event = Some(SettingsEvent::Saved);
+                    } else if changed {
+                        let _ = settings.save();
                     }
                 }
                 SettingsTab::UploadersAndWatch => {
@@ -839,10 +1341,10 @@ impl SettingsViewState {
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label("Upload Destination:");
+                        ui.label("Image / Default Uploader:");
                         let up_resp = egui::ComboBox::from_id_salt("uploader_provider_combo")
                             .selected_text(settings.uploader.provider.label())
-                            .width(260.0)
+                            .width(240.0)
                             .show_ui(ui, |ui| {
                                 for &prov in UploaderProvider::all() {
                                     if ui
@@ -859,9 +1361,62 @@ impl SettingsViewState {
                             });
                         with_usage_tip(
                             up_resp.response,
-                            "Select cloud or custom upload provider",
-                            "Click to choose Imgur, S3/R2, FTP/SFTP, Dropbox, OneDrive, Google Drive, Gist, Pastebin, or Custom HTTP.",
+                            "Select default / image upload provider",
+                            "Handles image uploads and acts as fallback for text/files unless overridden below.",
                         );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Text Uploader Override:");
+                        changed |= optional_provider_combo(
+                            ui,
+                            "text_provider_combo",
+                            &mut settings.uploader.text_provider,
+                        );
+                        ui.label("File Uploader Override:");
+                        changed |= optional_provider_combo(
+                            ui,
+                            "file_provider_combo",
+                            &mut settings.uploader.file_provider,
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("After-Upload Copy Format:");
+                        for &fmt in UrlCopyFormat::all() {
+                            if choice_btn(
+                                ui,
+                                palette,
+                                settings.after_upload.copy_url_format == fmt,
+                                fmt.label(),
+                                "URL clipboard format",
+                                "Format applied when copying newly uploaded URLs.",
+                            ) {
+                                settings.after_upload.copy_url_format = fmt;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.after_upload.open_url_in_browser,
+                            "Open URL in browser after upload",
+                        )
+                        .changed();
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.after_upload.show_qr_after_upload,
+                            "Show QR code for uploaded URL",
+                        )
+                        .changed();
+                        changed |= styled_checkbox(
+                            ui,
+                            palette,
+                            &mut settings.after_upload.delete_local_after_upload,
+                            "Delete local file after upload",
+                        )
+                        .changed();
                     });
 
                     ui.add_space(6.0);
@@ -887,6 +1442,9 @@ impl SettingsViewState {
                                 "Imgur OAuth Bearer Token",
                                 "Optional OAuth access token to upload images into your personal Imgur account.",
                             );
+                            if ui.button("Sign In with Imgur OAuth (Browser)...").clicked() {
+                                event = Some(SettingsEvent::StartOAuth(OAuthProvider::Imgur));
+                            }
                         }
                         UploaderProvider::S3Compatible => {
                             changed |= text_row(
@@ -1017,6 +1575,9 @@ impl SettingsViewState {
                                 "Dropbox folder path",
                                 "Enter destination path such as /RustyShare inside Dropbox.",
                             );
+                            if ui.button("Sign In with Dropbox OAuth (Browser)...").clicked() {
+                                event = Some(SettingsEvent::StartOAuth(OAuthProvider::Dropbox));
+                            }
                         }
                         UploaderProvider::OneDrive => {
                             changed |= secret_row(
@@ -1033,6 +1594,9 @@ impl SettingsViewState {
                                 "OneDrive target folder path",
                                 "Enter destination folder relative to your OneDrive root.",
                             );
+                            if ui.button("Sign In with OneDrive OAuth (Browser)...").clicked() {
+                                event = Some(SettingsEvent::StartOAuth(OAuthProvider::OneDrive));
+                            }
                         }
                         UploaderProvider::GoogleDrive => {
                             changed |= secret_row(
@@ -1049,6 +1613,9 @@ impl SettingsViewState {
                                 "Google Drive folder ID",
                                 "Optional parent folder ID from the Drive URL (leave blank for Drive root).",
                             );
+                            if ui.button("Sign In with Google Drive OAuth (Browser)...").clicked() {
+                                event = Some(SettingsEvent::StartOAuth(OAuthProvider::GoogleDrive));
+                            }
                         }
                         UploaderProvider::GitHubGist => {
                             changed |= secret_row(
@@ -1085,6 +1652,89 @@ impl SettingsViewState {
                                 "Paste expiration code",
                                 "Enter N (Never), 10M, 1H, 1D, 1W, 2W, or 1M.",
                             );
+                        }
+                        UploaderProvider::DiscordWebhook => {
+                            changed |= secret_row(
+                                ui,
+                                "Discord Webhook URL:",
+                                &mut settings.uploader.discord_webhook_url,
+                                "Discord channel webhook URL",
+                                "Paste your https://discord.com/api/webhooks/... URL to post captures and get CDN links.",
+                            );
+                        }
+                        UploaderProvider::SxcuCustom => {
+                            ui.horizontal(|ui| {
+                                if ui.button("Import .sxcu File...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("ShareX Custom Uploader", &["sxcu", "json"])
+                                        .pick_file()
+                                    {
+                                        if let Ok(raw) = std::fs::read_to_string(&p) {
+                                            match parse_sxcu_json(&raw) {
+                                                Ok(sxcu) => {
+                                                    settings.uploader.active_sxcu_name = sxcu.name.clone();
+                                                    settings.uploader.sxcu_profiles.retain(|x| x.name != sxcu.name);
+                                                    settings.uploader.sxcu_profiles.push(sxcu);
+                                                    changed = true;
+                                                    event = Some(SettingsEvent::Status("Imported .sxcu uploader".to_string()));
+                                                }
+                                                Err(err) => {
+                                                    event = Some(SettingsEvent::Status(err));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(cur) = settings
+                                    .uploader
+                                    .sxcu_profiles
+                                    .iter()
+                                    .find(|p| p.name == settings.uploader.active_sxcu_name)
+                                    .or_else(|| settings.uploader.sxcu_profiles.first())
+                                {
+                                    if ui.button("Export Active .sxcu...").clicked() {
+                                        if let Some(dest) = rfd::FileDialog::new()
+                                            .add_filter("ShareX Custom Uploader", &["sxcu"])
+                                            .set_file_name(format!("{}.sxcu", cur.name))
+                                            .save_file()
+                                        {
+                                            if let Ok(json) = serialize_sxcu_json(cur) {
+                                                let _ = std::fs::write(&dest, json.as_bytes());
+                                                event = Some(SettingsEvent::Status(format!(
+                                                    "Exported {}",
+                                                    dest.display()
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if settings.uploader.sxcu_profiles.is_empty() {
+                                ui.label(
+                                    RichText::new("No .sxcu profiles imported yet. Import any ShareX .sxcu file above.")
+                                        .color(palette.text_secondary),
+                                );
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label("Active Profile:");
+                                    egui::ComboBox::from_id_salt("sxcu_active_combo")
+                                        .selected_text(&settings.uploader.active_sxcu_name)
+                                        .show_ui(ui, |ui| {
+                                            for p in &settings.uploader.sxcu_profiles {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut settings.uploader.active_sxcu_name,
+                                                        p.name.clone(),
+                                                        format!("{} ({})", p.name, p.request_url),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            }
                         }
                         UploaderProvider::CustomHttp => {
                             changed |= text_row(
@@ -1161,6 +1811,35 @@ impl SettingsViewState {
                                 "Useful when your API returns only a relative filename or ID.",
                             );
                         }
+                        UploaderProvider::BackblazeB2 => {
+                            changed |= text_row(ui, "Key ID:", &mut settings.uploader.b2_key_id, "Backblaze B2 Key ID", "Paste your Backblaze Application Key ID.");
+                            changed |= secret_row(ui, "Application Key:", &mut settings.uploader.b2_app_key, "Backblaze B2 Application Key", "Paste your Backblaze secret Application Key.");
+                            changed |= text_row(ui, "Bucket ID:", &mut settings.uploader.b2_bucket_id, "Backblaze B2 Bucket ID", "Paste the 24-character Bucket ID.");
+                            changed |= text_row(ui, "Bucket Name:", &mut settings.uploader.b2_bucket_name, "Backblaze B2 Bucket Name", "Bucket name used in friendly download URLs.");
+                        }
+                        UploaderProvider::AzureBlob => {
+                            changed |= secret_row(
+                                ui,
+                                "Container SAS URL:",
+                                &mut settings.uploader.azure_sas_url,
+                                "Azure Blob Container SAS URL",
+                                "Paste https://<account>.blob.core.windows.net/<container>?sv=... SAS URL.",
+                            );
+                        }
+                        UploaderProvider::Chevereto => {
+                            changed |= text_row(ui, "Site Base URL:", &mut settings.uploader.chevereto_url, "Chevereto server URL", "e.g. https://img.example.com");
+                            changed |= secret_row(ui, "API Key:", &mut settings.uploader.chevereto_api_key, "Chevereto API v1 Key", "Paste your Chevereto X-API-Key.");
+                        }
+                        UploaderProvider::SmtpEmail => {
+                            changed |= text_row(ui, "SMTP Host:", &mut settings.uploader.smtp_host, "SMTP hostname", "e.g. smtp.gmail.com");
+                            ui.horizontal(|ui| {
+                                ui.label("Port:");
+                                changed |= ui.add(egui::DragValue::new(&mut settings.uploader.smtp_port).range(1..=65535)).changed();
+                            });
+                            changed |= text_row(ui, "Username / From:", &mut settings.uploader.smtp_user, "SMTP login email", "Sender email address.");
+                            changed |= secret_row(ui, "Password / App Password:", &mut settings.uploader.smtp_pass, "SMTP password", "Account or app-specific password.");
+                            changed |= text_row(ui, "Recipient Email (To):", &mut settings.uploader.smtp_to, "Destination email address", "Recipient email address for captured files.");
+                        }
                     }
 
                     ui.add_space(10.0);
@@ -1211,6 +1890,34 @@ impl SettingsViewState {
                             "JSON key path for short link",
                             "Leave blank for plain-text response or specify key path (e.g. result.short).",
                         );
+                    } else if matches!(
+                        settings.url_shortener.provider,
+                        UrlShortenerProvider::Bitly
+                            | UrlShortenerProvider::Kutt
+                            | UrlShortenerProvider::Shlink
+                            | UrlShortenerProvider::Yourls
+                    ) {
+                        changed |= secret_row(
+                            ui,
+                            "Shortener API Key / Signature:",
+                            &mut settings.shortener_api_key,
+                            "Shortener API token",
+                            "Bitly Bearer token, Kutt/Shlink X-API-Key, or YOURLS signature.",
+                        );
+                        if matches!(
+                            settings.url_shortener.provider,
+                            UrlShortenerProvider::Kutt
+                                | UrlShortenerProvider::Shlink
+                                | UrlShortenerProvider::Yourls
+                        ) {
+                            changed |= text_row(
+                                ui,
+                                "Shortener Endpoint URL:",
+                                &mut settings.shortener_endpoint_url,
+                                "Self-hosted API base URL",
+                                "Base URL for Kutt, Shlink, or YOURLS yourls-api.php endpoint.",
+                            );
+                        }
                     }
 
                     ui.add_space(10.0);
@@ -1270,6 +1977,31 @@ impl SettingsViewState {
                                 "Check to place the uploaded URL onto your clipboard automatically.",
                             )
                             .changed();
+                            changed |= styled_checkbox(
+                                ui,
+                                palette,
+                                &mut rule.delete_after_upload,
+                                "Delete src",
+                            )
+                            .changed();
+                            ui.label("Filter:");
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.filter_glob)
+                                        .hint_text("*.png;*.jpg")
+                                        .desired_width(90.0),
+                                )
+                                .changed();
+                            if ui.small_button("Move To...").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    rule.move_to_folder = Some(dir);
+                                    changed = true;
+                                }
+                            }
+                            if rule.move_to_folder.is_some() && ui.small_button("Clr Move").clicked() {
+                                rule.move_to_folder = None;
+                                changed = true;
+                            }
                             if with_usage_tip(
                                 ui.small_button("Remove"),
                                 "Remove watch folder rule",
@@ -1286,8 +2018,10 @@ impl SettingsViewState {
                         changed = true;
                     }
 
-                    if changed {
+                    if changed && event.is_none() {
                         event = Some(SettingsEvent::Saved);
+                    } else if changed {
+                        let _ = settings.save();
                     }
                 }
                 SettingsTab::McpControl => {
@@ -1519,4 +2253,41 @@ fn resolve_mcp_exe_path() -> String {
         return sibling.to_string_lossy().to_string();
     }
     "rustyshare-mcp.exe".to_string()
+}
+
+fn tray_click_combo(ui: &mut Ui, id: &str, val: &mut TrayClickAction) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(val.label())
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            for &act in TrayClickAction::all() {
+                if ui.selectable_value(val, act, act.label()).changed() {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+fn optional_provider_combo(ui: &mut Ui, id: &str, val: &mut Option<UploaderProvider>) -> bool {
+    let mut changed = false;
+    let cur = match val {
+        None => "Same as Default".to_string(),
+        Some(p) => p.label().to_string(),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(cur)
+        .width(180.0)
+        .show_ui(ui, |ui| {
+            if ui.selectable_value(val, None, "Same as Default").changed() {
+                changed = true;
+            }
+            for &p in UploaderProvider::all() {
+                if ui.selectable_value(val, Some(p), p.label()).changed() {
+                    changed = true;
+                }
+            }
+        });
+    changed
 }

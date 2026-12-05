@@ -2,7 +2,9 @@ use crate::audio::{
     ensure_com_initialized, AudioCaptureMixer, AudioControlCmd, AUDIO_BITS_PER_SAMPLE,
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, CHUNK_SAMPLES_20MS,
 };
-use crate::capture::{generate_thumbnail, get_cursor_screen_pos, CaptureRect, GdiRegionCapturer};
+use crate::capture::{
+    generate_thumbnail, get_cursor_screen_pos, CaptureRect, ScreenRegionCapturer,
+};
 use crate::config::{AppSettings, VideoCodec, VideoContainer, VideoSettings};
 use crate::recording::overlays::{
     paint_webcam_pip_on_bgra_bottom_up, InputOverlayTracker, LiveDrawingStroke,
@@ -11,7 +13,11 @@ use crate::recording::webcam::WebcamCapturer;
 use crate::recording::{CompletedRecording, RecordingMode, RecordingState};
 use crossbeam_channel::Receiver;
 use image::{ImageBuffer, Rgba};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -82,6 +88,32 @@ impl Mp4SinkWriter {
         container: VideoContainer,
         codec: VideoCodec,
     ) -> Result<Self, String> {
+        Self::create_with_options(
+            output_path,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            with_audio,
+            container,
+            codec,
+            false,
+        )
+    }
+
+    /// Creates a sink writer with optional hardware MFT acceleration and automatic software fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_options(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        with_audio: bool,
+        container: VideoContainer,
+        codec: VideoCodec,
+        use_hardware_encoder: bool,
+    ) -> Result<Self, String> {
         ensure_com_initialized()?;
         let even_w = (width.max(2) / 2) * 2;
         let even_h = (height.max(2) / 2) * 2;
@@ -93,17 +125,55 @@ impl Mp4SinkWriter {
                 .map_err(|err| format!("MFStartup failed: {err}"))?;
         }
 
-        let init_result = unsafe {
-            Self::init_writer(
-                output_path,
-                even_w,
-                even_h,
-                clamped_fps,
-                bitrate_bps,
-                with_audio,
-                container,
-                codec,
-            )
+        let init_result = if use_hardware_encoder {
+            match unsafe {
+                Self::init_writer(
+                    output_path,
+                    even_w,
+                    even_h,
+                    clamped_fps,
+                    bitrate_bps,
+                    with_audio,
+                    container,
+                    codec,
+                    true,
+                )
+            } {
+                Ok(res) => {
+                    log::info!("Media Foundation hardware encoder enabled for {}", codec.label());
+                    Ok(res)
+                }
+                Err(hw_err) => {
+                    log::info!("Hardware encoder unavailable ({hw_err}); falling back to software MFT");
+                    unsafe {
+                        Self::init_writer(
+                            output_path,
+                            even_w,
+                            even_h,
+                            clamped_fps,
+                            bitrate_bps,
+                            with_audio,
+                            container,
+                            codec,
+                            false,
+                        )
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                Self::init_writer(
+                    output_path,
+                    even_w,
+                    even_h,
+                    clamped_fps,
+                    bitrate_bps,
+                    with_audio,
+                    container,
+                    codec,
+                    false,
+                )
+            }
         };
         match init_result {
             Ok((writer, video_stream_index, audio_stream_index)) => Ok(Self {
@@ -132,6 +202,7 @@ impl Mp4SinkWriter {
         with_audio: bool,
         container: VideoContainer,
         codec: VideoCodec,
+        enable_hw: bool,
     ) -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
         if let Some(parent) = output_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -140,8 +211,10 @@ impl Mp4SinkWriter {
         MFCreateAttributes(&mut attrs, 2)
             .map_err(|err| format!("MFCreateAttributes failed: {err}"))?;
         let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
-        // Disable hardware MFT transforms so software H.264/AAC encoders work reliably across GPUs and VMs.
-        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0);
+        let _ = attrs.SetUINT32(
+            &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            if enable_hw { 1 } else { 0 },
+        );
         if container == VideoContainer::Mp4 {
             let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
         }
@@ -386,12 +459,13 @@ unsafe fn write_sample_bytes(
         .map_err(|err| format!("IMFSinkWriter::WriteSample(stream={stream_index}) failed: {err}"))
 }
 
-/// Spawns a background MP4 screen+audio recording loop controlled by `state`.
+/// Spawns a background video+audio recording loop controlled by `state`.
 pub fn run_video_recording_thread(
     rect: CaptureRect,
     output_path: PathBuf,
     thumbnail_path: PathBuf,
     video_settings: VideoSettings,
+    use_dxgi_capture: bool,
     max_duration_secs: Option<f64>,
     state: Arc<VideoThreadState>,
 ) -> thread::JoinHandle<Result<CompletedRecording, String>> {
@@ -403,6 +477,7 @@ pub fn run_video_recording_thread(
                 output_path,
                 thumbnail_path,
                 video_settings,
+                use_dxgi_capture,
                 max_duration_secs,
                 state,
             )
@@ -436,11 +511,20 @@ fn record_video_loop(
     output_path: PathBuf,
     thumbnail_path: PathBuf,
     video_settings: VideoSettings,
+    use_dxgi_capture: bool,
     max_duration_secs: Option<f64>,
     state: Arc<VideoThreadState>,
 ) -> Result<CompletedRecording, String> {
     let even_rect = rect.clamp_to_even();
-    let mut capturer = GdiRegionCapturer::new(even_rect)?;
+    let ffmpeg_exe = if video_settings.ffmpeg_use_for_recording
+        || video_settings.container == VideoContainer::Mkv
+    {
+        Some(resolve_ffmpeg_exe(&video_settings.ffmpeg_custom_path)
+            .ok_or_else(|| "FFmpeg executable not found. Set its path in Recording settings or install it on PATH.".to_string())?)
+    } else {
+        None
+    };
+    let mut capturer = ScreenRegionCapturer::new(even_rect, use_dxgi_capture)?;
     let mut input_tracker = InputOverlayTracker::new();
     let webcam_capturer = if video_settings.webcam_pip_enabled {
         match WebcamCapturer::start(video_settings.webcam_device_index) {
@@ -482,22 +566,30 @@ fn record_video_loop(
         audio_mixer.has_desktop(),
         audio_mixer.has_microphone()
     );
-    let writer = Mp4SinkWriter::create_with_codec(
-        &output_path,
-        even_rect.width,
-        even_rect.height,
-        fps,
-        video_settings.bitrate_kbps,
-        with_audio,
-        video_settings.container,
-        video_settings.codec,
-    )?;
+    let mut writer = if let Some(exe) = ffmpeg_exe {
+        VideoWriter::Ffmpeg(FfmpegWriter::new(exe, &output_path, even_rect, &video_settings)?)
+    } else {
+        VideoWriter::Native(Mp4SinkWriter::create_with_options(
+            &output_path,
+            even_rect.width,
+            even_rect.height,
+            fps,
+            video_settings.bitrate_kbps,
+            with_audio,
+            video_settings.container,
+            video_settings.codec,
+            video_settings.use_hardware_encoder,
+        )?)
+    };
 
     let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
     let frame_duration_hns = HNS_PER_SEC / (fps as i64);
     let audio_chunk_duration_hns = HNS_PER_SEC / 50; // 20ms
     let audio_chunk_interval = Duration::from_millis(20);
     let mut audio_buf = vec![0i16; CHUNK_SAMPLES_20MS];
+    let mut source_audio = (matches!(writer, VideoWriter::Ffmpeg(_))
+        && video_settings.ffmpeg_separate_audio_tracks)
+        .then(|| (vec![0i16; CHUNK_SAMPLES_20MS], vec![0i16; CHUNK_SAMPLES_20MS]));
 
     let mut active_elapsed = Duration::ZERO;
     let mut last_tick = Instant::now();
@@ -560,14 +652,16 @@ fn record_video_loop(
 
         let mut chunks_this_tick = 0u32;
         while next_audio_at <= active_elapsed && chunks_this_tick < 4 {
-            audio_mixer.read_mixed_chunk(&mut audio_buf);
+            audio_mixer.read_recording_chunk(&mut audio_buf, source_audio.as_mut().map(|(d, m)| (d.as_mut_slice(), m.as_mut_slice())));
             let ts_hns = (next_audio_at.as_nanos() / 100) as i64;
-            writer.write_audio_pcm(&audio_buf, ts_hns, audio_chunk_duration_hns)?;
+            writer.write_audio_pcm(&audio_buf, source_audio.as_ref().map(|(d, m)| (d.as_slice(), m.as_slice())), ts_hns, audio_chunk_duration_hns)?;
             audio_chunks_written += 1;
             next_audio_at += audio_chunk_interval;
             chunks_this_tick += 1;
         }
-        if next_audio_at + audio_chunk_interval * 4 < active_elapsed {
+        if matches!(writer, VideoWriter::Native(_))
+            && next_audio_at + audio_chunk_interval * 4 < active_elapsed
+        {
             next_audio_at = active_elapsed;
         }
 
@@ -613,7 +707,7 @@ fn record_video_loop(
                 first_frame_bgra = Some(last_bgra.clone());
             }
             next_video_at += frame_interval;
-            if next_video_at + frame_interval < active_elapsed {
+            if matches!(writer, VideoWriter::Native(_)) && next_video_at + frame_interval < active_elapsed {
                 next_video_at = active_elapsed;
             }
         }
@@ -637,8 +731,12 @@ fn record_video_loop(
     }
     while audio_chunks_written < 4 {
         audio_buf.fill(0);
+        if let Some((desktop, mic)) = &mut source_audio {
+            desktop.fill(0);
+            mic.fill(0);
+        }
         let ts_hns = (audio_chunks_written as i64) * audio_chunk_duration_hns;
-        writer.write_audio_pcm(&audio_buf, ts_hns, audio_chunk_duration_hns)?;
+        writer.write_audio_pcm(&audio_buf, source_audio.as_ref().map(|(d, m)| (d.as_slice(), m.as_slice())), ts_hns, audio_chunk_duration_hns)?;
         audio_chunks_written += 1;
     }
 
@@ -650,7 +748,7 @@ fn record_video_loop(
     );
     drop(webcam_capturer);
     audio_mixer.stop();
-    writer.finalize()?;
+    writer.finalize(&output_path)?;
 
     let thumb_saved = first_frame_bgra
         .and_then(|bgra| {
@@ -781,7 +879,306 @@ pub fn build_video_thread_state(
     })
 }
 
+/// Resolves the configured FFmpeg binary path or checks `ffmpeg` on PATH.
+pub fn resolve_ffmpeg_exe(custom_path: &str) -> Option<String> {
+    let trimmed = custom_path.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.is_file() {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Some("ffmpeg".to_string());
+    }
+    None
+}
+
+/// Builds FFmpeg CLI arguments for gdigrab desktop recording (`x264`/`x265`/`nvenc`/`amf`/`qsv`/`vp9`/`av1`).
+pub fn build_ffmpeg_record_args(
+    rect: CaptureRect,
+    output_path: &Path,
+    settings: &VideoSettings,
+) -> Vec<String> {
+    let even = rect.clamp_to_even();
+    let fps = settings.fps.clamp(5, 60);
+    let mut args = vec![
+        "-y".to_string(),
+        "-f".to_string(),
+        "gdigrab".to_string(),
+        "-framerate".to_string(),
+        fps.to_string(),
+        "-draw_mouse".to_string(),
+        if settings.show_cursor { "1" } else { "0" }.to_string(),
+        "-offset_x".to_string(),
+        even.x.to_string(),
+        "-offset_y".to_string(),
+        even.y.to_string(),
+        "-video_size".to_string(),
+        format!("{}x{}", even.width, even.height),
+        "-i".to_string(),
+        "desktop".to_string(),
+    ];
+    args.extend(ffmpeg_video_output_args(settings));
+    args.extend(settings.ffmpeg_custom_args.split_whitespace().map(str::to_string));
+    args.push(output_path.to_string_lossy().to_string());
+    args
+}
+
+fn ffmpeg_video_output_args(settings: &VideoSettings) -> Vec<String> {
+    use crate::config::FfmpegVideoCodec::*;
+    let codec = settings.ffmpeg_codec;
+    let mut args = vec![
+        "-c:v".to_string(),
+        codec.ffmpeg_name().to_string(),
+    ];
+    let preset = settings.ffmpeg_preset.trim();
+    if !preset.is_empty() && matches!(codec, Libx264 | Libx265) {
+        args.push("-preset".to_string());
+        args.push(preset.to_string());
+    }
+    if matches!(codec, Libx264 | Libx265 | Vp9 | Av1) {
+        args.push("-crf".to_string());
+        let max_crf = if matches!(codec, Vp9 | Av1) { 63 } else { 51 };
+        args.push(settings.ffmpeg_crf.min(max_crf).to_string());
+        if matches!(codec, Vp9 | Av1) {
+            args.extend(["-b:v".to_string(), "0".to_string()]);
+        }
+    } else {
+        args.push("-b:v".to_string());
+        args.push(format!("{}k", settings.bitrate_kbps.clamp(300, 50_000)));
+    }
+    args.push("-pix_fmt".to_string());
+    args.push("yuv420p".to_string());
+    args
+}
+
+enum VideoWriter {
+    Native(Mp4SinkWriter),
+    Ffmpeg(FfmpegWriter),
+}
+
+impl VideoWriter {
+    fn write_video_frame(&mut self, bgra: &[u8], timestamp: i64, duration: i64) -> Result<(), String> {
+        match self {
+            Self::Native(writer) => writer.write_video_frame(bgra, timestamp, duration),
+            Self::Ffmpeg(writer) => writer.write_frame(bgra),
+        }
+    }
+
+    fn write_audio_pcm(&mut self, samples: &[i16], sources: Option<(&[i16], &[i16])>, timestamp: i64, duration: i64) -> Result<(), String> {
+        match self {
+            Self::Native(writer) => writer.write_audio_pcm(samples, timestamp, duration),
+            Self::Ffmpeg(writer) => writer.write_audio(samples, sources),
+        }
+    }
+
+    fn finalize(self, output: &Path) -> Result<(), String> {
+        match self {
+            Self::Native(writer) => writer.finalize(),
+            Self::Ffmpeg(writer) => writer.finalize(output),
+        }
+    }
+}
+
+struct FfmpegWriter {
+    exe: String,
+    directory: PathBuf,
+    container: VideoContainer,
+    encoder: Option<Child>,
+    input: Option<ChildStdin>,
+    audio: Vec<BufWriter<File>>,
+}
+
+const FFMPEG_AUDIO_TRACKS: [&str; 3] = ["Mixed", "Desktop", "Microphone"];
+
+impl FfmpegWriter {
+    fn new(exe: String, output: &Path, rect: CaptureRect, settings: &VideoSettings) -> Result<Self, String> {
+        use crate::config::FfmpegVideoCodec::{Av1, Vp9};
+        if settings.container == VideoContainer::Webm && !matches!(settings.ffmpeg_codec, Av1 | Vp9) {
+            return Err("WebM recording requires the VP9 or AV1 FFmpeg encoder".to_string());
+        }
+        let directory = output.with_file_name(format!(".rustyshare-recording-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).map_err(|err| format!("Failed to create FFmpeg workspace: {err}"))?;
+        let mut writer = Self {
+            exe,
+            directory,
+            container: settings.container,
+            encoder: None,
+            input: None,
+            audio: Vec::new(),
+        };
+        let tracks = if settings.ffmpeg_separate_audio_tracks { 3 } else { 1 };
+        for name in &FFMPEG_AUDIO_TRACKS[..tracks] {
+            let track = File::create(writer.directory.join(format!("{name}.pcm")))
+                .map_err(|err| format!("Failed to open FFmpeg audio track: {err}"))?;
+            writer.audio.push(BufWriter::new(track));
+        }
+        let mut command = writer.command()?;
+        command.args(["-f", "rawvideo", "-pixel_format", "bgra", "-video_size"])
+            .arg(format!("{}x{}", rect.width, rect.height))
+            .arg("-framerate").arg(settings.fps.clamp(5, 60).to_string())
+            .args(["-i", "pipe:0", "-vf", "vflip", "-an"])
+            .args(ffmpeg_video_output_args(settings));
+        if !settings.ffmpeg_custom_args.trim().is_empty() {
+            command.raw_arg(settings.ffmpeg_custom_args.trim());
+        }
+        let mut child = command.arg(writer.directory.join("video.mkv"))
+            .stdin(Stdio::piped())
+            .spawn().map_err(|err| format!("Failed to start FFmpeg: {err}"))?;
+        writer.input = child.stdin.take();
+        writer.encoder = Some(child);
+        Ok(writer)
+    }
+
+    fn command(&self) -> Result<Command, String> {
+        let log = File::create(self.directory.join("ffmpeg.log"))
+            .map_err(|err| format!("Failed to open FFmpeg log: {err}"))?;
+        let mut command = Command::new(&self.exe);
+        command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log)
+            .creation_flags(0x08000000);
+        Ok(command)
+    }
+
+    fn write_frame(&mut self, bgra: &[u8]) -> Result<(), String> {
+        self.input.as_mut().expect("FFmpeg input is open").write_all(bgra)
+            .map_err(|err| self.error(&format!("FFmpeg stopped accepting frames: {err}")))
+    }
+
+    fn write_audio(&mut self, samples: &[i16], sources: Option<(&[i16], &[i16])>) -> Result<(), String> {
+        let (desktop, mic) = sources.unwrap_or((&[], &[]));
+        for (track, samples) in self.audio.iter_mut().zip([samples, desktop, mic]) {
+            // Windows i16 samples already have the little-endian layout FFmpeg expects.
+            let bytes = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), std::mem::size_of_val(samples)) };
+            track.write_all(bytes).map_err(|err| format!("Failed to save recording audio: {err}"))?;
+        }
+        Ok(())
+    }
+
+    fn finalize(mut self, output: &Path) -> Result<(), String> {
+        self.input.take();
+        let tracks = &FFMPEG_AUDIO_TRACKS[..self.audio.len()];
+        for mut track in self.audio.drain(..) {
+            track.flush().map_err(|err| format!("Failed to finalize recording audio: {err}"))?;
+        }
+        self.wait_for_encoder()?;
+        let final_file = self.directory.join(format!("final.{}", self.container.extension()));
+        let mut command = self.command()?;
+        command.arg("-i").arg(self.directory.join("video.mkv"));
+        for name in tracks {
+            command.args(["-f", "s16le", "-ar"]).arg(AUDIO_SAMPLE_RATE.to_string())
+                .arg("-ac").arg(AUDIO_CHANNELS.to_string())
+                .arg("-i").arg(self.directory.join(format!("{name}.pcm")));
+        }
+        command.args(["-map", "0:v:0", "-c:v", "copy", "-c:a",
+                if self.container == VideoContainer::Webm { "libopus" } else { "aac" },
+                "-af", "apad", "-shortest"]);
+        for (i, name) in tracks.iter().enumerate() {
+            command.arg("-map").arg(format!("{}:a:0", i + 1))
+                .arg(format!("-metadata:s:a:{i}")).arg(format!("title={name}"))
+                .arg(format!("-disposition:a:{i}")).arg(if i == 0 { "default" } else { "0" });
+        }
+        self.encoder = Some(command.arg(&final_file).spawn()
+            .map_err(|err| format!("Failed to start FFmpeg audio mux: {err}"))?);
+        self.wait_for_encoder()?;
+        if !fs::metadata(&final_file).is_ok_and(|file| file.len() > 0) {
+            return Err("FFmpeg produced no recording data".to_string());
+        }
+        if output.exists() {
+            return Err(format!("Recording destination already exists: {}", output.display()));
+        }
+        fs::rename(final_file, output).map_err(|err| format!("Failed to publish recording: {err}"))
+    }
+
+    fn wait_for_encoder(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let status = self.encoder.as_mut().expect("FFmpeg process is running").try_wait()
+                .map_err(|err| format!("Failed to wait for FFmpeg: {err}"))?;
+            if let Some(status) = status {
+                self.encoder.take();
+                return if status.success() { Ok(()) } else { Err(self.error(&format!("FFmpeg failed ({status})"))) };
+            }
+            if Instant::now() >= deadline {
+                return Err(self.error("FFmpeg timed out while finalizing the recording"));
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn error(&self, message: &str) -> String {
+        let log = fs::read_to_string(self.directory.join("ffmpeg.log")).unwrap_or_default();
+        let last_line = log.lines().rev().find(|line| !line.trim().is_empty());
+        last_line.map_or_else(|| message.to_string(), |line| format!("{message}: {line}"))
+    }
+}
+
+impl Drop for FfmpegWriter {
+    fn drop(&mut self) {
+        self.input.take();
+        self.audio.clear();
+        if let Some(mut child) = self.encoder.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
 /// Validates that `AppSettings` output path can be generated for `"mp4"`.
 pub fn allocate_mp4_output_path(settings: &AppSettings) -> Result<PathBuf, String> {
     settings.generate_output_path("mp4")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires FFmpeg and ffprobe on PATH or RUSTYSHARE_TEST_FFMPEG"]
+    fn ffmpeg_writer_finalizes_video_and_separate_audio_tracks() {
+        let configured = std::env::var("RUSTYSHARE_TEST_FFMPEG").unwrap_or_default();
+        let exe = resolve_ffmpeg_exe(&configured).expect("FFmpeg executable");
+        let probe = Path::new(&exe).with_file_name("ffprobe.exe");
+        let output = std::env::temp_dir().join(format!("rustyshare-test-{}.mkv", uuid::Uuid::new_v4()));
+        let rect = CaptureRect::new(0, 0, 32, 32);
+        let settings = VideoSettings {
+            container: VideoContainer::Mkv,
+            ffmpeg_separate_audio_tracks: true,
+            ffmpeg_custom_args: "-metadata title=\"RustyShare test recording\"".to_string(),
+            ..VideoSettings::default()
+        };
+        let mut writer = FfmpegWriter::new(exe, &output, rect, &settings).expect("start FFmpeg");
+        let frame = vec![127; 32 * 32 * 4];
+        let audio = vec![0; CHUNK_SAMPLES_20MS];
+        for _ in 0..6 {
+            writer.write_frame(&frame).expect("write video frame");
+            writer.write_audio(&audio, Some((&audio, &audio))).expect("write audio tracks");
+        }
+        writer.finalize(&output).expect("finalize recording");
+        let metadata = Command::new(probe)
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&output)
+            .output().expect("run ffprobe");
+        let _ = fs::remove_file(output);
+        assert!(metadata.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&metadata.stdout).expect("ffprobe JSON");
+        let streams = json["streams"].as_array().expect("recording streams");
+        assert_eq!(streams.len(), 4);
+        assert_eq!(streams[0]["codec_type"], "video");
+        for (stream, title) in streams[1..].iter().zip(FFMPEG_AUDIO_TRACKS) {
+            assert_eq!(stream["codec_type"], "audio");
+            assert_eq!(stream["tags"]["title"], title);
+        }
+    }
 }

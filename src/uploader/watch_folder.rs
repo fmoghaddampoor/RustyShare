@@ -13,6 +13,12 @@ pub struct WatchFolderRule {
     pub apply_effects: bool,
     pub auto_upload: bool,
     pub copy_url: bool,
+    #[serde(default)]
+    pub filter_glob: String,
+    #[serde(default)]
+    pub move_to_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub delete_after_upload: bool,
 }
 
 impl Default for WatchFolderRule {
@@ -24,6 +30,9 @@ impl Default for WatchFolderRule {
             apply_effects: false,
             auto_upload: true,
             copy_url: true,
+            filter_glob: String::new(),
+            move_to_folder: None,
+            delete_after_upload: false,
         }
     }
 }
@@ -36,6 +45,8 @@ pub struct WatchFolderHit {
     pub apply_effects: bool,
     pub auto_upload: bool,
     pub copy_url: bool,
+    pub move_to_folder: Option<PathBuf>,
+    pub delete_after_upload: bool,
 }
 
 /// Non-blocking directory watcher that emits dropped media files once their byte size stabilizes.
@@ -77,6 +88,12 @@ impl WatchFolderTracker {
                 if !path.is_file() || !is_supported_watch_extension(&path) {
                     continue;
                 }
+                if !rule.filter_glob.trim().is_empty() {
+                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !matches_glob_patterns(fname, &rule.filter_glob) {
+                        continue;
+                    }
+                }
                 if first_scan {
                     self.seen_files.insert(path);
                     continue;
@@ -101,6 +118,8 @@ impl WatchFolderTracker {
                             apply_effects: rule.apply_effects,
                             auto_upload: rule.auto_upload,
                             copy_url: rule.copy_url,
+                            move_to_folder: rule.move_to_folder.clone(),
+                            delete_after_upload: rule.delete_after_upload,
                         });
                     }
                     _ => {
@@ -111,6 +130,53 @@ impl WatchFolderTracker {
         }
         hits
     }
+}
+
+/// Returns true when `file_name` matches any `;`/`,` separated wildcard pattern (`*`, `?`).
+/// Empty `patterns` always matches.
+pub fn matches_glob_patterns(file_name: &str, patterns: &str) -> bool {
+    let trimmed = patterns.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let name_lower = file_name.to_ascii_lowercase();
+    for raw in trimmed.split(|c| c == ';' || c == ',') {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if wildcard_match(&pat, &name_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut match_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            match_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            match_t += 1;
+            ti = match_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn is_supported_watch_extension(path: &Path) -> bool {

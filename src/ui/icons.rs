@@ -681,6 +681,25 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: AnnotationTool, colo
             ];
             painter.add(egui::Shape::convex_polygon(head, color, Stroke::NONE));
         }
+        AnnotationTool::CurvedArrow => {
+            let pts = vec![
+                Pos2::new(c.x - r * 0.75, c.y + r * 0.65),
+                Pos2::new(c.x - r * 0.2, c.y - r * 0.55),
+                Pos2::new(c.x + r * 0.7, c.y - r * 0.45),
+            ];
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
+            let tip = Pos2::new(c.x + r * 0.75, c.y - r * 0.42);
+            painter.circle_filled(tip, 2.4, color);
+        }
+        AnnotationTool::Sticker => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+                let rad = if i % 2 == 0 { r * 0.85 } else { r * 0.4 };
+                pts.push(Pos2::new(c.x + ang.cos() * rad, c.y + ang.sin() * rad));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
         AnnotationTool::Freehand => {
             let pts = vec![
                 Pos2::new(c.x - r * 0.8, c.y + r * 0.4),

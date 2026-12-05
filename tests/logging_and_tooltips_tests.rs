@@ -3,7 +3,9 @@ use image::{Rgba, RgbaImage};
 use rustyshare::config::ThemeMode;
 use rustyshare::history::{HistoryEntry, MediaKind};
 use rustyshare::logging::{current_crash_breadcrumb, set_crash_breadcrumb};
-use rustyshare::ui::capture_toast::CaptureToastManager;
+use rustyshare::ui::capture_toast::{
+    CaptureToastEvent, CaptureToastManager, NOTIFICATION_WINDOW_HEIGHT, NOTIFICATION_WINDOW_WIDTH,
+};
 use rustyshare::ui::theme::{apply_theme, with_usage_tip};
 use std::path::PathBuf;
 
@@ -64,4 +66,69 @@ fn capture_toast_renders_in_app_without_secondary_viewport() {
     });
     assert!(triggered.is_none());
     assert!(manager.is_active());
+}
+
+#[test]
+fn capture_toast_window_click_emits_open_app_event() {
+    let ctx = egui::Context::default();
+    let palette = apply_theme(&ctx, ThemeMode::Dark);
+    let mut manager = CaptureToastManager::new();
+    let img = RgbaImage::from_pixel(320, 180, Rgba([40, 110, 220, 255]));
+    let entry = HistoryEntry::new(
+        PathBuf::from(r"C:\Temp\sample_toast_click.png"),
+        None,
+        MediaKind::Image,
+        320,
+        180,
+        None,
+    );
+    manager.show_capture(entry.clone(), &img);
+
+    let window_rect = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::Vec2::new(NOTIFICATION_WINDOW_WIDTH, NOTIFICATION_WINDOW_HEIGHT),
+    );
+    let thumb_click_pos = egui::pos2(60.0, 60.0);
+
+    // Frame 1: lay out toast card rectangles
+    let mut initial_input = RawInput::default();
+    initial_input.screen_rect = Some(window_rect);
+    let _ = ctx.run(initial_input, |ctx| {
+        let _ = manager.render_window(ctx, &palette);
+    });
+
+    // Frame 2: press left mouse button on the screenshot thumbnail
+    let mut press_input = RawInput::default();
+    press_input.screen_rect = Some(window_rect);
+    press_input.events.push(egui::Event::PointerMoved(thumb_click_pos));
+    press_input.events.push(egui::Event::PointerButton {
+        pos: thumb_click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(press_input, |ctx| {
+        let _ = manager.render_window(ctx, &palette);
+    });
+
+    // Frame 3: release left mouse button on the screenshot thumbnail
+    let mut release_input = RawInput::default();
+    release_input.screen_rect = Some(window_rect);
+    release_input.events.push(egui::Event::PointerMoved(thumb_click_pos));
+    release_input.events.push(egui::Event::PointerButton {
+        pos: thumb_click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut triggered = None;
+    let _ = ctx.run(release_input, |ctx| {
+        triggered = manager.render_window(ctx, &palette);
+    });
+
+    assert!(
+        matches!(triggered, Some(CaptureToastEvent::OpenApp(ref e)) if e.id == entry.id),
+        "Expected clicking capture notification thumbnail to emit OpenApp, got {triggered:?}"
+    );
+    assert!(!manager.is_active());
 }

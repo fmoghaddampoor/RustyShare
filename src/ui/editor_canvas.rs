@@ -2,8 +2,9 @@ use crate::capture::{read_image_from_clipboard, CaptureRect};
 use crate::config::ThemeMode;
 use crate::editor::model::AnnotationHandle;
 use crate::editor::{
-    blur_region_patch, magnify_circle_patch, pixelate_region_patch, Annotation, AnnotationStyle,
-    AnnotationTool, EditorDocument,
+    blur_region_patch, enumerate_windows_fonts, format_step_value, magnify_circle_patch,
+    pixelate_region_patch, Annotation, AnnotationStyle, AnnotationTool, CutoutStyle,
+    EditorDocument, FontFamilyChoice, StepStyle, StickerKind,
 };
 use crate::ui::icons::{icon_text_chevron_button, paint_tool_icon, SidebarIcon};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
@@ -24,6 +25,7 @@ pub enum EditorAction {
     CopyToClipboard,
     Pin,
     Ocr,
+    Print,
     Cancel,
 }
 
@@ -46,6 +48,7 @@ pub struct AnnotationEditorState {
     crop_selection: Option<CaptureRect>,
     pending_text: Option<PendingTextBox>,
     pub show_canvas_ops: bool,
+    pub show_history_panel: bool,
     resize_w_buf: String,
     resize_h_buf: String,
     watermark_text: String,
@@ -102,6 +105,7 @@ impl AnnotationEditorState {
             crop_selection: None,
             pending_text: None,
             show_canvas_ops: false,
+            show_history_panel: false,
             resize_w_buf: rw,
             resize_h_buf: rh,
             watermark_text: "RustyShare".to_string(),
@@ -176,6 +180,7 @@ impl AnnotationEditorState {
                     (egui::Key::E, AnnotationTool::Ellipse),
                     (egui::Key::L, AnnotationTool::Line),
                     (egui::Key::A, AnnotationTool::Arrow),
+                    (egui::Key::Q, AnnotationTool::CurvedArrow),
                     (egui::Key::P, AnnotationTool::Freehand),
                     (egui::Key::H, AnnotationTool::Highlighter),
                     (egui::Key::T, AnnotationTool::Text),
@@ -185,6 +190,7 @@ impl AnnotationEditorState {
                     (egui::Key::M, AnnotationTool::Magnifier),
                     (egui::Key::K, AnnotationTool::SmartEraser),
                     (egui::Key::N, AnnotationTool::StepBadge),
+                    (egui::Key::J, AnnotationTool::Sticker),
                     (egui::Key::C, AnnotationTool::Crop),
                 ];
                 for (key, tool) in mappings {
@@ -350,6 +356,17 @@ impl AnnotationEditorState {
             ToolbarCommand::Copy => out_action = EditorAction::CopyToClipboard,
             ToolbarCommand::Pin => out_action = EditorAction::Pin,
             ToolbarCommand::Ocr => out_action = EditorAction::Ocr,
+            ToolbarCommand::Print => out_action = EditorAction::Print,
+            ToolbarCommand::ImportSticker => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sticker Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                    .pick_file()
+                {
+                    if let Ok(img) = image::open(&path) {
+                        self.insert_overlay_image(img.to_rgba8());
+                    }
+                }
+            }
             ToolbarCommand::Cancel => out_action = EditorAction::Cancel,
         }
 
@@ -525,8 +542,59 @@ impl AnnotationEditorState {
                     {
                         self.show_canvas_ops = !self.show_canvas_ops;
                     }
+                    let hist_label = format!("History ({})", self.document.undo_history_summary().len());
+                    if with_usage_tip(
+                        ui.selectable_label(self.show_history_panel, hist_label),
+                        "Undo History Panel",
+                        "Inspect recorded editor undo checkpoints and revert step by step.",
+                    )
+                    .clicked()
+                    {
+                        self.show_history_panel = !self.show_history_panel;
+                    }
                 });
             });
+
+        if self.show_history_panel {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0_f32, palette.card_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Undo / Redo History:").strong().color(palette.text_primary));
+                        if ui.add_enabled(self.document.can_undo(), egui::Button::new("Undo")).clicked() && self.document.undo() {
+                            self.refresh_texture(ctx);
+                        }
+                        if ui.add_enabled(self.document.can_redo(), egui::Button::new("Redo")).clicked() && self.document.redo() {
+                            self.refresh_texture(ctx);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} undo · {} redo",
+                                self.document.undo_history_summary().len(),
+                                self.document.redo_count()
+                            ))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                        );
+                    });
+                    egui::ScrollArea::horizontal().max_height(28.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for item in self.document.undo_history_summary().iter().rev().take(8) {
+                                ui.label(
+                                    RichText::new(item)
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.separator();
+                            }
+                        });
+                    });
+                });
+        }
 
         // Optional Canvas Transformations bar
         if self.show_canvas_ops {
@@ -657,6 +725,34 @@ impl AnnotationEditorState {
                             );
                             self.refresh_texture(ctx);
                         }
+                        ui.separator();
+                        if with_usage_tip(
+                            ui.button("Auto-Crop"),
+                            "Trim Uniform Outer Borders",
+                            "Automatically crops uniform solid margins around the screenshot.",
+                        )
+                        .clicked()
+                        {
+                            self.document.auto_crop(12);
+                            self.refresh_texture(ctx);
+                        }
+                        if with_usage_tip(
+                            ui.button("Expand +24px"),
+                            "Expand Canvas Non-Destructively",
+                            "Adds 24px canvas padding on all sides while shifting annotations cleanly.",
+                        )
+                        .clicked()
+                        {
+                            self.document.expand_canvas(
+                                24,
+                                if palette.mode == ThemeMode::Dark {
+                                    [24, 26, 34, 255]
+                                } else {
+                                    [244, 246, 250, 255]
+                                },
+                            );
+                            self.refresh_texture(ctx);
+                        }
                     });
                 });
         }
@@ -676,9 +772,21 @@ impl AnnotationEditorState {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new("Selected:").strong().color(palette.accent));
+                            if ui.small_button("Front").clicked() {
+                                self.document.bring_selected_to_front();
+                            }
+                            if ui.small_button("Back").clicked() {
+                                self.document.send_selected_to_back();
+                            }
                             let mut ann_clone = self.document.annotations[sel_idx].clone();
                             match &mut ann_clone {
                                 Annotation::Text {
+                                    text,
+                                    color,
+                                    font_size,
+                                    ..
+                                }
+                                | Annotation::StyledText {
                                     text,
                                     color,
                                     font_size,
@@ -813,6 +921,11 @@ impl AnnotationEditorState {
                                     stroke_width,
                                     ..
                                 }
+                                | Annotation::CurvedArrow {
+                                    color,
+                                    stroke_width,
+                                    ..
+                                }
                                 | Annotation::Freehand {
                                     color,
                                     stroke_width,
@@ -936,6 +1049,40 @@ impl AnnotationEditorState {
                                     }
                                     ui.label(format!("#{number}"));
                                 }
+                                Annotation::StepLabel {
+                                    fill_color,
+                                    radius,
+                                    label,
+                                    ..
+                                } => {
+                                    if ui.color_edit_button_srgba_unmultiplied(fill_color).changed() {
+                                        mutated = true;
+                                    }
+                                    if ui
+                                        .add(egui::Slider::new(radius, 10.0..=40.0).text("Size").max_decimals(0))
+                                        .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    ui.label(label.as_str());
+                                }
+                                Annotation::Sticker {
+                                    size,
+                                    color,
+                                    kind,
+                                    ..
+                                } => {
+                                    if ui.color_edit_button_srgba_unmultiplied(color).changed() {
+                                        mutated = true;
+                                    }
+                                    if ui
+                                        .add(egui::Slider::new(size, 20.0..=120.0).text("Size").max_decimals(0))
+                                        .changed()
+                                    {
+                                        mutated = true;
+                                    }
+                                    ui.label(kind.label());
+                                }
                                 Annotation::SmartEraser { fill_color, .. } => {
                                     ui.label("Fill:");
                                     if with_usage_tip(
@@ -1029,13 +1176,18 @@ impl AnnotationEditorState {
                         font_size: self.style.font_size,
                     }
                 } else {
-                    Annotation::Text {
+                    Annotation::StyledText {
                         x: pending.x,
                         y: pending.y,
                         text: pending.text,
-                        color: self.style.stroke_color,
+                        color: self.style.effective_stroke_color(),
                         font_size: self.style.font_size,
                         background_color: self.style.fill_color,
+                        font_family: self.style.font_family,
+                        bold: self.style.bold,
+                        italic: self.style.italic,
+                        drop_shadow: self.style.drop_shadow,
+                        custom_font_name: self.style.custom_font_name.clone(),
                     }
                 };
                 self.document.push_annotation(ann);
@@ -1207,13 +1359,39 @@ impl AnnotationEditorState {
                     }
                     AnnotationTool::StepBadge => {
                         let num = self.document.next_step_number;
-                        self.document.push_annotation(Annotation::StepBadge {
+                        let col = self.style.effective_stroke_color();
+                        let rad = (self.style.stroke_width * 2.5).max(14.0);
+                        match self.style.step_style {
+                            StepStyle::Numbers => {
+                                self.document.push_annotation(Annotation::StepBadge {
+                                    x: p[0],
+                                    y: p[1],
+                                    number: num,
+                                    radius: rad,
+                                    fill_color: col,
+                                    text_color: [255, 255, 255, 255],
+                                });
+                            }
+                            _ => {
+                                let label = format_step_value(num, self.style.step_style);
+                                self.document.push_annotation(Annotation::StepLabel {
+                                    x: p[0],
+                                    y: p[1],
+                                    label,
+                                    radius: rad,
+                                    fill_color: col,
+                                    text_color: [255, 255, 255, 255],
+                                });
+                            }
+                        }
+                    }
+                    AnnotationTool::Sticker => {
+                        self.document.push_annotation(Annotation::Sticker {
                             x: p[0],
                             y: p[1],
-                            number: num,
-                            radius: (self.style.stroke_width * 2.5).max(14.0),
-                            fill_color: self.style.stroke_color,
-                            text_color: [255, 255, 255, 255],
+                            size: (self.style.stroke_width * 4.5).clamp(28.0, 96.0),
+                            kind: self.style.sticker_kind,
+                            color: self.style.effective_stroke_color(),
                         });
                     }
                     AnnotationTool::Text => {
@@ -1359,7 +1537,12 @@ impl AnnotationEditorState {
                         } else {
                             (s[0].round() as i32, c[0].round() as i32)
                         };
-                        self.document.apply_cutout(is_horizontal, start_v, end_v);
+                        self.document.apply_cutout_styled(
+                            is_horizontal,
+                            start_v,
+                            end_v,
+                            self.style.cutout_style,
+                        );
                         self.refresh_texture(&resp.ctx);
                     }
                 }
@@ -1396,7 +1579,9 @@ impl AnnotationEditorState {
 
 fn editor_handle_cursor(handle: AnnotationHandle) -> egui::CursorIcon {
     match handle {
-        AnnotationHandle::Start | AnnotationHandle::End => egui::CursorIcon::Crosshair,
+        AnnotationHandle::Start | AnnotationHandle::ControlPoint | AnnotationHandle::End => {
+            egui::CursorIcon::Crosshair
+        }
         AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => egui::CursorIcon::ResizeNwSe,
         AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => egui::CursorIcon::ResizeNeSw,
     }
@@ -1416,6 +1601,8 @@ pub enum ToolbarCommand {
     Copy,
     Pin,
     Ocr,
+    Print,
+    ImportSticker,
     Cancel,
 }
 
@@ -1553,6 +1740,22 @@ pub fn render_editor_save_bar(
                 cmd = ToolbarCommand::Ocr;
             }
 
+            if show_save_as {
+                let print_btn = egui::Button::new("Print")
+                    .stroke(Stroke::new(1.0_f32, palette.card_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(48.0, 30.0));
+                if with_usage_tip(
+                    ui.add(print_btn),
+                    "Print Annotated Image",
+                    "Sends the flattened image to your Windows printer.",
+                )
+                .clicked()
+                {
+                    cmd = ToolbarCommand::Print;
+                }
+            }
+
             let cancel_btn = egui::Button::new("Cancel")
                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
@@ -1596,12 +1799,14 @@ pub fn render_editor_tools_bar(
                         AnnotationTool::Ellipse,
                         AnnotationTool::Line,
                         AnnotationTool::Arrow,
+                        AnnotationTool::CurvedArrow,
                     ],
                     &[AnnotationTool::Freehand, AnnotationTool::Highlighter],
                     &[
                         AnnotationTool::Text,
                         AnnotationTool::SpeechBalloon,
                         AnnotationTool::StepBadge,
+                        AnnotationTool::Sticker,
                     ],
                     &[
                         AnnotationTool::Blur,
@@ -1804,7 +2009,79 @@ pub fn render_editor_tools_bar(
                         "Annotation Font Size",
                         "Sets default pixel font size for new Text and Speech Balloon labels.",
                     );
+                    egui::ComboBox::from_id_salt("editor_font_family")
+                        .selected_text(style.font_family.label())
+                        .width(86.0)
+                        .show_ui(ui, |ui| {
+                            for &fam in FontFamilyChoice::all() {
+                                if ui.selectable_value(&mut style.font_family, fam, fam.label()).clicked() {
+                                    style.custom_font_name = None;
+                                }
+                            }
+                        });
+                    let win_fonts = enumerate_windows_fonts();
+                    if !win_fonts.is_empty() {
+                        let sel_font = style
+                            .custom_font_name
+                            .as_deref()
+                            .unwrap_or("System TTF...");
+                        egui::ComboBox::from_id_salt("editor_win_font_family")
+                            .selected_text(sel_font)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(style.custom_font_name.is_none(), "Use Preset Font").clicked() {
+                                    style.custom_font_name = None;
+                                }
+                                for (name, _) in win_fonts {
+                                    let active = style.custom_font_name.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(active, name).clicked() {
+                                        style.custom_font_name = Some(name.clone());
+                                    }
+                                }
+                            });
+                    }
+                    styled_checkbox(ui, palette, &mut style.bold, "B");
+                    styled_checkbox(ui, palette, &mut style.italic, "I");
+                    styled_checkbox(ui, palette, &mut style.drop_shadow, "Shadow");
                 }
+                if *active_tool == AnnotationTool::StepBadge {
+                    ui.separator();
+                    for st in [StepStyle::Numbers, StepStyle::UpperLetters, StepStyle::LowerLetters] {
+                        ui.selectable_value(&mut style.step_style, st, st.label());
+                    }
+                }
+                if *active_tool == AnnotationTool::Sticker {
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("editor_sticker_kind")
+                        .selected_text(style.sticker_kind.label())
+                        .width(84.0)
+                        .show_ui(ui, |ui| {
+                            for &sk in StickerKind::all() {
+                                ui.selectable_value(&mut style.sticker_kind, sk, sk.label());
+                            }
+                        });
+                    if with_usage_tip(
+                        ui.button("Import Sticker..."),
+                        "Insert Custom PNG Sticker",
+                        "Pick a local PNG/GIF/WebP sticker image and stamp it onto the canvas.",
+                    )
+                    .clicked()
+                    {
+                        cmd = ToolbarCommand::ImportSticker;
+                    }
+                }
+                if *active_tool == AnnotationTool::CutOut {
+                    ui.separator();
+                    for cs in [CutoutStyle::Dashed, CutoutStyle::Zigzag, CutoutStyle::Wave] {
+                        ui.selectable_value(&mut style.cutout_style, cs, cs.label());
+                    }
+                }
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut style.opacity, 30..=255)
+                        .text("Alpha")
+                        .max_decimals(0),
+                );
                 if *active_tool == AnnotationTool::Blur {
                     ui.separator();
                     with_usage_tip(
@@ -1861,6 +2138,14 @@ fn tool_usage_tip(tool: AnnotationTool) -> (&'static str, &'static str) {
         AnnotationTool::Arrow => (
             "Directional Arrow (A)",
             "Drag from tail to head to point toward important screen details.",
+        ),
+        AnnotationTool::CurvedArrow => (
+            "Curved Bezier Arrow (Q)",
+            "Drag to place a curved callout arrow; drag the middle control handle to bend it.",
+        ),
+        AnnotationTool::Sticker => (
+            "Vector Sticker Stamp (J)",
+            "Click to stamp Check, Cross, Star, Warning, Info, Cursor, Heart, or Pin badges.",
         ),
         AnnotationTool::Freehand => (
             "Freehand Pen (P)",
@@ -1968,9 +2253,29 @@ pub fn build_in_progress_annotation(
             y1: s[1],
             x2: c[0],
             y2: c[1],
-            color: style.stroke_color,
+            color: style.effective_stroke_color(),
             stroke_width: style.stroke_width,
         }),
+        AnnotationTool::CurvedArrow => {
+            let mx = (s[0] + c[0]) * 0.5;
+            let my = (s[1] + c[1]) * 0.5;
+            let dx = c[0] - s[0];
+            let dy = c[1] - s[1];
+            let bend = (dx.hypot(dy) * 0.25).max(24.0);
+            let len = dx.hypot(dy).max(1.0);
+            let nx = -dy / len;
+            let ny = dx / len;
+            Some(Annotation::CurvedArrow {
+                x1: s[0],
+                y1: s[1],
+                cx: mx + nx * bend,
+                cy: my + ny * bend,
+                x2: c[0],
+                y2: c[1],
+                color: style.effective_stroke_color(),
+                stroke_width: style.stroke_width,
+            })
+        }
         AnnotationTool::Freehand => Some(Annotation::Freehand {
             points: freehand.to_vec(),
             color: style.stroke_color,
@@ -2064,6 +2369,14 @@ pub fn paint_annotations_preview_with_effects<F>(
         if selected_index == Some(idx) {
             let accent = Color32::from_rgb(56, 189, 248);
             match ann {
+                Annotation::CurvedArrow {
+                    x1, y1, cx, cy, x2, y2, ..
+                } => {
+                    for pt in [to_screen(*x1, *y1), to_screen(*cx, *cy), to_screen(*x2, *y2)] {
+                        painter.circle_filled(pt, 4.5, Color32::WHITE);
+                        painter.circle_stroke(pt, 4.5, Stroke::new(1.5_f32, accent));
+                    }
+                }
                 Annotation::Line { x1, y1, x2, y2, .. }
                 | Annotation::Arrow { x1, y1, x2, y2, .. } => {
                     for pt in [to_screen(*x1, *y1), to_screen(*x2, *y2)] {
@@ -2254,6 +2567,49 @@ fn paint_single_annotation<F>(
             paint_arrow(Vec2::new(1.5, 2.0), Color32::from_rgba_unmultiplied(0, 0, 0, 80));
             paint_arrow(Vec2::ZERO, col);
         }
+        Annotation::CurvedArrow {
+            x1,
+            y1,
+            cx,
+            cy,
+            x2,
+            y2,
+            color,
+            stroke_width,
+        } => {
+            let sw = (*stroke_width * zoom).max(1.5);
+            let col = to_color32(*color);
+            let mut pts = Vec::with_capacity(21);
+            for i in 0..=20 {
+                let t = i as f32 / 20.0;
+                let inv = 1.0 - t;
+                let ix = inv * inv * *x1 + 2.0 * inv * t * *cx + t * t * *x2;
+                let iy = inv * inv * *y1 + 2.0 * inv * t * *cy + t * t * *y2;
+                pts.push(to_screen(ix, iy));
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(sw, col)));
+            let tip = to_screen(*x2, *y2);
+            let ctrl = to_screen(*cx, *cy);
+            let dx = tip.x - ctrl.x;
+            let dy = tip.y - ctrl.y;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let hl = (sw * 4.2).max(12.0).min(len * 0.65);
+            let hw = hl * 0.42;
+            let base = Pos2::new(tip.x - ux * hl, tip.y - uy * hl);
+            let px = -uy;
+            let py = ux;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    Pos2::new(base.x + px * hw, base.y + py * hw),
+                    Pos2::new(base.x - px * hw, base.y - py * hw),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
         Annotation::Freehand {
             points,
             color,
@@ -2289,6 +2645,15 @@ fn paint_single_annotation<F>(
             color,
             font_size,
             background_color,
+        }
+        | Annotation::StyledText {
+            x,
+            y,
+            text,
+            color,
+            font_size,
+            background_color,
+            ..
         } => {
             let pos = to_screen(*x, *y);
             let fsize = (*font_size * zoom).max(8.0);
@@ -2365,6 +2730,55 @@ fn paint_single_annotation<F>(
                 number.to_string(),
                 FontId::proportional(r * 1.15),
                 to_color32(*text_color),
+            );
+        }
+        Annotation::StepLabel {
+            x,
+            y,
+            label,
+            radius,
+            fill_color,
+            text_color,
+        } => {
+            let center = to_screen(*x, *y);
+            let r = (*radius * zoom).max(8.0);
+            painter.circle_filled(center, r, to_color32(*fill_color));
+            painter.circle_stroke(center, r, Stroke::new(2.0_f32, Color32::WHITE));
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(r * 1.15),
+                to_color32(*text_color),
+            );
+        }
+        Annotation::Sticker {
+            x,
+            y,
+            size,
+            kind,
+            color,
+        } => {
+            let center = to_screen(*x, *y);
+            let r = (*size * 0.48 * zoom).max(8.0);
+            painter.circle_filled(center, r, to_color32(*color));
+            painter.circle_stroke(center, r, Stroke::new(2.0_f32, Color32::WHITE));
+            let glyph = match kind {
+                StickerKind::Check => "✓",
+                StickerKind::Cross => "×",
+                StickerKind::Star => "★",
+                StickerKind::Warning => "!",
+                StickerKind::Info => "i",
+                StickerKind::Cursor => "➤",
+                StickerKind::Heart => "♥",
+                StickerKind::Pin => "P",
+            };
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::proportional(r * 1.1),
+                Color32::WHITE,
             );
         }
         Annotation::Blur {

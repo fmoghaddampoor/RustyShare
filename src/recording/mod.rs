@@ -13,8 +13,14 @@ use crate::recording::gif_recorder::run_gif_recording_thread;
 pub use crate::recording::overlays::{
     paint_webcam_pip_on_bgra_bottom_up, InputOverlayTracker, LiveDrawingStroke,
 };
-pub use crate::recording::postprocess::{convert_mp4_to_gif, trim_mp4_clip, PostProcessResult};
-use crate::recording::video_mp4::{build_video_thread_state, run_video_recording_thread};
+pub use crate::recording::postprocess::{
+    convert_mp4_to_gif, convert_video_file, edit_video_advanced, generate_video_contact_sheet,
+    trim_mp4_clip, PostProcessResult,
+};
+pub use crate::recording::video_mp4::{
+    build_ffmpeg_record_args, build_video_thread_state, resolve_ffmpeg_exe,
+    run_video_recording_thread,
+};
 pub use crate::recording::webcam::{list_webcam_devices, WebcamCapturer, WebcamDeviceInfo};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
@@ -259,6 +265,7 @@ impl RecordingManager {
             output_path.clone(),
             thumbnail_path,
             settings.video.clone(),
+            settings.use_dxgi_capture,
             max_duration_secs,
             thread_state,
         );

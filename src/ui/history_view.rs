@@ -1,5 +1,6 @@
 use crate::config::ThemeMode;
 use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
+use crate::tools::ReverseSearchEngine;
 use crate::ui::icons::{icon_square_button, icon_text_chevron_button, SidebarIcon};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -34,6 +35,17 @@ pub enum HistoryGridEvent {
     DragOutFile(PathBuf),
     UploadEntry(String),
     CopyUploadedUrl(String),
+    CopyFormattedUrl { id: String, format: crate::config::UrlCopyFormat },
+    OpenUploadedUrl(String),
+    DeleteRemoteUrl(String),
+    ReverseImageSearch {
+        id: String,
+        engine: ReverseSearchEngine,
+    },
+    ExportHistoryCsv,
+    ExportHistoryHtml,
+    ExportHistoryJson,
+    ImportHistoryJson,
     DeleteItem { id: String, delete_file: bool },
     BatchDelete(Vec<String>),
     BatchCombine { ids: Vec<String>, vertical: bool },
@@ -302,6 +314,41 @@ impl HistoryGridState {
                 });
             },
         );
+
+        ui.add_space(4.0);
+        let stats = history.compute_stats();
+        let total_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Stats: {} items ({} img, {} gif, {} vid, {} aud) · {} uploaded · {} fav · {:.1} MB",
+                    stats.total_items,
+                    stats.images,
+                    stats.gifs,
+                    stats.videos,
+                    stats.audio,
+                    stats.uploaded,
+                    stats.favorites,
+                    total_mb
+                ))
+                .size(11.5)
+                .color(palette.text_secondary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Import JSON").clicked() {
+                    event = Some(HistoryGridEvent::ImportHistoryJson);
+                }
+                if ui.small_button("Export JSON").clicked() {
+                    event = Some(HistoryGridEvent::ExportHistoryJson);
+                }
+                if ui.small_button("Export HTML").clicked() {
+                    event = Some(HistoryGridEvent::ExportHistoryHtml);
+                }
+                if ui.small_button("Export CSV").clicked() {
+                    event = Some(HistoryGridEvent::ExportHistoryCsv);
+                }
+            });
+        });
 
         // Batch actions & Tag editor strips
         if !self.selected_ids.is_empty() {
@@ -1205,16 +1252,64 @@ fn render_card(
                     event = Some(HistoryGridEvent::UploadEntry(entry.id.clone()));
                     ui.close_menu();
                 }
-                if entry.uploaded_url.is_some()
-                    && with_usage_tip(
+                if entry.uploaded_url.is_some() {
+                    if with_usage_tip(
                         ui.button("Copy Uploaded URL"),
                         "Copy public link",
                         "Click to copy the previously uploaded URL to your clipboard.",
                     )
                     .clicked()
-                {
-                    event = Some(HistoryGridEvent::CopyUploadedUrl(entry.id.clone()));
-                    ui.close_menu();
+                    {
+                        event = Some(HistoryGridEvent::CopyUploadedUrl(entry.id.clone()));
+                        ui.close_menu();
+                    }
+                    if with_usage_tip(
+                        ui.button("Copy Markdown (![alt](url))"),
+                        "Copy Markdown image link",
+                        "Click to copy formatted Markdown embed link.",
+                    )
+                    .clicked()
+                    {
+                        event = Some(HistoryGridEvent::CopyFormattedUrl {
+                            id: entry.id.clone(),
+                            format: crate::config::UrlCopyFormat::Markdown,
+                        });
+                        ui.close_menu();
+                    }
+                    if with_usage_tip(
+                        ui.button("Open URL in Browser"),
+                        "Open uploaded URL",
+                        "Click to open the hosted URL in your default browser.",
+                    )
+                    .clicked()
+                    {
+                        event = Some(HistoryGridEvent::OpenUploadedUrl(entry.id.clone()));
+                        ui.close_menu();
+                    }
+                    if entry.deletion_url.is_some()
+                        && with_usage_tip(
+                            ui.button("Delete Remote Upload"),
+                            "Delete from remote host",
+                            "Requests remote deletion using the host's deletion URL.",
+                        )
+                        .clicked()
+                    {
+                        event = Some(HistoryGridEvent::DeleteRemoteUrl(entry.id.clone()));
+                        ui.close_menu();
+                    }
+                }
+                if entry.media_kind == MediaKind::Image {
+                    ui.menu_button("Reverse Image Search", |ui| {
+                        for &eng in ReverseSearchEngine::all() {
+                            if ui.button(eng.label()).clicked() {
+                                event = Some(HistoryGridEvent::ReverseImageSearch {
+                                    id: entry.id.clone(),
+                                    engine: eng,
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
                 if with_usage_tip(
                     ui.button("Open Containing Folder"),

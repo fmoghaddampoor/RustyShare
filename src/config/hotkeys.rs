@@ -186,6 +186,116 @@ impl HotkeyBinding {
     }
 }
 
+/// Actions available to unlimited user-created `CustomWorkflow` profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowActionKind {
+    #[default]
+    CaptureRegion,
+    CaptureRegionLight,
+    RepeatLastRegion,
+    CaptureFullscreen,
+    CaptureMonitor,
+    CaptureActiveWindow,
+    ScrollingCapture,
+    ScreenRuler,
+    ScanQrRegion,
+    OcrRegion,
+    ColorPicker,
+    PinRegion,
+    RecordVideoRegion,
+    RecordVideoFullscreen,
+    RecordGifRegion,
+    RecordAudio,
+    StopRecording,
+    TogglePauseRecording,
+    ToggleAutoCapture,
+    UploadClipboard,
+    UploadFile,
+    OpenLastInEditor,
+}
+
+impl WorkflowActionKind {
+    /// Returns all workflow actions in UI order.
+    pub fn all() -> &'static [WorkflowActionKind] {
+        &[
+            WorkflowActionKind::CaptureRegion,
+            WorkflowActionKind::CaptureRegionLight,
+            WorkflowActionKind::RepeatLastRegion,
+            WorkflowActionKind::CaptureFullscreen,
+            WorkflowActionKind::CaptureMonitor,
+            WorkflowActionKind::CaptureActiveWindow,
+            WorkflowActionKind::ScrollingCapture,
+            WorkflowActionKind::ScreenRuler,
+            WorkflowActionKind::ScanQrRegion,
+            WorkflowActionKind::OcrRegion,
+            WorkflowActionKind::ColorPicker,
+            WorkflowActionKind::PinRegion,
+            WorkflowActionKind::RecordVideoRegion,
+            WorkflowActionKind::RecordVideoFullscreen,
+            WorkflowActionKind::RecordGifRegion,
+            WorkflowActionKind::RecordAudio,
+            WorkflowActionKind::StopRecording,
+            WorkflowActionKind::TogglePauseRecording,
+            WorkflowActionKind::ToggleAutoCapture,
+            WorkflowActionKind::UploadClipboard,
+            WorkflowActionKind::UploadFile,
+            WorkflowActionKind::OpenLastInEditor,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkflowActionKind::CaptureRegion => "Capture Region (Annotate)",
+            WorkflowActionKind::CaptureRegionLight => "Capture Region (Light / Instant)",
+            WorkflowActionKind::RepeatLastRegion => "Repeat Last Region",
+            WorkflowActionKind::CaptureFullscreen => "Capture Fullscreen",
+            WorkflowActionKind::CaptureMonitor => "Capture Target Monitor",
+            WorkflowActionKind::CaptureActiveWindow => "Capture Active Window",
+            WorkflowActionKind::ScrollingCapture => "Scrolling Capture",
+            WorkflowActionKind::ScreenRuler => "Screen Ruler",
+            WorkflowActionKind::ScanQrRegion => "Scan QR Code (Region)",
+            WorkflowActionKind::OcrRegion => "OCR Text (Region)",
+            WorkflowActionKind::ColorPicker => "Screen Color Picker",
+            WorkflowActionKind::PinRegion => "Pin Region to Screen",
+            WorkflowActionKind::RecordVideoRegion => "Record Video (Region)",
+            WorkflowActionKind::RecordVideoFullscreen => "Record Video (Fullscreen)",
+            WorkflowActionKind::RecordGifRegion => "Record GIF (Region)",
+            WorkflowActionKind::RecordAudio => "Record Audio Only",
+            WorkflowActionKind::StopRecording => "Stop Active Recording",
+            WorkflowActionKind::TogglePauseRecording => "Pause / Resume Recording",
+            WorkflowActionKind::ToggleAutoCapture => "Toggle Auto Capture",
+            WorkflowActionKind::UploadClipboard => "Upload Clipboard",
+            WorkflowActionKind::UploadFile => "Upload File...",
+            WorkflowActionKind::OpenLastInEditor => "Open Last Capture in Editor",
+        }
+    }
+}
+
+/// User-defined ShareX-style custom hotkey workflow profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomWorkflow {
+    pub id: String,
+    pub name: String,
+    pub action: WorkflowActionKind,
+    pub binding: HotkeyBinding,
+    pub task_override: HotkeyTaskOverride,
+}
+
+impl Default for CustomWorkflow {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Custom Workflow".to_string(),
+            action: WorkflowActionKind::CaptureRegion,
+            binding: HotkeyBinding::disabled(),
+            task_override: HotkeyTaskOverride::default(),
+        }
+    }
+}
+
 /// Complete set of configurable hotkey bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,6 +315,8 @@ pub struct HotkeySettings {
     pub record_audio: HotkeyBinding,
     pub stop_recording: HotkeyBinding,
     pub open_last_in_editor: HotkeyBinding,
+    #[serde(default)]
+    pub custom_workflows: Vec<CustomWorkflow>,
 }
 
 fn default_repeat_last_region() -> HotkeyBinding {
@@ -234,6 +346,7 @@ impl Default for HotkeySettings {
             record_audio: default_record_audio(),
             stop_recording: HotkeyBinding::new(true, true, false, false, "X"),
             open_last_in_editor: HotkeyBinding::new(true, true, false, false, "E"),
+            custom_workflows: Vec::new(),
         }
     }
 }
@@ -433,6 +546,16 @@ pub fn parse_key_code(name: &str) -> Result<Code, String> {
         "BACKQUOTE" | "BACKTICK" => Code::Backquote,
         "PAUSE" => Code::Pause,
         "SCROLLLOCK" => Code::ScrollLock,
+        "NUMPAD0" => Code::Numpad0,
+        "NUMPAD1" => Code::Numpad1,
+        "NUMPAD2" => Code::Numpad2,
+        "NUMPAD3" => Code::Numpad3,
+        "NUMPAD4" => Code::Numpad4,
+        "NUMPAD5" => Code::Numpad5,
+        "NUMPAD6" => Code::Numpad6,
+        "NUMPAD7" => Code::Numpad7,
+        "NUMPAD8" => Code::Numpad8,
+        "NUMPAD9" => Code::Numpad9,
         _ => return Err(format!("Unsupported hotkey key name: '{name}'")),
     };
     Ok(code)

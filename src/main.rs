@@ -10,9 +10,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn parse_dump_views_arg(args: &[String]) -> Option<PathBuf> {
+    parse_flag_path(args, "--dump-views")
+}
+
+fn parse_flag_path(args: &[String], flag: &str) -> Option<PathBuf> {
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--dump-views" && i + 1 < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
             return Some(PathBuf::from(&args[i + 1]));
         }
         i += 1;
@@ -46,7 +50,8 @@ fn main() -> eframe::Result<()> {
             .with_visible(true);
         let options = eframe::NativeOptions {
             viewport,
-            renderer: eframe::Renderer::Glow,
+            renderer: eframe::Renderer::Wgpu,
+            wgpu_options: build_wgpu_options(),
             ..Default::default()
         };
         return eframe::run_native(
@@ -56,7 +61,26 @@ fn main() -> eframe::Result<()> {
         );
     }
 
+    let upload_arg = parse_flag_path(&args, "--upload");
+    let edit_arg = parse_flag_path(&args, "--edit");
+
     let Some(_instance_guard) = acquire_single_instance_mutex() else {
+        let settings = rustyshare::config::AppSettings::load();
+        if let Some(ref p) = upload_arg {
+            let _ = rustyshare::ipc::IpcClient::send(
+                settings.mcp_ipc_port,
+                &rustyshare::ipc::IpcRequest::UploadFile { file_path: p.clone() },
+            );
+            return Ok(());
+        }
+        if let Some(ref p) = edit_arg {
+            let _ = rustyshare::ipc::IpcClient::send(
+                settings.mcp_ipc_port,
+                &rustyshare::ipc::IpcRequest::OpenEditor { file_path: p.clone() },
+            );
+            focus_existing_rustyshare_window();
+            return Ok(());
+        }
         focus_existing_rustyshare_window();
         return Ok(());
     };
@@ -65,7 +89,7 @@ fn main() -> eframe::Result<()> {
 
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
     log::info!(
-        "Launching GUI (args={:?}, start_minimized={}, renderer=Glow)",
+        "Launching GUI (args={:?}, start_minimized={}, renderer=Wgpu)",
         args,
         start_minimized
     );
@@ -79,7 +103,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_icon(app_icon)
         .with_taskbar(true)
-        .with_title("RustyShare")
+        .with_title(concat!("RustyShare v", env!("CARGO_PKG_VERSION")))
         .with_visible(!start_minimized);
     if start_minimized {
         viewport = viewport.with_inner_size([1140.0, 740.0]);
@@ -99,12 +123,13 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_wgpu_options(),
         ..Default::default()
     };
 
     let res = eframe::run_native(
-        "RustyShare",
+        concat!("RustyShare v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(move |cc| Ok(Box::new(RustyShareApp::new(cc, start_minimized)))),
     );
@@ -113,4 +138,38 @@ fn main() -> eframe::Result<()> {
         Err(err) => log_fatal_note(&format!("eframe::run_native failed: {err}")),
     }
     res
+}
+
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    create_new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let best = adapters
+            .iter()
+            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .min_by_key(|a| match a.get_info().device_type {
+                wgpu::DeviceType::DiscreteGpu => 0u8,
+                wgpu::DeviceType::IntegratedGpu => 1u8,
+                wgpu::DeviceType::VirtualGpu => 2u8,
+                wgpu::DeviceType::Cpu => 3u8,
+                wgpu::DeviceType::Other => 4u8,
+            })
+            .cloned();
+        match best {
+            Some(adapter) => {
+                let info = adapter.get_info();
+                log::info!(
+                    "Selected wgpu adapter: '{}' (backend={:?}, type={:?})",
+                    info.name,
+                    info.backend,
+                    info.device_type
+                );
+                Ok(adapter)
+            }
+            None => Err("No compatible wgpu adapter found for surface".to_string()),
+        }
+    }));
+    eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
+        ..Default::default()
+    }
 }

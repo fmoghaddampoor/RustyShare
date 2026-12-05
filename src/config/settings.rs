@@ -1,5 +1,6 @@
 use crate::config::hotkeys::HotkeySettings;
-use crate::tools::ImageEffectPreset;
+use crate::config::i18n::UiLanguage;
+use crate::tools::{ImageEffectLayer, ImageEffectPreset, NamedEffectPreset};
 use crate::uploader::{UploaderSettings, UrlShortenerSettings, WatchFolderRule};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,10 @@ impl Default for ThemeMode {
 pub enum ImageFormatSetting {
     Png,
     Jpeg { quality: u8 },
+    WebP,
+    Bmp,
+    Tiff,
+    Gif,
 }
 
 impl Default for ImageFormatSetting {
@@ -52,6 +57,125 @@ impl ImageFormatSetting {
         match self {
             ImageFormatSetting::Png => "png",
             ImageFormatSetting::Jpeg { .. } => "jpg",
+            ImageFormatSetting::WebP => "webp",
+            ImageFormatSetting::Bmp => "bmp",
+            ImageFormatSetting::Tiff => "tiff",
+            ImageFormatSetting::Gif => "gif",
+        }
+    }
+
+    /// Human-readable display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageFormatSetting::Png => "PNG (Lossless)",
+            ImageFormatSetting::Jpeg { .. } => "JPEG",
+            ImageFormatSetting::WebP => "WebP",
+            ImageFormatSetting::Bmp => "BMP",
+            ImageFormatSetting::Tiff => "TIFF",
+            ImageFormatSetting::Gif => "GIF",
+        }
+    }
+}
+
+/// Format used when copying uploaded URLs to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlCopyFormat {
+    #[default]
+    RawUrl,
+    Markdown,
+    Html,
+    BbCode,
+}
+
+impl UrlCopyFormat {
+    /// Returns all URL copy formats.
+    pub fn all() -> &'static [UrlCopyFormat] {
+        &[
+            UrlCopyFormat::RawUrl,
+            UrlCopyFormat::Markdown,
+            UrlCopyFormat::Html,
+            UrlCopyFormat::BbCode,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            UrlCopyFormat::RawUrl => "Raw URL",
+            UrlCopyFormat::Markdown => "Markdown (![alt](url))",
+            UrlCopyFormat::Html => "HTML (<img src=\"url\">)",
+            UrlCopyFormat::BbCode => "BBCode ([img]url[/img])",
+        }
+    }
+}
+
+/// Actions automatically executed after completing an upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AfterUploadTasks {
+    pub copy_url_format: UrlCopyFormat,
+    pub open_url_in_browser: bool,
+    pub show_qr_after_upload: bool,
+    pub delete_local_after_upload: bool,
+}
+
+/// Configurable actions for system tray mouse clicks (Left, Middle, Double-Click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayClickAction {
+    #[default]
+    OpenDashboard,
+    CaptureRegion,
+    CaptureRegionLight,
+    CaptureFullscreen,
+    CaptureActiveWindow,
+    ScrollingCapture,
+    OcrRegion,
+    ColorPicker,
+    RecordVideoRegion,
+    RecordGifRegion,
+    UploadClipboard,
+    UploadFile,
+    None,
+}
+
+impl TrayClickAction {
+    /// Returns all configurable tray click actions.
+    pub fn all() -> &'static [TrayClickAction] {
+        &[
+            TrayClickAction::OpenDashboard,
+            TrayClickAction::CaptureRegion,
+            TrayClickAction::CaptureRegionLight,
+            TrayClickAction::CaptureFullscreen,
+            TrayClickAction::CaptureActiveWindow,
+            TrayClickAction::ScrollingCapture,
+            TrayClickAction::OcrRegion,
+            TrayClickAction::ColorPicker,
+            TrayClickAction::RecordVideoRegion,
+            TrayClickAction::RecordGifRegion,
+            TrayClickAction::UploadClipboard,
+            TrayClickAction::UploadFile,
+            TrayClickAction::None,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            TrayClickAction::OpenDashboard => "Open Dashboard",
+            TrayClickAction::CaptureRegion => "Capture Region (Annotate)",
+            TrayClickAction::CaptureRegionLight => "Capture Region (Light)",
+            TrayClickAction::CaptureFullscreen => "Capture Fullscreen",
+            TrayClickAction::CaptureActiveWindow => "Capture Active Window",
+            TrayClickAction::ScrollingCapture => "Scrolling Capture",
+            TrayClickAction::OcrRegion => "OCR Text (Region)",
+            TrayClickAction::ColorPicker => "Screen Color Picker",
+            TrayClickAction::RecordVideoRegion => "Record Video (Region)",
+            TrayClickAction::RecordGifRegion => "Record GIF (Region)",
+            TrayClickAction::UploadClipboard => "Upload Clipboard",
+            TrayClickAction::UploadFile => "Upload File...",
+            TrayClickAction::None => "Do Nothing",
         }
     }
 }
@@ -68,6 +192,24 @@ pub struct AfterCaptureTasks {
     pub auto_upload: bool,
     #[serde(default = "default_true")]
     pub auto_copy_uploaded_url: bool,
+    #[serde(default)]
+    pub show_action_menu: bool,
+    #[serde(default)]
+    pub perform_ocr: bool,
+    #[serde(default)]
+    pub print_image: bool,
+    #[serde(default)]
+    pub save_thumbnail: bool,
+    #[serde(default)]
+    pub apply_watermark: bool,
+    #[serde(default = "default_watermark_text")]
+    pub watermark_text: String,
+    #[serde(default)]
+    pub global_external_cli: String,
+}
+
+fn default_watermark_text() -> String {
+    "RustyShare".to_string()
 }
 
 impl Default for AfterCaptureTasks {
@@ -79,6 +221,13 @@ impl Default for AfterCaptureTasks {
             copy_file_path_to_clipboard: false,
             auto_upload: false,
             auto_copy_uploaded_url: true,
+            show_action_menu: false,
+            perform_ocr: false,
+            print_image: false,
+            save_thumbnail: false,
+            apply_watermark: false,
+            watermark_text: default_watermark_text(),
+            global_external_cli: String::new(),
         }
     }
 }
@@ -90,6 +239,7 @@ pub enum VideoContainer {
     #[default]
     Mp4,
     Webm,
+    Mkv,
 }
 
 impl VideoContainer {
@@ -98,6 +248,7 @@ impl VideoContainer {
         match self {
             VideoContainer::Mp4 => "mp4",
             VideoContainer::Webm => "webm",
+            VideoContainer::Mkv => "mkv",
         }
     }
 
@@ -106,6 +257,130 @@ impl VideoContainer {
         match self {
             VideoContainer::Mp4 => "MP4",
             VideoContainer::Webm => "WebM",
+            VideoContainer::Mkv => "MKV",
+        }
+    }
+}
+
+/// FFmpeg video encoder backend when recording via FFmpeg CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FfmpegVideoCodec {
+    #[default]
+    Libx264,
+    Libx265,
+    NvencH264,
+    AmfH264,
+    QsvH264,
+    Vp9,
+    Av1,
+}
+
+impl FfmpegVideoCodec {
+    /// Returns all supported FFmpeg codecs.
+    pub fn all() -> &'static [FfmpegVideoCodec] {
+        &[
+            FfmpegVideoCodec::Libx264,
+            FfmpegVideoCodec::Libx265,
+            FfmpegVideoCodec::NvencH264,
+            FfmpegVideoCodec::AmfH264,
+            FfmpegVideoCodec::QsvH264,
+            FfmpegVideoCodec::Vp9,
+            FfmpegVideoCodec::Av1,
+        ]
+    }
+
+    /// FFmpeg `-c:v` encoder name.
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            FfmpegVideoCodec::Libx264 => "libx264",
+            FfmpegVideoCodec::Libx265 => "libx265",
+            FfmpegVideoCodec::NvencH264 => "h264_nvenc",
+            FfmpegVideoCodec::AmfH264 => "h264_amf",
+            FfmpegVideoCodec::QsvH264 => "h264_qsv",
+            FfmpegVideoCodec::Vp9 => "libvpx-vp9",
+            FfmpegVideoCodec::Av1 => "libaom-av1",
+        }
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            FfmpegVideoCodec::Libx264 => "FFmpeg x264 (CPU)",
+            FfmpegVideoCodec::Libx265 => "FFmpeg x265 (HEVC)",
+            FfmpegVideoCodec::NvencH264 => "NVIDIA NVENC H.264",
+            FfmpegVideoCodec::AmfH264 => "AMD AMF H.264",
+            FfmpegVideoCodec::QsvH264 => "Intel QuickSync H.264",
+            FfmpegVideoCodec::Vp9 => "VP9 (WebM/MKV)",
+            FfmpegVideoCodec::Av1 => "AV1 (libaom)",
+        }
+    }
+}
+
+/// Serializable scrolling capture method preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMethodSetting {
+    #[default]
+    MouseWheel,
+    PageDown,
+    DownArrow,
+}
+
+impl ScrollMethodSetting {
+    /// All scrolling capture methods.
+    pub fn all() -> &'static [ScrollMethodSetting] {
+        &[
+            ScrollMethodSetting::MouseWheel,
+            ScrollMethodSetting::PageDown,
+            ScrollMethodSetting::DownArrow,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScrollMethodSetting::MouseWheel => "Mouse Wheel",
+            ScrollMethodSetting::PageDown => "Page Down Key",
+            ScrollMethodSetting::DownArrow => "Down Arrow Keys",
+        }
+    }
+
+    /// Converts to `crate::capture::ScrollMethod`.
+    pub fn to_scroll_method(self) -> crate::capture::ScrollMethod {
+        match self {
+            ScrollMethodSetting::MouseWheel => crate::capture::ScrollMethod::MouseWheel,
+            ScrollMethodSetting::PageDown => crate::capture::ScrollMethod::PageDown,
+            ScrollMethodSetting::DownArrow => crate::capture::ScrollMethod::DownArrow,
+        }
+    }
+}
+
+/// Customizable ShareX-style color palette overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeColors {
+    pub enabled: bool,
+    pub window_bg: [u8; 3],
+    pub header_bg: [u8; 3],
+    pub sidebar_bg: [u8; 3],
+    pub card_bg: [u8; 3],
+    pub accent: [u8; 3],
+    pub text_primary: [u8; 3],
+    pub text_secondary: [u8; 3],
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_bg: [24, 25, 29],
+            header_bg: [28, 30, 36],
+            sidebar_bg: [30, 31, 36],
+            card_bg: [37, 38, 44],
+            accent: [47, 124, 246],
+            text_primary: [235, 237, 243],
+            text_secondary: [160, 166, 180],
         }
     }
 }
@@ -217,6 +492,30 @@ pub struct VideoSettings {
     pub record_microphone: bool,
     pub microphone_device: Option<String>,
     pub microphone_volume: f32,
+    #[serde(default = "default_true")]
+    pub use_hardware_encoder: bool,
+    #[serde(default)]
+    pub ffmpeg_use_for_recording: bool,
+    #[serde(default)]
+    pub ffmpeg_separate_audio_tracks: bool,
+    #[serde(default)]
+    pub ffmpeg_codec: FfmpegVideoCodec,
+    #[serde(default = "default_ffmpeg_crf")]
+    pub ffmpeg_crf: u32,
+    #[serde(default = "default_ffmpeg_preset")]
+    pub ffmpeg_preset: String,
+    #[serde(default)]
+    pub ffmpeg_custom_path: String,
+    #[serde(default)]
+    pub ffmpeg_custom_args: String,
+}
+
+fn default_ffmpeg_crf() -> u32 {
+    23
+}
+
+fn default_ffmpeg_preset() -> String {
+    "veryfast".to_string()
 }
 
 impl Default for VideoSettings {
@@ -241,6 +540,14 @@ impl Default for VideoSettings {
             record_microphone: true,
             microphone_device: None,
             microphone_volume: 1.0,
+            use_hardware_encoder: true,
+            ffmpeg_use_for_recording: false,
+            ffmpeg_separate_audio_tracks: false,
+            ffmpeg_codec: FfmpegVideoCodec::Libx264,
+            ffmpeg_crf: 23,
+            ffmpeg_preset: "veryfast".to_string(),
+            ffmpeg_custom_path: String::new(),
+            ffmpeg_custom_args: String::new(),
         }
     }
 }
@@ -272,31 +579,111 @@ fn default_auto_interval() -> u64 {
     5
 }
 
+fn default_subfolder_template() -> String {
+    "%Y-%m-%d".to_string()
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_tray_middle_click() -> TrayClickAction {
+    TrayClickAction::CaptureRegion
+}
+
+fn default_scroll_frames() -> usize {
+    25
+}
+
+fn default_scroll_delay() -> u64 {
+    280
+}
+
 /// Complete persisted settings for RustyShare.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub custom_theme: CustomThemeColors,
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     pub always_on_top: bool,
     pub start_with_windows: bool,
     pub output_directory: PathBuf,
+    #[serde(default = "default_subfolder_template")]
+    pub subfolder_template: String,
     pub filename_template: String,
+    #[serde(default = "default_one_u32")]
+    pub filename_counter: u32,
     pub image_format: ImageFormatSetting,
+    #[serde(default)]
+    pub optimize_png: bool,
+    #[serde(default)]
+    pub auto_jpeg_threshold_kb: u32,
     pub start_minimized_to_tray: bool,
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub capture_rustyshare_window: bool,
+    #[serde(default = "default_true")]
+    pub use_dxgi_capture: bool,
+    #[serde(default)]
+    pub capture_cursor_in_screenshots: bool,
+    #[serde(default)]
+    pub scroll_method: ScrollMethodSetting,
+    #[serde(default = "default_scroll_frames")]
+    pub scroll_max_frames: usize,
+    #[serde(default = "default_scroll_delay")]
+    pub scroll_delay_ms: u64,
+    #[serde(default)]
+    pub scroll_horizontal: bool,
+    #[serde(default)]
+    pub scroll_top_trim_px: u32,
+    #[serde(default)]
+    pub scroll_bottom_trim_px: u32,
+    #[serde(default)]
+    pub scroll_right_trim_px: u32,
+    #[serde(default)]
+    pub scroll_overlap_px: u32,
     #[serde(default = "default_true")]
     pub show_capture_toast: bool,
+    #[serde(default)]
+    pub show_main_window_after_capture: bool,
     #[serde(default = "default_true")]
     pub play_capture_sound: bool,
+    #[serde(default)]
+    pub custom_capture_sound_wav: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_upload_sound_wav: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_error_sound_wav: Option<PathBuf>,
     #[serde(default)]
     pub capture_monitor_index: usize,
     #[serde(default = "default_auto_interval")]
     pub auto_capture_interval_secs: u64,
     #[serde(default)]
     pub image_effect_preset: ImageEffectPreset,
+    #[serde(default)]
+    pub effect_layers: Vec<ImageEffectLayer>,
+    #[serde(default)]
+    pub saved_effect_presets: Vec<NamedEffectPreset>,
     pub ocr_language: Option<String>,
     pub ocr_auto_copy: bool,
     pub after_capture: AfterCaptureTasks,
+    #[serde(default)]
+    pub after_upload: AfterUploadTasks,
+    #[serde(default)]
+    pub tray_left_click: TrayClickAction,
+    #[serde(default = "default_tray_middle_click")]
+    pub tray_middle_click: TrayClickAction,
+    #[serde(default)]
+    pub tray_double_click: TrayClickAction,
+    #[serde(default)]
+    pub explorer_context_menu: bool,
+    #[serde(default)]
+    pub send_to_menu_enabled: bool,
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
     pub video: VideoSettings,
     pub gif: GifSettings,
     pub hotkeys: HotkeySettings,
@@ -304,6 +691,10 @@ pub struct AppSettings {
     pub uploader: UploaderSettings,
     #[serde(default)]
     pub url_shortener: UrlShortenerSettings,
+    #[serde(default)]
+    pub shortener_api_key: String,
+    #[serde(default)]
+    pub shortener_endpoint_url: String,
     #[serde(default)]
     pub watch_folders: Vec<WatchFolderRule>,
     pub mcp_ipc_port: u16,
@@ -314,26 +705,58 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            custom_theme: CustomThemeColors::default(),
+            ui_language: UiLanguage::English,
             always_on_top: false,
             start_with_windows: false,
             output_directory: default_output_directory(),
+            subfolder_template: default_subfolder_template(),
             filename_template: "RustyShare_%Y-%m-%d_%H-%M-%S".to_string(),
+            filename_counter: 1,
             image_format: ImageFormatSetting::Png,
+            optimize_png: false,
+            auto_jpeg_threshold_kb: 0,
             start_minimized_to_tray: false,
             close_to_tray: true,
+            capture_rustyshare_window: false,
+            use_dxgi_capture: true,
+            capture_cursor_in_screenshots: false,
+            scroll_method: ScrollMethodSetting::MouseWheel,
+            scroll_max_frames: 25,
+            scroll_delay_ms: 280,
+            scroll_horizontal: false,
+            scroll_top_trim_px: 0,
+            scroll_bottom_trim_px: 0,
+            scroll_right_trim_px: 0,
+            scroll_overlap_px: 0,
             show_capture_toast: true,
+            show_main_window_after_capture: false,
             play_capture_sound: true,
+            custom_capture_sound_wav: None,
+            custom_upload_sound_wav: None,
+            custom_error_sound_wav: None,
             capture_monitor_index: 0,
             auto_capture_interval_secs: 5,
             image_effect_preset: ImageEffectPreset::default(),
+            effect_layers: Vec::new(),
+            saved_effect_presets: Vec::new(),
             ocr_language: None,
             ocr_auto_copy: false,
             after_capture: AfterCaptureTasks::default(),
+            after_upload: AfterUploadTasks::default(),
+            tray_left_click: TrayClickAction::OpenDashboard,
+            tray_middle_click: TrayClickAction::CaptureRegion,
+            tray_double_click: TrayClickAction::OpenDashboard,
+            explorer_context_menu: false,
+            send_to_menu_enabled: false,
+            check_updates_on_startup: false,
             video: VideoSettings::default(),
             gif: GifSettings::default(),
             hotkeys: HotkeySettings::default(),
             uploader: UploaderSettings::default(),
             url_shortener: UrlShortenerSettings::default(),
+            shortener_api_key: String::new(),
+            shortener_endpoint_url: String::new(),
             watch_folders: Vec::new(),
             mcp_ipc_port: 47891,
             mcp_ipc_enabled: true,
@@ -342,8 +765,52 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// Returns the default configuration directory (`%APPDATA%\RustyShare`).
+    /// Returns `true` when portable mode marker (`portable.txt` or `RustyShare_Data`) sits beside the exe.
+    pub fn is_portable_mode() -> bool {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("portable.txt").exists() || dir.join("RustyShare_Data").is_dir() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Creates or removes the portable mode marker (`portable.txt`) next to the executable.
+    pub fn set_portable_mode(enable: bool) -> Result<PathBuf, String> {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("Failed to locate executable: {err}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "Executable has no parent directory".to_string())?;
+        let marker = dir.join("portable.txt");
+        let data_dir = dir.join("RustyShare_Data");
+        if enable {
+            fs::create_dir_all(&data_dir)
+                .map_err(|err| format!("Failed to create portable data dir: {err}"))?;
+            fs::write(&marker, b"RustyShare Portable Mode\n")
+                .map_err(|err| format!("Failed to create portable.txt: {err}"))?;
+            Ok(data_dir)
+        } else {
+            if marker.exists() {
+                let _ = fs::remove_file(&marker);
+            }
+            Ok(Self::config_directory())
+        }
+    }
+
+    /// Returns the configuration directory (portable `RustyShare_Data` next to exe, or `%APPDATA%\RustyShare`).
     pub fn config_directory() -> PathBuf {
+        if Self::is_portable_mode() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let portable_dir = dir.join("RustyShare_Data");
+                    let _ = fs::create_dir_all(&portable_dir);
+                    return portable_dir;
+                }
+            }
+        }
         let base = dirs::config_dir()
             .or_else(dirs::data_local_dir)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -360,10 +827,21 @@ impl AppSettings {
         Self::config_directory().join("settings.json")
     }
 
+    /// Exports all settings as pretty JSON to `dest`.
+    pub fn export_settings_bundle(&self, dest: &Path) -> Result<(), String> {
+        self.save_to_path(dest)
+    }
+
+    /// Imports settings from a JSON backup file `src`.
+    pub fn import_settings_bundle(src: &Path) -> Result<Self, String> {
+        Self::load_from_path(src)
+    }
+
     /// Loads settings from the default settings path, migrating legacy backed-up Pictures defaults.
     pub fn load() -> Self {
         let path = Self::default_settings_path();
         let mut settings = Self::load_from_path(&path).unwrap_or_default();
+        OUTPUT_FILENAME_COUNTER.store(settings.filename_counter.max(1), Ordering::Relaxed);
         if let Some(legacy_dir) = legacy_pictures_output_directory() {
             if settings.output_directory == legacy_dir {
                 settings.output_directory = default_output_directory();
@@ -410,15 +888,27 @@ impl AppSettings {
         self.generate_output_path_with_context(extension, &FilenameContext::default())
     }
 
-    /// Generates an output file path expanding `%t`, `%pn`, `%i`, `%width`, `%height`, and date/time tokens.
+    /// Generates an output file path expanding `%t`, `%pn`, `%i`, `%width`, `%height`, `%ra`, `%rn`, `%ul`, and date/time tokens.
     pub fn generate_output_path_with_context(
         &self,
         extension: &str,
         ctx: &FilenameContext,
     ) -> Result<PathBuf, String> {
         let now = Local::now();
-        let date_folder = now.format("%Y-%m-%d").to_string();
-        let target_dir = self.output_directory.join(date_folder);
+        let sub_raw = self.subfolder_template.trim();
+        let target_dir = if sub_raw.is_empty() {
+            self.output_directory.clone()
+        } else {
+            let expanded = now.format(sub_raw).to_string();
+            let mut dir = self.output_directory.clone();
+            for part in expanded.split(['/', '\\']) {
+                let clean = sanitize_filename_token_allow_empty(part, 64);
+                if !clean.is_empty() && clean != "." && clean != ".." {
+                    dir = dir.join(clean);
+                }
+            }
+            dir
+        };
         fs::create_dir_all(&target_dir).map_err(|err| {
             format!(
                 "Failed to create output directory {}: {err}",
@@ -445,10 +935,14 @@ impl AppSettings {
         }
         Err("Unable to allocate a unique output filename".to_string())
     }
+
+    /// Synchronizes the persistent `filename_counter` field with the atomic counter.
+    pub fn sync_filename_counter(&mut self) {
+        self.filename_counter = OUTPUT_FILENAME_COUNTER.load(Ordering::Relaxed).max(1);
+    }
 }
 
-/// Sanitizes an arbitrary string so it is safe inside a Windows filename.
-pub fn sanitize_filename_token(raw: &str, max_len: usize) -> String {
+fn sanitize_filename_token_allow_empty(raw: &str, max_len: usize) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -458,8 +952,16 @@ pub fn sanitize_filename_token(raw: &str, max_len: usize) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
-    let capped: String = trimmed.chars().take(max_len).collect();
+    cleaned
+        .trim_matches(|c| c == '.' || c == ' ')
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
+/// Sanitizes an arbitrary string so it is safe inside a Windows filename.
+pub fn sanitize_filename_token(raw: &str, max_len: usize) -> String {
+    let capped = sanitize_filename_token_allow_empty(raw, max_len);
     if capped.is_empty() {
         "capture".to_string()
     } else {
@@ -467,7 +969,7 @@ pub fn sanitize_filename_token(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Expands ShareX-style custom tokens (`%t`, `%pn`, `%i`, `%width`, `%height`) alongside `chrono` tokens.
+/// Expands ShareX-style custom tokens (`%t`, `%pn`, `%i`, `%width`, `%height`, `%ra`, `%rn`, `%ul`) alongside `chrono` tokens.
 pub fn expand_filename_template(
     template: &str,
     now: DateTime<Local>,
@@ -480,14 +982,29 @@ pub fn expand_filename_template(
     let height_s = ctx.height.to_string();
     let idx_s = format!("{counter:04}");
 
-    let expanded_tokens = template
+    let mut out = template
         .replace("%width", &width_s)
         .replace("%height", &height_s)
         .replace("%pn", &proc_name)
         .replace("%t", &title)
         .replace("%i", &idx_s);
 
-    let formatted = now.format(&expanded_tokens).to_string();
+    if out.contains("%ra") || out.contains("%rn") || out.contains("%ul") {
+        let u = uuid::Uuid::new_v4();
+        let hex = u.simple().to_string();
+        let ul = &hex[..8];
+        let mut n = u.as_u128();
+        const ALNUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut ra = String::with_capacity(8);
+        for _ in 0..8 {
+            ra.push(ALNUM[(n % ALNUM.len() as u128) as usize] as char);
+            n /= ALNUM.len() as u128;
+        }
+        let rn = format!("{:06}", (u.as_u128() % 1_000_000) as u32);
+        out = out.replace("%ra", &ra).replace("%rn", &rn).replace("%ul", ul);
+    }
+
+    let formatted = now.format(&out).to_string();
     sanitize_filename_token(&formatted, 120)
 }
 

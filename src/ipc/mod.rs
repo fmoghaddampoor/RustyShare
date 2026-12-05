@@ -46,6 +46,9 @@ pub enum IpcRequest {
     OpenEditor {
         file_path: PathBuf,
     },
+    UploadFile {
+        file_path: PathBuf,
+    },
     ReloadFromDisk,
 }
 

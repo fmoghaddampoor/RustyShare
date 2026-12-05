@@ -2,14 +2,23 @@ use crate::history::HistoryEntry;
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use egui::{
     Align2, Area, Color32, ColorImage, CornerRadius, Order, Pos2, Rect, RichText, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2,
+    StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 use image::RgbaImage;
 use std::time::{Duration, Instant};
 
-/// User action clicked inside the floating bottom-right capture preview toast.
+/// Logical width of the standalone bottom-right screenshot notification window.
+pub const NOTIFICATION_WINDOW_WIDTH: f32 = 368.0;
+
+/// Logical height of the standalone bottom-right screenshot notification window.
+pub const NOTIFICATION_WINDOW_HEIGHT: f32 = 136.0;
+
+const TOAST_LIFETIME_SECS: f32 = 5.0;
+
+/// User action clicked inside the floating bottom-right capture preview notification.
 #[derive(Debug, Clone)]
 pub enum CaptureToastEvent {
+    OpenApp(HistoryEntry),
     CopyImage(RgbaImage),
     OpenInEditor(HistoryEntry),
     PinImage(RgbaImage, String),
@@ -26,7 +35,7 @@ struct ActiveToast {
     seq: u64,
 }
 
-/// Renders a ShareX-style floating corner toast safely in-app without secondary OpenGL viewports.
+/// Renders a ShareX-style screenshot preview notification safely without secondary OpenGL viewports.
 pub struct CaptureToastManager {
     active: Option<ActiveToast>,
     seq: u64,
@@ -44,10 +53,10 @@ impl CaptureToastManager {
         Self { active: None, seq: 1 }
     }
 
-    /// Shows a 5-second toast preview for a newly captured image.
+    /// Queues a 5-second screenshot notification preview for a newly captured image.
     pub fn show_capture(&mut self, entry: HistoryEntry, image: &RgbaImage) {
         self.seq += 1;
-        let thumb = image::imageops::thumbnail(image, 112, 82);
+        let thumb = image::imageops::thumbnail(image, 240, 180);
         log::info!(
             "CaptureToast queued (#{}): {} ({}x{})",
             self.seq,
@@ -66,18 +75,79 @@ impl CaptureToastManager {
         });
     }
 
-    /// Returns true while a capture toast is currently visible.
+    /// Dismisses any currently visible capture notification immediately.
+    pub fn dismiss(&mut self) {
+        self.active = None;
+    }
+
+    /// Returns true while a capture notification is currently active.
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
 
-    /// Renders the floating corner toast if active and returns any triggered quick action.
+    /// Renders the notification as an in-app bottom-right corner overlay inside the main dashboard.
     pub fn render(&mut self, ctx: &egui::Context, palette: &AppPalette) -> Option<CaptureToastEvent> {
+        let prepared = self.prepare_frame(ctx)?;
+        let mut pending_event: Option<CaptureToastEvent> = None;
+        let mut dismissed = false;
+        let mut card_rect = Rect::NOTHING;
+
+        let area_resp = Area::new(egui::Id::new("rustyshare_capture_toast_area"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+            .show(ctx, |ui| {
+                card_rect = render_toast_card(
+                    ui,
+                    palette,
+                    &prepared,
+                    false,
+                    &mut pending_event,
+                    &mut dismissed,
+                );
+            });
+
+        let hovered = area_resp.response.hovered()
+            || ctx.pointer_hover_pos().is_some_and(|p| card_rect.contains(p));
+        self.finalize_frame(hovered, dismissed);
+        pending_event
+    }
+
+    /// Renders the notification filling the standalone floating bottom-right notification window.
+    pub fn render_window(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &AppPalette,
+    ) -> Option<CaptureToastEvent> {
+        let prepared = self.prepare_frame(ctx)?;
+        let mut pending_event: Option<CaptureToastEvent> = None;
+        let mut dismissed = false;
+        let mut card_rect = Rect::NOTHING;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                card_rect = render_toast_card(
+                    ui,
+                    palette,
+                    &prepared,
+                    true,
+                    &mut pending_event,
+                    &mut dismissed,
+                );
+            });
+
+        let hovered = ctx.pointer_hover_pos().is_some_and(|p| card_rect.contains(p));
+        self.finalize_frame(hovered, dismissed);
+        pending_event
+    }
+
+    fn prepare_frame(&mut self, ctx: &egui::Context) -> Option<PreparedToast> {
         let toast = self.active.as_mut()?;
         if toast.hovered {
-            toast.shown_at = Instant::now() - Duration::from_secs(2);
+            toast.shown_at = Instant::now() - Duration::from_secs(1);
         }
-        if toast.shown_at.elapsed() >= Duration::from_secs(5) {
+        let elapsed = toast.shown_at.elapsed().as_secs_f32();
+        if elapsed >= TOAST_LIFETIME_SECS {
             self.active = None;
             return None;
         }
@@ -94,159 +164,242 @@ impl CaptureToastManager {
             ));
         }
 
-        ctx.request_repaint_after(Duration::from_millis(120));
+        ctx.request_repaint_after(Duration::from_millis(80));
 
-        let mut pending_event: Option<CaptureToastEvent> = None;
-        let mut dismissed = false;
-        let entry = toast.entry.clone();
-        let full_img = toast.full_image.clone();
-        let tex_id = toast.texture.as_ref().map(|t| t.id());
-        let mut is_hovered = false;
+        Some(PreparedToast {
+            entry: toast.entry.clone(),
+            full_image: toast.full_image.clone(),
+            tex_id: toast.texture.as_ref().map(|t| t.id()),
+            thumb_w: toast.thumbnail.width().max(1) as f32,
+            thumb_h: toast.thumbnail.height().max(1) as f32,
+            remaining_frac: (1.0 - elapsed / TOAST_LIFETIME_SECS).clamp(0.0, 1.0),
+        })
+    }
 
-        let area_resp = Area::new(egui::Id::new("rustyshare_capture_toast_area"))
-            .order(Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
-            .show(ctx, |ui| {
-                let frame = egui::Frame::new()
-                    .fill(palette.toolbar_bg)
-                    .stroke(Stroke::new(1.5_f32, palette.accent))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10));
-                frame.show(ui, |ui| {
-                    ui.set_width(334.0);
-                    ui.set_height(94.0);
-                    ui.horizontal(|ui| {
-                        let (t_rect, t_resp) =
-                            ui.allocate_exact_size(Vec2::new(104.0, 88.0), egui::Sense::click());
-                        ui.painter()
-                            .rect_filled(t_rect, CornerRadius::same(4), palette.card_bg);
-                        if let Some(id) = tex_id {
-                            ui.painter().image(
-                                id,
-                                t_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                        ui.painter().rect_stroke(
-                            t_rect,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0_f32, palette.card_border),
-                            StrokeKind::Inside,
-                        );
-                        if with_usage_tip(
-                            t_resp,
-                            "Captured Image Preview",
-                            "Hover keeps this toast open. Click to open in Image Editor.",
-                        )
-                        .clicked()
-                        {
-                            pending_event = Some(CaptureToastEvent::OpenInEditor(entry.clone()));
-                            dismissed = true;
-                        }
-
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Captured")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if with_usage_tip(
-                                            ui.small_button("×"),
-                                            "Dismiss Notification",
-                                            "Hide this capture preview popup.",
-                                        )
-                                        .clicked()
-                                        {
-                                            dismissed = true;
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} ({}×{})",
-                                        entry.file_name, entry.width, entry.height
-                                    ))
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                                )
-                                .truncate(),
-                            );
-                            ui.add_space(6.0);
-                            let btn_area = ui.available_rect_before_wrap();
-                            ui.allocate_new_ui(UiBuilder::new().max_rect(btn_area), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    if with_usage_tip(
-                                        ui.small_button("Edit"),
-                                        "Open in Image Editor",
-                                        "Annotate, blur, crop, or highlight this capture.",
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_event =
-                                            Some(CaptureToastEvent::OpenInEditor(entry.clone()));
-                                        dismissed = true;
-                                    }
-                                    if with_usage_tip(
-                                        ui.small_button("Pin"),
-                                        "Pin to Screen",
-                                        "Keep this capture floating above all windows.",
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_event = Some(CaptureToastEvent::PinImage(
-                                            full_img.clone(),
-                                            entry.file_name.clone(),
-                                        ));
-                                        dismissed = true;
-                                    }
-                                    if with_usage_tip(
-                                        ui.small_button("Folder"),
-                                        "Show in File Explorer",
-                                        "Open the folder containing this saved capture.",
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_event =
-                                            Some(CaptureToastEvent::RevealInExplorer(entry.clone()));
-                                        dismissed = true;
-                                    }
-                                    if with_usage_tip(
-                                        ui.small_button("Copy"),
-                                        "Copy Image to Clipboard",
-                                        "Re-copy this capture image for pasting anywhere.",
-                                    )
-                                    .clicked()
-                                    {
-                                        pending_event =
-                                            Some(CaptureToastEvent::CopyImage(full_img.clone()));
-                                        dismissed = true;
-                                    }
-                                });
-                            });
-                        });
-                    });
-                });
-            });
-
-        if area_resp.response.hovered() {
-            is_hovered = true;
-        }
-        if let Some(t) = self.active.as_mut() {
-            t.hovered = is_hovered;
+    fn finalize_frame(&mut self, hovered: bool, dismissed: bool) {
+        if let Some(toast) = self.active.as_mut() {
+            toast.hovered = hovered;
         }
         if dismissed {
             self.active = None;
         }
-        pending_event
     }
+}
+
+struct PreparedToast {
+    entry: HistoryEntry,
+    full_image: RgbaImage,
+    tex_id: Option<egui::TextureId>,
+    thumb_w: f32,
+    thumb_h: f32,
+    remaining_frac: f32,
+}
+
+fn render_toast_card(
+    ui: &mut Ui,
+    palette: &AppPalette,
+    prepared: &PreparedToast,
+    standalone: bool,
+    pending_event: &mut Option<CaptureToastEvent>,
+    dismissed: &mut bool,
+) -> Rect {
+    let corner = if standalone { 6 } else { 8 };
+    let frame = egui::Frame::new()
+        .fill(palette.toolbar_bg)
+        .stroke(Stroke::new(1.5_f32, palette.accent))
+        .corner_radius(CornerRadius::same(corner))
+        .inner_margin(egui::Margin::same(10));
+
+    let resp = frame.show(ui, |ui| {
+        if standalone {
+            let avail_w = ui.available_width().max(NOTIFICATION_WINDOW_WIDTH - 20.0);
+            let avail_h = ui.available_height().max(NOTIFICATION_WINDOW_HEIGHT - 20.0);
+            ui.set_min_size(Vec2::new(avail_w, avail_h));
+        } else {
+            ui.set_width(344.0);
+            ui.set_height(106.0);
+        }
+
+        let thumb_size = if standalone {
+            Vec2::new(132.0, 102.0)
+        } else {
+            Vec2::new(112.0, 92.0)
+        };
+
+        ui.horizontal(|ui| {
+            let (t_rect, t_resp) = ui.allocate_exact_size(thumb_size, egui::Sense::click());
+            ui.painter()
+                .rect_filled(t_rect, CornerRadius::same(4), palette.card_bg);
+            if let Some(id) = prepared.tex_id {
+                let img_rect = fit_rect_preserving_aspect(
+                    t_rect.shrink(2.0),
+                    prepared.thumb_w,
+                    prepared.thumb_h,
+                );
+                ui.painter().image(
+                    id,
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            ui.painter().rect_stroke(
+                t_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, palette.card_border),
+                StrokeKind::Inside,
+            );
+            if with_usage_tip(
+                t_resp,
+                "Captured Screenshot Preview",
+                "Click to open RustyShare. Hover keeps this notification visible.",
+            )
+            .clicked()
+            {
+                *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                *dismissed = true;
+            }
+
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let title_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("Screenshot Captured")
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if title_resp.clicked() {
+                        *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                        *dismissed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if with_usage_tip(
+                            ui.small_button("×"),
+                            "Dismiss Notification",
+                            "Close this capture preview popup.",
+                        )
+                        .clicked()
+                        {
+                            *dismissed = true;
+                        }
+                    });
+                });
+
+                let meta_text = format!(
+                    "{} ({}×{})",
+                    prepared.entry.file_name, prepared.entry.width, prepared.entry.height
+                );
+                let meta_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(meta_text)
+                            .size(11.0)
+                            .color(palette.text_secondary),
+                    )
+                    .truncate()
+                    .sense(egui::Sense::click()),
+                );
+                if meta_resp.clicked() {
+                    *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                    *dismissed = true;
+                }
+
+                ui.add_space(2.0);
+                let hint_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new("Click to open RustyShare")
+                            .size(11.0)
+                            .color(palette.accent),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if hint_resp.clicked() {
+                    *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                    *dismissed = true;
+                }
+
+                ui.add_space(6.0);
+                let btn_area = ui.available_rect_before_wrap();
+                ui.allocate_new_ui(UiBuilder::new().max_rect(btn_area), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if with_usage_tip(
+                            ui.small_button("Edit"),
+                            "Open in Image Editor",
+                            "Annotate, blur, crop, or highlight this screenshot.",
+                        )
+                        .clicked()
+                        {
+                            *pending_event =
+                                Some(CaptureToastEvent::OpenInEditor(prepared.entry.clone()));
+                            *dismissed = true;
+                        }
+                        if with_usage_tip(
+                            ui.small_button("Copy"),
+                            "Copy Image to Clipboard",
+                            "Re-copy this screenshot image for pasting anywhere.",
+                        )
+                        .clicked()
+                        {
+                            *pending_event =
+                                Some(CaptureToastEvent::CopyImage(prepared.full_image.clone()));
+                            *dismissed = true;
+                        }
+                        if with_usage_tip(
+                            ui.small_button("Folder"),
+                            "Show in File Explorer",
+                            "Open the folder containing this saved capture.",
+                        )
+                        .clicked()
+                        {
+                            *pending_event =
+                                Some(CaptureToastEvent::RevealInExplorer(prepared.entry.clone()));
+                            *dismissed = true;
+                        }
+                        if with_usage_tip(
+                            ui.small_button("Pin"),
+                            "Pin to Screen",
+                            "Keep this screenshot floating above all windows.",
+                        )
+                        .clicked()
+                        {
+                            *pending_event = Some(CaptureToastEvent::PinImage(
+                                prepared.full_image.clone(),
+                                prepared.entry.file_name.clone(),
+                            ));
+                            *dismissed = true;
+                        }
+                    });
+                });
+            });
+        });
+    });
+
+    // Paint subtle auto-dismiss countdown progress strip along the bottom edge.
+    let card_rect = resp.response.rect;
+    let bar_inset = 3.0;
+    let bar_w = ((card_rect.width() - bar_inset * 2.0) * prepared.remaining_frac).max(0.0);
+    if bar_w > 1.0 {
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(card_rect.min.x + bar_inset, card_rect.max.y - 3.5),
+            Pos2::new(card_rect.min.x + bar_inset + bar_w, card_rect.max.y - 1.5),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::same(1), palette.accent);
+    }
+    card_rect
+}
+
+fn fit_rect_preserving_aspect(container: Rect, img_w: f32, img_h: f32) -> Rect {
+    let cw = container.width().max(1.0);
+    let ch = container.height().max(1.0);
+    let iw = img_w.max(1.0);
+    let ih = img_h.max(1.0);
+    let scale = (cw / iw).min(ch / ih);
+    let w = (iw * scale).max(1.0);
+    let h = (ih * scale).max(1.0);
+    Rect::from_center_size(container.center(), Vec2::new(w, h))
 }

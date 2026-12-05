@@ -1,15 +1,68 @@
 use crate::capture::save_image_to_file;
 use crate::config::ImageFormatSetting;
-use crate::editor::model::Annotation;
+use crate::editor::model::{Annotation, FontFamilyChoice, StickerKind};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{imageops, Rgba, RgbaImage};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 static SYSTEM_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+static WINDOWS_FONTS: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+static CUSTOM_FONT_CACHE: OnceLock<Mutex<HashMap<String, FontArc>>> = OnceLock::new();
+
+/// Enumerates installed `.ttf` / `.otf` fonts under `C:\Windows\Fonts` sorted by display stem.
+pub fn enumerate_windows_fonts() -> &'static [(String, PathBuf)] {
+    WINDOWS_FONTS
+        .get_or_init(|| {
+            let mut list: Vec<(String, PathBuf)> = Vec::new();
+            let fonts_dir = Path::new(r"C:\Windows\Fonts");
+            if let Ok(rd) = std::fs::read_dir(fonts_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if ext == "ttf" || ext == "otf" {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            let label = stem.replace('_', " ");
+                            if !label.is_empty() {
+                                list.push((label, p));
+                            }
+                        }
+                    }
+                }
+            }
+            list.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            list.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+            list
+        })
+        .as_slice()
+}
+
+fn load_named_windows_font(name: &str) -> Option<FontArc> {
+    let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(name) {
+            return Some(found.clone());
+        }
+    }
+    let path = enumerate_windows_fonts()
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, p)| p.clone())?;
+    let bytes = std::fs::read(&path).ok()?;
+    let font = FontArc::try_from_vec(bytes).ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(name.to_string(), font.clone());
+    }
+    Some(font)
+}
 
 fn load_system_font() -> Option<&'static FontArc> {
     SYSTEM_FONT
@@ -30,6 +83,33 @@ fn load_system_font() -> Option<&'static FontArc> {
             None
         })
         .as_ref()
+}
+
+fn load_styled_font(family: FontFamilyChoice, bold: bool, italic: bool) -> Option<FontArc> {
+    let candidates: &[&str] = match (family, bold, italic) {
+        (FontFamilyChoice::SegoeUi, true, true) => &[r"C:\Windows\Fonts\segoeuiz.ttf", r"C:\Windows\Fonts\segoeuib.ttf"],
+        (FontFamilyChoice::SegoeUi, true, false) => &[r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\segoeui.ttf"],
+        (FontFamilyChoice::SegoeUi, false, true) => &[r"C:\Windows\Fonts\segoeuii.ttf", r"C:\Windows\Fonts\segoeui.ttf"],
+        (FontFamilyChoice::SegoeUi, false, false) => &[r"C:\Windows\Fonts\segoeui.ttf"],
+        (FontFamilyChoice::Arial, true, true) => &[r"C:\Windows\Fonts\arialbi.ttf", r"C:\Windows\Fonts\arialbd.ttf"],
+        (FontFamilyChoice::Arial, true, false) => &[r"C:\Windows\Fonts\arialbd.ttf", r"C:\Windows\Fonts\arial.ttf"],
+        (FontFamilyChoice::Arial, false, true) => &[r"C:\Windows\Fonts\ariali.ttf", r"C:\Windows\Fonts\arial.ttf"],
+        (FontFamilyChoice::Arial, false, false) => &[r"C:\Windows\Fonts\arial.ttf"],
+        (FontFamilyChoice::Consolas, true, _) => &[r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf"],
+        (FontFamilyChoice::Consolas, false, true) => &[r"C:\Windows\Fonts\consolai.ttf", r"C:\Windows\Fonts\consola.ttf"],
+        (FontFamilyChoice::Consolas, false, false) => &[r"C:\Windows\Fonts\consola.ttf"],
+        (FontFamilyChoice::Georgia, true, _) => &[r"C:\Windows\Fonts\georgiab.ttf", r"C:\Windows\Fonts\georgia.ttf"],
+        (FontFamilyChoice::Georgia, false, true) => &[r"C:\Windows\Fonts\georgiai.ttf", r"C:\Windows\Fonts\georgia.ttf"],
+        (FontFamilyChoice::Georgia, false, false) => &[r"C:\Windows\Fonts\georgia.ttf"],
+    };
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(font) = FontArc::try_from_vec(bytes) {
+                return Some(font);
+            }
+        }
+    }
+    load_system_font().cloned()
 }
 
 /// Renders all annotations onto a clone of `base_image` and returns the flattened RGBA image.
@@ -411,6 +491,7 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
     }
 
     let mut deferred_text: Option<(f32, f32, String, [u8; 4], f32, bool)> = None;
+    let mut deferred_styled: Option<(f32, f32, String, [u8; 4], f32, FontFamilyChoice, bool, bool, bool, Option<String>)> = None;
 
     match annotation {
         Annotation::Rectangle {
@@ -530,6 +611,63 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
             draw_arrow(&mut pixmap, 1.5, 2.0, [0, 0, 0, 70]);
             draw_arrow(&mut pixmap, 0.0, 0.0, *color);
         }
+        Annotation::CurvedArrow {
+            x1,
+            y1,
+            cx,
+            cy,
+            x2,
+            y2,
+            color,
+            stroke_width,
+        } => {
+            let dx = *x2 - *cx;
+            let dy = *y2 - *cy;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let head_len = (stroke_width * 4.6).max(14.0).min(len * 0.65).max(1.0);
+            let head_half_w = head_len * 0.42;
+            let notch_len = head_len * 0.76;
+            let base_x = *x2 - ux * head_len;
+            let base_y = *y2 - uy * head_len;
+            let notch_x = *x2 - ux * notch_len;
+            let notch_y = *y2 - uy * notch_len;
+            let px = -uy;
+            let py = ux;
+
+            let draw_curved = |pm: &mut Pixmap, ox: f32, oy: f32, rgba: [u8; 4]| {
+                let mut pb = PathBuilder::new();
+                pb.move_to(*x1 + ox, *y1 + oy);
+                pb.quad_to(*cx + ox, *cy + oy, notch_x + ox, notch_y + oy);
+                if let Some(shaft) = pb.finish() {
+                    pm.stroke_path(
+                        &shaft,
+                        &make_paint(rgba),
+                        &make_stroke(*stroke_width),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                let mut head_pb = PathBuilder::new();
+                head_pb.move_to(*x2 + ox, *y2 + oy);
+                head_pb.line_to(base_x + px * head_half_w + ox, base_y + py * head_half_w + oy);
+                head_pb.line_to(notch_x + ox, notch_y + oy);
+                head_pb.line_to(base_x - px * head_half_w + ox, base_y - py * head_half_w + oy);
+                head_pb.close();
+                if let Some(head) = head_pb.finish() {
+                    pm.fill_path(
+                        &head,
+                        &make_paint(rgba),
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            };
+            draw_curved(&mut pixmap, 1.5, 2.0, [0, 0, 0, 70]);
+            draw_curved(&mut pixmap, 0.0, 0.0, *color);
+        }
         Annotation::Freehand {
             points,
             color,
@@ -563,6 +701,40 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
                 }
             }
             deferred_text = Some((*x, *y, text.clone(), *color, *font_size, false));
+        }
+        Annotation::StyledText {
+            x,
+            y,
+            text,
+            color,
+            font_size,
+            background_color,
+            font_family,
+            bold,
+            italic,
+            drop_shadow,
+            custom_font_name,
+        } => {
+            if let Some(bg) = background_color {
+                let est_w = (text.chars().count().max(1) as f32) * font_size * 0.6 + 12.0;
+                let est_h = font_size * 1.35 + 8.0;
+                if let Some(rect) = tiny_skia::Rect::from_xywh(*x - 4.0, *y - 4.0, est_w, est_h) {
+                    let path = PathBuilder::from_rect(rect);
+                    pixmap.fill_path(&path, &make_paint(*bg), FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            deferred_styled = Some((
+                *x,
+                *y,
+                text.clone(),
+                *color,
+                *font_size,
+                *font_family,
+                *bold,
+                *italic,
+                *drop_shadow,
+                custom_font_name.clone(),
+            ));
         }
         Annotation::SpeechBalloon {
             x,
@@ -619,6 +791,29 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
             }
             deferred_text = Some((*x, *y, number.to_string(), *text_color, *radius * 1.15, true));
         }
+        Annotation::StepLabel {
+            x,
+            y,
+            label,
+            radius,
+            fill_color,
+            text_color,
+        } => {
+            if let Some(circle) = PathBuilder::from_circle(*x, *y, *radius) {
+                pixmap.fill_path(&circle, &make_paint(*fill_color), FillRule::Winding, Transform::identity(), None);
+                pixmap.stroke_path(&circle, &make_paint([255, 255, 255, 255]), &make_stroke(2.0), Transform::identity(), None);
+            }
+            deferred_text = Some((*x, *y, label.clone(), *text_color, *radius * 1.15, true));
+        }
+        Annotation::Sticker {
+            x,
+            y,
+            size,
+            kind,
+            color,
+        } => {
+            rasterize_sticker(&mut pixmap, *x, *y, *size, *kind, *color);
+        }
         Annotation::Blur { .. }
         | Annotation::Pixelate { .. }
         | Annotation::Spotlight { .. }
@@ -654,6 +849,141 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
     if let Some((tx, ty, text, color, font_size, centered)) = deferred_text {
         draw_text_onto_rgba(img, tx, ty, &text, color, font_size, centered);
     }
+    if let Some((tx, ty, text, color, font_size, family, bold, italic, drop_shadow, custom_font)) = deferred_styled {
+        let chosen = custom_font
+            .as_deref()
+            .and_then(load_named_windows_font)
+            .or_else(|| load_styled_font(family, bold, italic));
+        if let Some(font) = chosen {
+            if drop_shadow {
+                let sa = ((color[3] as f32) * 0.55).round() as u8;
+                draw_text_using_arc(img, &font, tx + 1.5, ty + 1.5, &text, [0, 0, 0, sa], font_size, false);
+            }
+            draw_text_using_arc(img, &font, tx, ty, &text, color, font_size, false);
+        } else {
+            draw_text_onto_rgba(img, tx, ty, &text, color, font_size, false);
+        }
+    }
+}
+
+fn rasterize_sticker(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    size: f32,
+    kind: StickerKind,
+    color: [u8; 4],
+) {
+    let r = (size * 0.48).max(8.0);
+    if let Some(bg) = PathBuilder::from_circle(x, y, r) {
+        pixmap.fill_path(&bg, &make_paint(color), FillRule::Winding, Transform::identity(), None);
+        pixmap.stroke_path(&bg, &make_paint([255, 255, 255, 235]), &make_stroke(2.0), Transform::identity(), None);
+    }
+    let white = [255, 255, 255, 255];
+    let sw = (r * 0.22).max(2.0);
+    match kind {
+        StickerKind::Check => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(x - r * 0.42, y + r * 0.05);
+            pb.line_to(x - r * 0.1, y + r * 0.36);
+            pb.line_to(x + r * 0.46, y - r * 0.32);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &make_paint(white), &make_stroke(sw), Transform::identity(), None);
+            }
+        }
+        StickerKind::Cross => {
+            for (ax, ay, bx, by) in [
+                (x - r * 0.35, y - r * 0.35, x + r * 0.35, y + r * 0.35),
+                (x + r * 0.35, y - r * 0.35, x - r * 0.35, y + r * 0.35),
+            ] {
+                let mut pb = PathBuilder::new();
+                pb.move_to(ax, ay);
+                pb.line_to(bx, by);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &make_paint(white), &make_stroke(sw), Transform::identity(), None);
+                }
+            }
+        }
+        StickerKind::Star | StickerKind::Heart => {
+            let mut pb = PathBuilder::new();
+            for i in 0..10 {
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+                let rad = if i % 2 == 0 { r * 0.56 } else { r * 0.25 };
+                let px = x + ang.cos() * rad;
+                let py = y + ang.sin() * rad;
+                if i == 0 { pb.move_to(px, py); } else { pb.line_to(px, py); }
+            }
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &make_paint(white), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        StickerKind::Warning => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(x, y - r * 0.42);
+            pb.line_to(x, y + r * 0.12);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &make_paint(white), &make_stroke(sw), Transform::identity(), None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(x, y + r * 0.34, sw * 0.65) {
+                pixmap.fill_path(&dot, &make_paint(white), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        StickerKind::Info => {
+            if let Some(dot) = PathBuilder::from_circle(x, y - r * 0.34, sw * 0.65) {
+                pixmap.fill_path(&dot, &make_paint(white), FillRule::Winding, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(x, y - r * 0.08);
+            pb.line_to(x, y + r * 0.42);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &make_paint(white), &make_stroke(sw), Transform::identity(), None);
+            }
+        }
+        StickerKind::Cursor => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(x - r * 0.25, y - r * 0.45);
+            pb.line_to(x - r * 0.25, y + r * 0.4);
+            pb.line_to(x + r * 0.02, y + r * 0.15);
+            pb.line_to(x + r * 0.42, y + r * 0.12);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &make_paint(white), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        StickerKind::Pin => {
+            if let Some(c) = PathBuilder::from_circle(x, y - r * 0.15, r * 0.26) {
+                pixmap.fill_path(&c, &make_paint(white), FillRule::Winding, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(x, y + r * 0.08);
+            pb.line_to(x, y + r * 0.48);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &make_paint(white), &make_stroke(sw * 0.8), Transform::identity(), None);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn draw_text_with_font(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    text: &str,
+    color: [u8; 4],
+    font_size: f32,
+    centered: bool,
+    family: FontFamilyChoice,
+    bold: bool,
+    italic: bool,
+) {
+    let Some(font) = load_styled_font(family, bold, italic) else {
+        draw_fallback_blocks(img, x, y, text, color, font_size);
+        return;
+    };
+    draw_text_using_arc(img, &font, x, y, text, color, font_size, centered);
 }
 
 fn stroke_polyline(pixmap: &mut Pixmap, points: &[[f32; 2]], color: [u8; 4], stroke_width: f32) {
@@ -693,6 +1023,20 @@ pub fn draw_text_onto_rgba(
         draw_fallback_blocks(img, x, y, text, color, font_size);
         return;
     };
+    draw_text_using_arc(img, font, x, y, text, color, font_size, centered);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_using_arc(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    x: f32,
+    y: f32,
+    text: &str,
+    color: [u8; 4],
+    font_size: f32,
+    centered: bool,
+) {
     let scale = PxScale::from(font_size.max(8.0));
     let scaled = font.as_scaled(scale);
     let mut total_width = 0.0f32;

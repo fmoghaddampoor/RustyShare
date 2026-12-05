@@ -4,8 +4,9 @@ use crate::capture::monitors::{
 };
 use crate::config::ImageFormatSetting;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType as PngCompression, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use image::{DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::mem::size_of;
@@ -214,20 +215,97 @@ pub fn capture_active_window() -> Result<CapturedFrame, String> {
     capture_rect(rect)
 }
 
-/// Saves an `RgbaImage` to PNG or JPEG according to `format`.
+/// Saves an `RgbaImage` in PNG, JPEG, WebP, BMP, TIFF, or GIF format.
 pub fn save_image_to_file(
     image: &RgbaImage,
     path: &Path,
     format: ImageFormatSetting,
+) -> Result<(), String> {
+    save_image_internal(image, path, format, false)
+}
+
+/// Saves an `RgbaImage` with PNG optimization and optional auto-JPEG fallback when exceeding `auto_jpeg_threshold_kb`.
+pub fn save_image_with_options(
+    image: &RgbaImage,
+    path: &Path,
+    format: ImageFormatSetting,
+    optimize_png: bool,
+    auto_jpeg_threshold_kb: u32,
+) -> Result<PathBuf, String> {
+    if format == ImageFormatSetting::Png && auto_jpeg_threshold_kb > 0 {
+        let mut png_buf = Vec::new();
+        let compression = if optimize_png {
+            PngCompression::Best
+        } else {
+            PngCompression::Default
+        };
+        let filter = if optimize_png {
+            PngFilter::Adaptive
+        } else {
+            PngFilter::Sub
+        };
+        let encoder = PngEncoder::new_with_quality(&mut png_buf, compression, filter);
+        encoder
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(|err| format!("Failed to encode PNG: {err}"))?;
+        let threshold_bytes = (auto_jpeg_threshold_kb as usize) * 1024;
+        if png_buf.len() > threshold_bytes {
+            let jpg_path = path.with_extension("jpg");
+            save_image_internal(image, &jpg_path, ImageFormatSetting::Jpeg { quality: 92 }, false)?;
+            return Ok(jpg_path);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create parent dir {}: {err}", parent.display()))?;
+        }
+        fs::write(path, &png_buf)
+            .map_err(|err| format!("Failed to write PNG {}: {err}", path.display()))?;
+        return Ok(path.to_path_buf());
+    }
+    save_image_internal(image, path, format, optimize_png)?;
+    Ok(path.to_path_buf())
+}
+
+fn save_image_internal(
+    image: &RgbaImage,
+    path: &Path,
+    format: ImageFormatSetting,
+    optimize_png: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("Failed to create parent dir {}: {err}", parent.display()))?;
     }
     match format {
-        ImageFormatSetting::Png => image
-            .save(path)
-            .map_err(|err| format!("Failed to save PNG {}: {err}", path.display())),
+        ImageFormatSetting::Png => {
+            if optimize_png {
+                let file = File::create(path)
+                    .map_err(|err| format!("Failed to create PNG {}: {err}", path.display()))?;
+                let writer = BufWriter::new(file);
+                let encoder = PngEncoder::new_with_quality(
+                    writer,
+                    PngCompression::Best,
+                    PngFilter::Adaptive,
+                );
+                encoder
+                    .write_image(
+                        image.as_raw(),
+                        image.width(),
+                        image.height(),
+                        ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|err| format!("Failed to save optimized PNG {}: {err}", path.display()))
+            } else {
+                image
+                    .save_with_format(path, ImageFormat::Png)
+                    .map_err(|err| format!("Failed to save PNG {}: {err}", path.display()))
+            }
+        }
         ImageFormatSetting::Jpeg { quality } => {
             let file = File::create(path)
                 .map_err(|err| format!("Failed to create JPEG {}: {err}", path.display()))?;
@@ -238,6 +316,20 @@ pub fn save_image_to_file(
                 .encode_image(&rgb)
                 .map_err(|err| format!("Failed to encode JPEG {}: {err}", path.display()))
         }
+        ImageFormatSetting::WebP => image
+            .save_with_format(path, ImageFormat::WebP)
+            .map_err(|err| format!("Failed to save WebP {}: {err}", path.display())),
+        ImageFormatSetting::Bmp => {
+            let rgb = DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+            rgb.save_with_format(path, ImageFormat::Bmp)
+                .map_err(|err| format!("Failed to save BMP {}: {err}", path.display()))
+        }
+        ImageFormatSetting::Tiff => image
+            .save_with_format(path, ImageFormat::Tiff)
+            .map_err(|err| format!("Failed to save TIFF {}: {err}", path.display())),
+        ImageFormatSetting::Gif => image
+            .save_with_format(path, ImageFormat::Gif)
+            .map_err(|err| format!("Failed to save GIF {}: {err}", path.display())),
     }
 }
 

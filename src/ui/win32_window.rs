@@ -202,6 +202,47 @@ pub fn wake_hidden_window_offscreen(raw_hwnd: isize) {
     }
 }
 
+/// Positions and shows a compact always-on-top notification popup in the bottom-right work area without stealing focus.
+pub fn show_notification_window_bottom_right(raw_hwnd: isize, logical_w: f32, logical_h: f32) {
+    set_toolwindow_style(raw_hwnd, true);
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            let primary = crate::capture::get_primary_monitor_rect();
+            RECT {
+                left: primary.x,
+                top: primary.y,
+                right: primary.x + primary.width as i32,
+                bottom: primary.y + primary.height as i32,
+            }
+        };
+        let dpi = GetDpiForSystem().max(96) as f32;
+        let scale = dpi / 96.0;
+        let phys_w = (logical_w * scale).round().max(180.0) as i32;
+        let phys_h = (logical_h * scale).round().max(80.0) as i32;
+        let margin = (16.0 * scale).round() as i32;
+        let x = (work.right - phys_w - margin).max(work.left + margin);
+        let y = (work.bottom - phys_h - margin).max(work.top + margin);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Returns the primary monitor work area in logical points `(x, y, width, height)` for initial window placement.
 pub fn get_primary_monitor_work_area_logical() -> (f32, f32, f32, f32) {
     unsafe {
@@ -513,17 +554,24 @@ pub fn signal_show_window_event(name: &str) -> bool {
 /// Brings an already-running RustyShare window back from tray/background to the foreground.
 pub fn focus_existing_rustyshare_window() {
     let signaled = signal_show_window_event(SHOW_WINDOW_EVENT_NAME);
-    let title = HSTRING::from("RustyShare");
+    let versioned_title = HSTRING::from(concat!("RustyShare v", env!("CARGO_PKG_VERSION")));
+    let legacy_title = HSTRING::from("RustyShare");
     unsafe {
-        if let Ok(hwnd) = FindWindowW(None, &title) {
-            if !hwnd.0.is_null() {
-                if signaled {
-                    wake_hidden_window_offscreen(hwnd.0 as isize);
-                } else {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+        let hwnd = FindWindowW(None, &versioned_title)
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .or_else(|| {
+                FindWindowW(None, &legacy_title)
+                    .ok()
+                    .filter(|h| !h.0.is_null())
+            });
+        if let Some(hwnd) = hwnd {
+            if signaled {
+                wake_hidden_window_offscreen(hwnd.0 as isize);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
     }
@@ -568,5 +616,137 @@ pub fn install_ocr_language_pack_elevated(tag: &str) {
     let params = HSTRING::from(format!("-NoProfile -ExecutionPolicy Bypass -Command \"{script}\""));
     unsafe {
         ShellExecuteW(None, &verb, &file, &params, None, SW_SHOW);
+    }
+}
+
+/// Opens an HTTP/HTTPS URL in the user's default web browser.
+pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let op = HSTRING::from("open");
+    let target = HSTRING::from(trimmed);
+    unsafe {
+        ShellExecuteW(None, &op, &target, None, None, SW_SHOW);
+    }
+}
+
+/// Triggers the Windows default Print verb on a saved image file.
+pub fn print_image_file(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let op = HSTRING::from("print");
+    let target = HSTRING::from(path.as_os_str());
+    unsafe {
+        ShellExecuteW(None, &op, &target, None, None, SW_SHOW);
+    }
+}
+
+/// Registers or removes Windows Explorer right-click context menu entries under `HKCU\Software\Classes`.
+pub fn set_explorer_context_menu(enable: bool) -> Result<(), String> {
+    let upload_key = r"HKCU\Software\Classes\*\shell\RustyShareUpload";
+    let upload_cmd_key = r"HKCU\Software\Classes\*\shell\RustyShareUpload\command";
+    let edit_key = r"HKCU\Software\Classes\SystemFileAssociations\image\shell\RustyShareEdit";
+    let edit_cmd_key = r"HKCU\Software\Classes\SystemFileAssociations\image\shell\RustyShareEdit\command";
+
+    if enable {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("Failed to locate executable path: {err}"))?;
+        let exe_str = exe.display().to_string();
+        let up_cmd = format!("\"{exe_str}\" --upload \"%1\"");
+        let ed_cmd = format!("\"{exe_str}\" --edit \"%1\"");
+
+        for args in [
+            vec!["add", upload_key, "/ve", "/t", "REG_SZ", "/d", "Upload with RustyShare", "/f"],
+            vec!["add", upload_key, "/v", "Icon", "/t", "REG_SZ", "/d", &exe_str, "/f"],
+            vec!["add", upload_cmd_key, "/ve", "/t", "REG_SZ", "/d", &up_cmd, "/f"],
+            vec!["add", edit_key, "/ve", "/t", "REG_SZ", "/d", "Edit with RustyShare", "/f"],
+            vec!["add", edit_key, "/v", "Icon", "/t", "REG_SZ", "/d", &exe_str, "/f"],
+            vec!["add", edit_cmd_key, "/ve", "/t", "REG_SZ", "/d", &ed_cmd, "/f"],
+        ] {
+            let out = std::process::Command::new("reg.exe")
+                .args(&args)
+                .output()
+                .map_err(|err| format!("Failed to run reg.exe: {err}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        }
+    } else {
+        for key in [upload_key, edit_key] {
+            let _ = std::process::Command::new("reg.exe")
+                .args(["delete", key, "/f"])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+/// Adds or removes a Windows "Send to" right-click shortcut for uploading files via RustyShare.
+pub fn set_sendto_menu(enable: bool) -> Result<(), String> {
+    let appdata = std::env::var_os("APPDATA")
+        .ok_or_else(|| "APPDATA environment variable unavailable".to_string())?;
+    let sendto_dir = std::path::PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("SendTo");
+    let link_cmd = sendto_dir.join("RustyShare Upload.cmd");
+    if enable {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("Failed to locate executable path: {err}"))?;
+        let _ = std::fs::create_dir_all(&sendto_dir);
+        let body = format!("@echo off\r\n\"{}\" --upload \"%~1\"\r\n", exe.display());
+        std::fs::write(&link_cmd, body.as_bytes())
+            .map_err(|err| format!("Failed to create SendTo script {}: {err}", link_cmd.display()))?;
+    } else if link_cmd.exists() {
+        let _ = std::fs::remove_file(&link_cmd);
+    }
+    Ok(())
+}
+
+/// Toggles always-on-top state on any arbitrary Win32 window handle.
+pub fn set_window_always_on_top(raw_hwnd: isize, on_top: bool) {
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let z = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(
+            hwnd,
+            z,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Toggles borderless window style (`WS_CAPTION` / `WS_THICKFRAME`) on an arbitrary Win32 window.
+pub fn toggle_window_borderless(raw_hwnd: isize, borderless: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, SWP_NOSIZE, WS_BORDER, WS_CAPTION,
+        WS_THICKFRAME,
+    };
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let chrome = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0;
+        let next = if borderless {
+            style & !chrome
+        } else {
+            style | WS_CAPTION.0 | WS_THICKFRAME.0
+        };
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
     }
 }

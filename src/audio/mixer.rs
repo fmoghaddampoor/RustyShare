@@ -227,6 +227,14 @@ impl AudioCaptureMixer {
 
     /// Reads and mixes the next `out.len()` samples from active streams.
     pub fn read_mixed_chunk(&mut self, out: &mut [i16]) {
+        self.read_recording_chunk(out, None);
+    }
+
+    pub(crate) fn read_recording_chunk(
+        &mut self,
+        out: &mut [i16],
+        sources: Option<(&mut [i16], &mut [i16])>,
+    ) {
         if self.desktop_scratch.len() != out.len() {
             self.desktop_scratch.resize(out.len(), 0);
         }
@@ -272,6 +280,10 @@ impl AudioCaptureMixer {
             self.mic_volume,
             out,
         );
+        if let Some((desktop, mic)) = sources {
+            mix_pcm_buffers(&self.desktop_scratch, self.desktop_volume, &[], 0.0, desktop);
+            mix_pcm_buffers(&[], 0.0, &self.mic_scratch, self.mic_volume, mic);
+        }
     }
 
     /// Unmuted raw desktop peak level (`0.0..=1.0`) for voice/sound notifications.

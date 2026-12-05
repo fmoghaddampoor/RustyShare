@@ -1,4 +1,6 @@
-use crate::capture::{copy_text_to_clipboard, CaptureRect, MonitorInfo, WindowInfo};
+use crate::capture::{
+    copy_text_to_clipboard, get_child_control_rect_at, CaptureRect, MonitorInfo, WindowInfo,
+};
 use crate::editor::{rasterize_annotations, Annotation, AnnotationStyle, AnnotationTool, EditorDocument};
 use crate::ui::editor_canvas::{
     build_in_progress_annotation, paint_annotations_preview_with_effects, render_editor_save_bar,
@@ -16,6 +18,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureOverlayPurpose {
     SnapshotAnnotate,
+    SnapshotLight,
+    PinRegion,
     OcrRegion,
     ScanQrRegion,
     ScreenRuler,
@@ -24,6 +28,28 @@ pub enum CaptureOverlayPurpose {
     PickGifRegion,
     PickScrollingRegion,
     PickAutoCaptureRegion,
+}
+
+/// Shape mode used when capturing a region in the overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegionShape {
+    #[default]
+    Rectangle,
+    Ellipse,
+    Freehand,
+    Polygon,
+}
+
+impl RegionShape {
+    /// Short button label.
+    pub fn label(self) -> &'static str {
+        match self {
+            RegionShape::Rectangle => "Rect",
+            RegionShape::Ellipse => "Ellipse",
+            RegionShape::Freehand => "Freehand",
+            RegionShape::Polygon => "Polygon",
+        }
+    }
 }
 
 /// Outcome returned when the user completes or cancels the fullscreen overlay.
@@ -77,12 +103,15 @@ pub struct CaptureOverlayState {
     desktop_texture: TextureHandle,
     loupe_texture: TextureHandle,
     last_loupe_px: Option<(u32, u32)>,
-    last_hover_query: Option<(i32, i32, bool)>,
+    last_hover_query: Option<(i32, i32, bool, bool)>,
     monitors: Vec<MonitorInfo>,
     windows: Vec<WindowInfo>,
     anchor_monitor: CaptureRect,
     hovered_target: Option<(String, CaptureRect)>,
     selection: Option<CaptureRect>,
+    region_shape: RegionShape,
+    lasso_points: Vec<[f32; 2]>,
+    polygon_points: Vec<[f32; 2]>,
     drag_phase: DragPhase,
     region_start: Option<Pos2>,
     click_start_screen: Option<Pos2>,
@@ -138,6 +167,9 @@ impl CaptureOverlayState {
             anchor_monitor,
             hovered_target: None,
             selection: None,
+            region_shape: RegionShape::Rectangle,
+            lasso_points: Vec::new(),
+            polygon_points: Vec::new(),
             drag_phase: DragPhase::Idle,
             region_start: None,
             click_start_screen: None,
@@ -155,7 +187,18 @@ impl CaptureOverlayState {
         }
     }
 
-    fn resolve_hover_target(&self, vx: i32, vy: i32, shift_held: bool) -> (String, CaptureRect) {
+    fn resolve_hover_target(
+        &self,
+        vx: i32,
+        vy: i32,
+        shift_held: bool,
+        ctrl_held: bool,
+    ) -> (String, CaptureRect) {
+        if ctrl_held {
+            if let Some((lbl, r)) = get_child_control_rect_at(vx, vy) {
+                return (truncate_title(&lbl, 44), r);
+            }
+        }
         if !shift_held {
             if let Some(win) = self.windows.iter().find(|w| w.rect.contains_point(vx, vy)) {
                 return (truncate_title(&win.title, 44), win.rect);
@@ -170,11 +213,16 @@ impl CaptureOverlayState {
     fn complete_capture_rect(&mut self, rect: CaptureRect) -> OverlayOutcome {
         self.last_completed_rect = Some(rect);
         match self.purpose {
-            CaptureOverlayPurpose::SnapshotAnnotate => OverlayOutcome::SnapshotCompleted {
-                image: self.crop_and_flatten(rect),
-                copy_to_clipboard: true,
-                save_to_file: true,
-            },
+            CaptureOverlayPurpose::SnapshotAnnotate | CaptureOverlayPurpose::SnapshotLight => {
+                OverlayOutcome::SnapshotCompleted {
+                    image: self.crop_and_flatten(rect),
+                    copy_to_clipboard: true,
+                    save_to_file: true,
+                }
+            }
+            CaptureOverlayPurpose::PinRegion => {
+                OverlayOutcome::PinImage(self.crop_and_flatten(rect))
+            }
             CaptureOverlayPurpose::OcrRegion => {
                 OverlayOutcome::OcrRegionImage(self.crop_and_flatten(rect))
             }
@@ -184,9 +232,11 @@ impl CaptureOverlayState {
             CaptureOverlayPurpose::ScreenRuler => {
                 let diag = ((rect.width as f64).hypot(rect.height as f64)).max(0.0);
                 let angle = (rect.height as f64).atan2(rect.width as f64).to_degrees();
+                let cm = diag / 96.0 * 2.54;
+                let inches = diag / 96.0;
                 let summary = format!(
-                    "X: {}, Y: {}, W: {} px, H: {} px, Dist: {:.1} px, Angle: {:.1}°",
-                    rect.x, rect.y, rect.width, rect.height, diag, angle
+                    "X: {}, Y: {}, W: {} px, H: {} px, Dist: {:.1} px ({:.2} cm / {:.2} in), Angle: {:.1}°",
+                    rect.x, rect.y, rect.width, rect.height, diag, cm, inches, angle
                 );
                 let _ = copy_text_to_clipboard(&summary);
                 OverlayOutcome::RulerMeasured(summary)
@@ -220,6 +270,7 @@ impl CaptureOverlayState {
             copy_hex,
             shift_held,
             alt_held,
+            ctrl_held,
             hover_pos,
             right_clicked,
             arrow_delta,
@@ -249,6 +300,7 @@ impl CaptureOverlayState {
                 !i.modifiers.ctrl && i.key_pressed(egui::Key::C),
                 i.modifiers.shift,
                 i.modifiers.alt,
+                i.modifiers.ctrl,
                 i.pointer.hover_pos(),
                 i.pointer.secondary_clicked(),
                 (dx, dy),
@@ -331,8 +383,18 @@ impl CaptureOverlayState {
                 });
 
                 if right_clicked && !pointer_over_toolbar && self.pending_text.is_none() {
-                    if self.selection.is_some() {
+                    if self.region_shape == RegionShape::Polygon && self.polygon_points.len() >= 3 {
+                        if let Some(poly_rect) = bounding_rect_from_points(
+                            &self.polygon_points,
+                            self.virtual_rect.x,
+                            self.virtual_rect.y,
+                        ) {
+                            self.selection = Some(poly_rect);
+                        }
+                    } else if self.selection.is_some() || !self.polygon_points.is_empty() {
                         self.selection = None;
+                        self.lasso_points.clear();
+                        self.polygon_points.clear();
                         self.annot_doc.annotations.clear();
                         self.annot_doc.next_step_number = 1;
                     } else {
@@ -348,10 +410,11 @@ impl CaptureOverlayState {
                         let px = to_pixel(pos);
                         let vx = self.virtual_rect.x + px[0].round() as i32;
                         let vy = self.virtual_rect.y + px[1].round() as i32;
-                        let query = (vx, vy, shift_held);
+                        let query = (vx, vy, shift_held, ctrl_held);
                         if self.last_hover_query != Some(query) {
                             self.last_hover_query = Some(query);
-                            self.hovered_target = Some(self.resolve_hover_target(vx, vy, shift_held));
+                            self.hovered_target =
+                                Some(self.resolve_hover_target(vx, vy, shift_held, ctrl_held));
                         }
                     } else if self.hovered_target.is_none() {
                         self.hovered_target = Some((
@@ -377,9 +440,14 @@ impl CaptureOverlayState {
                 }
 
                 if !pointer_over_toolbar || self.drag_phase != DragPhase::Idle {
-                    if let Some(clicked_outcome) =
-                        self.handle_pointer(&resp, to_pixel, &capture_rect_to_screen, hover_pos, shift_held)
-                    {
+                    if let Some(clicked_outcome) = self.handle_pointer(
+                        &resp,
+                        to_pixel,
+                        &capture_rect_to_screen,
+                        hover_pos,
+                        shift_held,
+                        ctrl_held,
+                    ) {
                         outcome = clicked_outcome;
                     }
                 }
@@ -392,7 +460,7 @@ impl CaptureOverlayState {
                     let sel_screen = capture_rect_to_screen(sel);
                     paint_dim_around_rect(&painter, screen_rect, sel_screen, dim);
 
-                    // Crisp ShareX cyan border + corner handles
+                    // Crisp ShareX cyan border + shape preview + corner handles
                     let border_col = Color32::from_rgb(56, 189, 248);
                     painter.rect_stroke(
                         sel_screen,
@@ -400,6 +468,45 @@ impl CaptureOverlayState {
                         Stroke::new(2.0_f32, border_col),
                         StrokeKind::Outside,
                     );
+                    if self.region_shape == RegionShape::Ellipse {
+                        let pts: Vec<Pos2> = (0..48)
+                            .map(|i| {
+                                let a = (i as f32 / 48.0) * std::f32::consts::TAU;
+                                Pos2::new(
+                                    sel_screen.center().x + a.cos() * sel_screen.width() * 0.5,
+                                    sel_screen.center().y + a.sin() * sel_screen.height() * 0.5,
+                                )
+                            })
+                            .collect();
+                        painter.add(egui::Shape::closed_line(
+                            pts,
+                            Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
+                        ));
+                    } else if self.region_shape == RegionShape::Freehand
+                        && self.lasso_points.len() >= 2
+                    {
+                        let pts: Vec<Pos2> = self
+                            .lasso_points
+                            .iter()
+                            .map(|p| to_screen(p[0], p[1]))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(
+                            pts,
+                            Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
+                        ));
+                    } else if self.region_shape == RegionShape::Polygon
+                        && self.polygon_points.len() >= 2
+                    {
+                        let pts: Vec<Pos2> = self
+                            .polygon_points
+                            .iter()
+                            .map(|p| to_screen(p[0], p[1]))
+                            .collect();
+                        painter.add(egui::Shape::closed_line(
+                            pts,
+                            Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
+                        ));
+                    }
                     for corner in [
                         sel_screen.left_top(),
                         sel_screen.right_top(),
@@ -427,9 +534,11 @@ impl CaptureOverlayState {
                             [a, b],
                             Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
                         );
+                        let cm = diag / 96.0 * 2.54;
+                        let inches = diag / 96.0;
                         let ruler_txt = format!(
-                            "W: {} px  H: {} px  ·  Dist: {:.1} px  ·  Angle: {:.1}°  (Enter: Copy & Close)",
-                            sel.width, sel.height, diag, angle
+                            "W: {} px  H: {} px  ·  Dist: {:.1} px ({:.2} cm / {:.2} in)  ·  Angle: {:.1}°  (Enter: Copy & Close)",
+                            sel.width, sel.height, diag, cm, inches, angle
                         );
                         let badge_r = Rect::from_min_size(
                             Pos2::new(
@@ -457,7 +566,24 @@ impl CaptureOverlayState {
                             Color32::WHITE,
                         );
                     }
-                } else if self.active_tool == AnnotationTool::Select {
+                } else {
+                    if self.region_shape == RegionShape::Polygon && !self.polygon_points.is_empty() {
+                        let mut pts: Vec<Pos2> = self
+                            .polygon_points
+                            .iter()
+                            .map(|p| to_screen(p[0], p[1]))
+                            .collect();
+                        if let Some(hp) = hover_pos {
+                            pts.push(hp);
+                        }
+                        if pts.len() >= 2 {
+                            painter.add(egui::Shape::line(
+                                pts,
+                                Stroke::new(2.0_f32, Color32::from_rgb(250, 204, 21)),
+                            ));
+                        }
+                    }
+                    if self.active_tool == AnnotationTool::Select {
                     if let Some((ref target_label, target_rect)) = self.hovered_target {
                         let target_screen = capture_rect_to_screen(target_rect);
                         paint_dim_around_rect(&painter, screen_rect, target_screen, dim);
@@ -525,6 +651,7 @@ impl CaptureOverlayState {
                     } else {
                         painter.rect_filled(screen_rect, CornerRadius::ZERO, dim);
                     }
+                }
                 }
 
                 // Render live annotations either inside selection or directly over desktop
@@ -652,6 +779,72 @@ impl CaptureOverlayState {
                             }
                         });
 
+                    // Region Shape & Fixed Preset strip directly below Save bar
+                    let shape_pos = Pos2::new(anchor_screen.min.x + 14.0, save_area.response.rect.max.y + 6.0);
+                    Area::new(Id::new("overlay_shape_bar"))
+                        .order(Order::Foreground)
+                        .fixed_pos(shape_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(palette.toolbar_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new("Shape:")
+                                                .size(11.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                        for shape in [
+                                            RegionShape::Rectangle,
+                                            RegionShape::Ellipse,
+                                            RegionShape::Freehand,
+                                            RegionShape::Polygon,
+                                        ] {
+                                            let active = self.region_shape == shape;
+                                            let btn = egui::Button::new(
+                                                RichText::new(shape.label()).size(11.0).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    palette.text_primary
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                palette.accent
+                                            } else {
+                                                palette.card_header_bg
+                                            })
+                                            .min_size(Vec2::new(42.0, 20.0));
+                                            if ui.add(btn).clicked() {
+                                                self.region_shape = shape;
+                                                self.lasso_points.clear();
+                                                self.polygon_points.clear();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if with_usage_tip(
+                                            ui.small_button("1280×720"),
+                                            "Fixed 720p Region",
+                                            "Places a centered 1280×720 selection rectangle you can drag.",
+                                        )
+                                        .clicked()
+                                        {
+                                            let cx = self.anchor_monitor.x + (self.anchor_monitor.width as i32 - 1280) / 2;
+                                            let cy = self.anchor_monitor.y + (self.anchor_monitor.height as i32 - 720) / 2;
+                                            self.selection = Some(CaptureRect::new(
+                                                cx.max(self.virtual_rect.x),
+                                                cy.max(self.virtual_rect.y),
+                                                1280.min(self.anchor_monitor.width),
+                                                720.min(self.anchor_monitor.height),
+                                            ));
+                                        }
+                                    });
+                                });
+                        });
+
                     // Top-center Edit Tools dock
                     let tools_w_id = Id::new("overlay_tools_w");
                     let cached_tools_w = ctx.data(|d| d.get_temp::<f32>(tools_w_id)).unwrap_or(620.0);
@@ -740,7 +933,10 @@ impl CaptureOverlayState {
                         };
                     }
                 }
-                CaptureOverlayPurpose::OcrRegion | CaptureOverlayPurpose::ScanQrRegion => {
+                CaptureOverlayPurpose::OcrRegion
+                | CaptureOverlayPurpose::ScanQrRegion
+                | CaptureOverlayPurpose::SnapshotLight
+                | CaptureOverlayPurpose::PinRegion => {
                     if let Some(sel) = self.selection {
                         outcome = self.complete_capture_rect(sel);
                     }
@@ -976,6 +1172,7 @@ impl CaptureOverlayState {
         rect_to_screen: G,
         hover_pos: Option<Pos2>,
         shift_held: bool,
+        ctrl_held: bool,
     ) -> Option<OverlayOutcome>
     where
         F: Fn(Pos2) -> [f32; 2],
@@ -992,13 +1189,20 @@ impl CaptureOverlayState {
                     let _ = copy_text_to_clipboard(&hex);
                     return Some(OverlayOutcome::ColorPicked(hex));
                 }
+                if self.region_shape == RegionShape::Polygon
+                    && self.selection.is_none()
+                    && self.purpose == CaptureOverlayPurpose::SnapshotAnnotate
+                {
+                    self.polygon_points.push(p);
+                    return None;
+                }
                 if self.selection.is_none() && self.active_tool == AnnotationTool::Select {
                     let vx = self.virtual_rect.x + p[0].round() as i32;
                     let vy = self.virtual_rect.y + p[1].round() as i32;
                     let (_, target_rect) = self
                         .hovered_target
                         .clone()
-                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held));
+                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held, ctrl_held));
                     match self.purpose {
                         CaptureOverlayPurpose::PickVideoRegion
                         | CaptureOverlayPurpose::PickGifRegion
@@ -1068,6 +1272,9 @@ impl CaptureOverlayState {
                     } else {
                         self.drag_phase = DragPhase::SelectingRegion;
                         self.region_start = Some(pos);
+                        if self.region_shape == RegionShape::Freehand {
+                            self.lasso_points = vec![p];
+                        }
                         self.annot_doc.annotations.clear();
                         self.annot_doc.next_step_number = 1;
                     }
@@ -1110,7 +1317,24 @@ impl CaptureOverlayState {
             if let Some(pos) = resp.interact_pointer_pos() {
                 match self.drag_phase {
                     DragPhase::SelectingRegion => {
-                        if let Some(start) = self.region_start {
+                        if self.region_shape == RegionShape::Freehand {
+                            let c_px = to_pixel(pos);
+                            let push = self.lasso_points.last().is_none_or(|last| {
+                                let dx = c_px[0] - last[0];
+                                let dy = c_px[1] - last[1];
+                                dx * dx + dy * dy >= 6.0
+                            });
+                            if push {
+                                self.lasso_points.push(c_px);
+                            }
+                            if let Some(bbox) = bounding_rect_from_points(
+                                &self.lasso_points,
+                                self.virtual_rect.x,
+                                self.virtual_rect.y,
+                            ) {
+                                self.selection = Some(bbox);
+                            }
+                        } else if let Some(start) = self.region_start {
                             if start.distance(pos) >= 6.0 {
                                 let s_px = to_pixel(start);
                                 let c_px = to_pixel(pos);
@@ -1245,7 +1469,7 @@ impl CaptureOverlayState {
                     let (_, target_rect) = self
                         .hovered_target
                         .clone()
-                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held));
+                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held, ctrl_held));
                     match self.purpose {
                         CaptureOverlayPurpose::PickVideoRegion
                         | CaptureOverlayPurpose::PickGifRegion
@@ -1257,6 +1481,13 @@ impl CaptureOverlayState {
                         _ => {
                             click_outcome = Some(self.complete_capture_rect(target_rect));
                         }
+                    }
+                } else if matches!(
+                    self.purpose,
+                    CaptureOverlayPurpose::SnapshotLight | CaptureOverlayPurpose::PinRegion
+                ) {
+                    if let Some(sel) = self.selection {
+                        click_outcome = Some(self.complete_capture_rect(sel));
                     }
                 }
             } else if self.drag_phase == DragPhase::DrawingAnnotation {
@@ -1307,8 +1538,103 @@ impl CaptureOverlayState {
                 a
             })
             .collect();
-        rasterize_annotations(&cropped, &translated)
+        let mut flat = rasterize_annotations(&cropped, &translated);
+        let shape_pts: Vec<[f32; 2]> = match self.region_shape {
+            RegionShape::Freehand => self
+                .lasso_points
+                .iter()
+                .map(|p| [p[0] - local_x as f32, p[1] - local_y as f32])
+                .collect(),
+            RegionShape::Polygon => self
+                .polygon_points
+                .iter()
+                .map(|p| [p[0] - local_x as f32, p[1] - local_y as f32])
+                .collect(),
+            _ => Vec::new(),
+        };
+        mask_image_to_shape(&mut flat, self.region_shape, &shape_pts);
+        flat
     }
+}
+
+/// Computes the screen bounding box covering a sequence of virtual-relative drag points.
+pub fn bounding_rect_from_points(pts: &[[f32; 2]], virt_x: i32, virt_y: i32) -> Option<CaptureRect> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &[px, py] in pts {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let w = (max_x - min_x).round().max(4.0) as u32;
+    let h = (max_y - min_y).round().max(4.0) as u32;
+    Some(CaptureRect::new(
+        virt_x + min_x.floor() as i32,
+        virt_y + min_y.floor() as i32,
+        w,
+        h,
+    ))
+}
+
+/// Masks `img` outside an Ellipse, Freehand lasso, or Polygon region by clearing outer alpha to 0.
+pub fn mask_image_to_shape(img: &mut RgbaImage, shape: RegionShape, poly_local: &[[f32; 2]]) {
+    let w = img.width();
+    let h = img.height();
+    match shape {
+        RegionShape::Rectangle => {}
+        RegionShape::Ellipse => {
+            let rx = (w as f32 * 0.5).max(1.0);
+            let ry = (h as f32 * 0.5).max(1.0);
+            for y in 0..h {
+                let dy = (y as f32 + 0.5 - ry) / ry;
+                for x in 0..w {
+                    let dx = (x as f32 + 0.5 - rx) / rx;
+                    if dx * dx + dy * dy > 1.0 {
+                        img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                    }
+                }
+            }
+        }
+        RegionShape::Freehand | RegionShape::Polygon => {
+            if poly_local.len() < 3 {
+                return;
+            }
+            for y in 0..h {
+                let py = y as f32 + 0.5;
+                for x in 0..w {
+                    let px = x as f32 + 0.5;
+                    if !point_in_polygon(px, py, poly_local) {
+                        img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = poly[i][0];
+        let yi = poly[i][1];
+        let xj = poly[j][0];
+        let yj = poly[j][1];
+        let intersect = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 fn paint_dim_around_rect(painter: &egui::Painter, outer: Rect, inner: Rect, dim: Color32) {

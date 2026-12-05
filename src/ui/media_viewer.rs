@@ -1,5 +1,6 @@
 use crate::history::{HistoryEntry, MediaKind};
-use crate::playback::{AudioPlayer, GifPlayer, VideoPlayer};
+use crate::playback::{AudioPlayer, GifPlayer, VideoAudioWaveform, VideoPlayer};
+use crate::tools::ReverseSearchEngine;
 use crate::ui::icons::{icon_square_button, SidebarIcon};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
 use egui::{Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
@@ -19,6 +20,13 @@ pub enum MediaViewerEvent {
     OpenExternal(PathBuf),
     UploadEntry(String),
     CopyUrl(String),
+    OpenUrl(String),
+    DeleteRemote(String),
+    PrintImage(PathBuf),
+    ReverseImageSearch {
+        id: String,
+        engine: ReverseSearchEngine,
+    },
     TrimVideo {
         source: PathBuf,
         start_secs: f64,
@@ -123,6 +131,14 @@ impl MediaViewerState {
             },
         };
         Self { entry, media }
+    }
+
+    /// Returns `true` when viewing a video whose background audio waveform scan has finished.
+    pub fn is_video_waveform_ready(&self) -> bool {
+        match &self.media {
+            LoadedMedia::Video { player, .. } => player.waveform_snapshot().is_some(),
+            _ => true,
+        }
     }
 
     /// Renders the viewer/replayer UI and returns any user-triggered event.
@@ -254,6 +270,27 @@ impl MediaViewerState {
                             {
                                 event = Some(MediaViewerEvent::CopyUrl(url.clone()));
                             }
+                            if with_usage_tip(
+                                ui.button("Open URL"),
+                                "Open uploaded URL in browser",
+                                &format!("Click to open {url} in your default browser."),
+                            )
+                            .clicked()
+                            {
+                                event = Some(MediaViewerEvent::OpenUrl(url.clone()));
+                            }
+                            if let Some(ref del) = self.entry.deletion_url {
+                                let _ = del;
+                                if with_usage_tip(
+                                    ui.button("Delete Remote"),
+                                    "Delete uploaded file on remote host",
+                                    "Sends a delete request to the host's recorded deletion URL.",
+                                )
+                                .clicked()
+                                {
+                                    event = Some(MediaViewerEvent::DeleteRemote(self.entry.id.clone()));
+                                }
+                            }
                         }
                         if with_usage_tip(
                             ui.button("Upload"),
@@ -266,6 +303,29 @@ impl MediaViewerState {
                         }
                         match &mut self.media {
                             LoadedMedia::Image { image, .. } => {
+                                if with_usage_tip(
+                                    ui.button("Print"),
+                                    "Print image",
+                                    "Opens Windows print dialog for this image.",
+                                )
+                                .clicked()
+                                {
+                                    event = Some(MediaViewerEvent::PrintImage(
+                                        self.entry.file_path.clone(),
+                                    ));
+                                }
+                                if with_usage_tip(
+                                    ui.button("Lens Search"),
+                                    "Reverse image search",
+                                    "Uploads if needed or searches the uploaded image URL in Google Lens.",
+                                )
+                                .clicked()
+                                {
+                                    event = Some(MediaViewerEvent::ReverseImageSearch {
+                                        id: self.entry.id.clone(),
+                                        engine: ReverseSearchEngine::GoogleLens,
+                                    });
+                                }
                                 if with_usage_tip(
                                     ui.button("Pin to Screen"),
                                     "Pin floating reference window",
@@ -638,9 +698,12 @@ impl MediaViewerState {
                 }
                 if player.is_playing() {
                     ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                } else if player.has_audio() && player.waveform_snapshot().is_none() {
+                    // Keep refreshing briefly while background audio scan finishes for paused videos.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 }
 
-                let ctrl_h = if *show_trim_bar { 104.0 } else { 56.0 };
+                let ctrl_h = if *show_trim_bar { 154.0 } else { 106.0 };
                 let canvas_h = (ui.available_height() - ctrl_h).max(160.0);
                 let avail = Vec2::new(ui.available_width(), canvas_h);
                 ui.allocate_ui(avail, |ui| {
@@ -743,6 +806,15 @@ impl MediaViewerState {
                                 player.set_looping(looping);
                             }
                         });
+                        ui.add_space(4.0);
+                        render_video_audio_waveform_strip(
+                            ui,
+                            palette,
+                            player,
+                            *show_trim_bar,
+                            *trim_start,
+                            *trim_end,
+                        );
                         if *show_trim_bar {
                             ui.add_space(4.0);
                             ui.separator();
@@ -955,4 +1027,219 @@ fn format_mm_ss(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{m:02}:{s:02}")
+}
+
+fn render_video_audio_waveform_strip(
+    ui: &mut Ui,
+    palette: &AppPalette,
+    player: &VideoPlayer,
+    show_trim_bar: bool,
+    trim_start: f64,
+    trim_end: f64,
+) {
+    let strip_height = 34.0;
+    let snapshot: Option<VideoAudioWaveform> = player.waveform_snapshot();
+    let live_level = player.live_audio_level().clamp(0.0, 1.0);
+    let duration_secs = player.duration_secs().max(0.1);
+    let progress = (player.current_time_secs() / duration_secs).clamp(0.0, 1.0) as f32;
+
+    ui.horizontal(|ui| {
+        let (status_label, status_color, status_detail) = if !player.has_audio() {
+            ("No Audio", palette.text_secondary, "No audio track in clip")
+        } else {
+            match snapshot.as_ref() {
+                None => ("Scanning...", palette.warning, "Reading audio waveform"),
+                Some(wf) if wf.has_audible_sound => {
+                    ("Sound", palette.success, "Audio waveform detected")
+                }
+                Some(_) => ("Silent", palette.text_secondary, "Audio track has silence only"),
+            }
+        };
+
+        // Compact VU meter + status badge so muted playback still shows live sound presence.
+        let (meter_rect, meter_resp) =
+            ui.allocate_exact_size(Vec2::new(8.0, strip_height), egui::Sense::hover());
+        with_usage_tip(
+            meter_resp,
+            "Live audio output meter",
+            "Pulses with the video's decoded sound level even when speakers are muted or off.",
+        );
+        let painter = ui.painter();
+        painter.rect_filled(meter_rect, CornerRadius::same(3), palette.window_bg);
+        painter.rect_stroke(
+            meter_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, palette.card_border),
+            egui::StrokeKind::Inside,
+        );
+        if live_level > 0.01 {
+            let meter_inner = meter_rect.shrink(1.5);
+            let fill_h = (meter_inner.height() * live_level).max(3.0);
+            let fill_rect = egui::Rect::from_min_max(
+                egui::pos2(meter_inner.min.x, meter_inner.max.y - fill_h),
+                meter_inner.max,
+            );
+            let meter_col = if live_level > 0.78 {
+                palette.warning
+            } else {
+                palette.success
+            };
+            painter.rect_filled(fill_rect, CornerRadius::same(2), meter_col);
+        }
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(92.0, strip_height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(status_label)
+                        .size(11.5)
+                        .strong()
+                        .color(status_color),
+                );
+                let sub_text = if player.has_audio() && player.is_muted() {
+                    "Muted view"
+                } else {
+                    status_detail
+                };
+                ui.label(
+                    RichText::new(sub_text)
+                        .size(9.5)
+                        .color(palette.text_secondary),
+                );
+            },
+        );
+
+        let wave_w = ui.available_width().max(80.0);
+        let (wave_rect, raw_resp) =
+            ui.allocate_exact_size(Vec2::new(wave_w, strip_height), egui::Sense::click_and_drag());
+        let wave_resp = with_usage_tip(
+            raw_resp,
+            "Video audio waveform",
+            "Displays sound waves across the full recording even with speakers off. Click or drag to seek.",
+        );
+
+        let wave_painter = ui.painter_at(wave_rect);
+        wave_painter.rect_filled(wave_rect, CornerRadius::same(4), palette.window_bg);
+        wave_painter.rect_stroke(
+            wave_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, palette.card_border),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner = wave_rect.shrink2(Vec2::new(4.0, 3.0));
+        let baseline_col = Color32::from_rgba_unmultiplied(
+            palette.card_border.r(),
+            palette.card_border.g(),
+            palette.card_border.b(),
+            120,
+        );
+        wave_painter.line_segment(
+            [
+                egui::pos2(inner.min.x, inner.center().y),
+                egui::pos2(inner.max.x, inner.center().y),
+            ],
+            Stroke::new(1.0_f32, baseline_col),
+        );
+
+        if show_trim_bar && duration_secs > 0.05 {
+            let start_frac = (trim_start / duration_secs).clamp(0.0, 1.0) as f32;
+            let end_frac = (trim_end / duration_secs).clamp(start_frac as f64, 1.0) as f32;
+            let trim_rect = egui::Rect::from_min_max(
+                egui::pos2(inner.min.x + start_frac * inner.width(), inner.min.y),
+                egui::pos2(inner.min.x + end_frac * inner.width(), inner.max.y),
+            );
+            let trim_fill = Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                32,
+            );
+            wave_painter.rect_filled(trim_rect, CornerRadius::same(2), trim_fill);
+        }
+
+        match snapshot.as_ref() {
+            Some(wf) if wf.has_audible_sound && !wf.peaks.is_empty() => {
+                let count = wf.peaks.len();
+                let step = inner.width() / (count as f32);
+                let bar_w = (step * 0.65).clamp(1.5, 6.0);
+                let max_bar_h = (inner.height() - 2.0).max(4.0);
+                let unplayed_col = Color32::from_rgba_unmultiplied(
+                    palette.success.r(),
+                    palette.success.g(),
+                    palette.success.b(),
+                    185,
+                );
+                for (idx, &amp) in wf.peaks.iter().enumerate() {
+                    let frac = (idx as f32 + 0.5) / (count as f32);
+                    let cx = inner.min.x + frac * inner.width();
+                    let h = if amp <= 0.001 {
+                        2.0
+                    } else {
+                        (amp * max_bar_h).clamp(3.0, max_bar_h)
+                    };
+                    let col = if amp <= 0.001 {
+                        palette.card_border
+                    } else if frac <= progress {
+                        palette.accent
+                    } else {
+                        unplayed_col
+                    };
+                    let bar_rect = egui::Rect::from_center_size(
+                        egui::pos2(cx, inner.center().y),
+                        Vec2::new(bar_w, h),
+                    );
+                    wave_painter.rect_filled(bar_rect, CornerRadius::same(1), col);
+                }
+            }
+            Some(wf) => {
+                let empty_msg = if wf.has_audio_stream {
+                    "Audio track contains silence only"
+                } else {
+                    "Video has no audio stream"
+                };
+                wave_painter.text(
+                    inner.center(),
+                    egui::Align2::CENTER_CENTER,
+                    empty_msg,
+                    egui::FontId::proportional(10.5),
+                    palette.text_secondary,
+                );
+            }
+            None => {
+                wave_painter.text(
+                    inner.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Scanning audio waveform...",
+                    egui::FontId::proportional(10.5),
+                    palette.text_secondary,
+                );
+            }
+        }
+
+        let playhead_x = inner.min.x + progress * inner.width();
+        wave_painter.line_segment(
+            [
+                egui::pos2(playhead_x, wave_rect.min.y + 2.0),
+                egui::pos2(playhead_x, wave_rect.max.y - 2.0),
+            ],
+            Stroke::new(1.5_f32, Color32::WHITE),
+        );
+        if live_level > 0.02 && player.is_playing() {
+            wave_painter.circle_filled(
+                egui::pos2(playhead_x, wave_rect.min.y + 4.0),
+                (2.2 + live_level * 2.0).min(4.0),
+                palette.success,
+            );
+        }
+
+        if wave_resp.clicked() || wave_resp.dragged() {
+            if let Some(pos) = wave_resp.interact_pointer_pos() {
+                let frac = ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                player.seek((frac as f64) * duration_secs);
+            }
+        }
+    });
 }

@@ -1,5 +1,6 @@
 use crate::capture::CaptureRect;
 use crate::editor::rasterizer::{draw_text_onto_rgba, rasterize_annotations};
+use crate::tools::auto_crop_image;
 use image::{imageops, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
@@ -11,11 +12,13 @@ pub enum AnnotationTool {
     Ellipse,
     Line,
     Arrow,
+    CurvedArrow,
     Freehand,
     Highlighter,
     Text,
     SpeechBalloon,
     StepBadge,
+    Sticker,
     Blur,
     Pixelate,
     Spotlight,
@@ -35,11 +38,13 @@ impl AnnotationTool {
             AnnotationTool::Ellipse => "Ellipse",
             AnnotationTool::Line => "Line",
             AnnotationTool::Arrow => "Arrow",
+            AnnotationTool::CurvedArrow => "Curved Arrow",
             AnnotationTool::Freehand => "Freehand Pen",
             AnnotationTool::Highlighter => "Highlighter",
             AnnotationTool::Text => "Text",
             AnnotationTool::SpeechBalloon => "Speech Balloon",
             AnnotationTool::StepBadge => "Step Number",
+            AnnotationTool::Sticker => "Sticker / Stamp",
             AnnotationTool::Blur => "Blur",
             AnnotationTool::Pixelate => "Pixelate",
             AnnotationTool::Spotlight => "Spotlight (Dim Outside)",
@@ -59,11 +64,13 @@ impl AnnotationTool {
             AnnotationTool::Ellipse => "Oval",
             AnnotationTool::Line => "Line",
             AnnotationTool::Arrow => "Arr",
+            AnnotationTool::CurvedArrow => "Curv",
             AnnotationTool::Freehand => "Pen",
             AnnotationTool::Highlighter => "Hi",
             AnnotationTool::Text => "T",
             AnnotationTool::SpeechBalloon => "Msg",
             AnnotationTool::StepBadge => "#1",
+            AnnotationTool::Sticker => "Stkr",
             AnnotationTool::Blur => "Blur",
             AnnotationTool::Pixelate => "Pix",
             AnnotationTool::Spotlight => "Spot",
@@ -76,8 +83,144 @@ impl AnnotationTool {
     }
 }
 
+/// Built-in vector sticker stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StickerKind {
+    #[default]
+    Check,
+    Cross,
+    Star,
+    Warning,
+    Info,
+    Cursor,
+    Heart,
+    Pin,
+}
+
+impl StickerKind {
+    /// All sticker kinds in picker order.
+    pub fn all() -> &'static [StickerKind] {
+        &[
+            StickerKind::Check,
+            StickerKind::Cross,
+            StickerKind::Star,
+            StickerKind::Warning,
+            StickerKind::Info,
+            StickerKind::Cursor,
+            StickerKind::Heart,
+            StickerKind::Pin,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            StickerKind::Check => "Check",
+            StickerKind::Cross => "Cross",
+            StickerKind::Star => "Star",
+            StickerKind::Warning => "Warning",
+            StickerKind::Info => "Info",
+            StickerKind::Cursor => "Cursor",
+            StickerKind::Heart => "Heart",
+            StickerKind::Pin => "Pin",
+        }
+    }
+}
+
+/// Numbering / lettering sequence mode for Step Badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStyle {
+    #[default]
+    Numbers,
+    UpperLetters,
+    LowerLetters,
+}
+
+impl StepStyle {
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            StepStyle::Numbers => "1, 2, 3",
+            StepStyle::UpperLetters => "A, B, C",
+            StepStyle::LowerLetters => "a, b, c",
+        }
+    }
+}
+
+/// Font family preset for text annotations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFamilyChoice {
+    #[default]
+    SegoeUi,
+    Arial,
+    Consolas,
+    Georgia,
+}
+
+impl FontFamilyChoice {
+    /// All supported font families.
+    pub fn all() -> &'static [FontFamilyChoice] {
+        &[
+            FontFamilyChoice::SegoeUi,
+            FontFamilyChoice::Arial,
+            FontFamilyChoice::Consolas,
+            FontFamilyChoice::Georgia,
+        ]
+    }
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            FontFamilyChoice::SegoeUi => "Segoe UI",
+            FontFamilyChoice::Arial => "Arial",
+            FontFamilyChoice::Consolas => "Consolas",
+            FontFamilyChoice::Georgia => "Georgia",
+        }
+    }
+}
+
+/// Seam style for CutOut splice bands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CutoutStyle {
+    #[default]
+    Dashed,
+    Zigzag,
+    Wave,
+}
+
+impl CutoutStyle {
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            CutoutStyle::Dashed => "Dashed",
+            CutoutStyle::Zigzag => "Zigzag",
+            CutoutStyle::Wave => "Wave",
+        }
+    }
+}
+
+/// Formats a 1-based step index using the active `StepStyle`.
+pub fn format_step_value(number: u32, style: StepStyle) -> String {
+    match style {
+        StepStyle::Numbers => number.to_string(),
+        StepStyle::UpperLetters => {
+            let idx = (number.saturating_sub(1) % 26) as u8;
+            ((b'A' + idx) as char).to_string()
+        }
+        StepStyle::LowerLetters => {
+            let idx = (number.saturating_sub(1) % 26) as u8;
+            ((b'a' + idx) as char).to_string()
+        }
+    }
+}
+
 /// Visual styling properties shared by newly created annotations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AnnotationStyle {
     pub stroke_color: [u8; 4],
     pub fill_color: Option<[u8; 4]>,
@@ -86,6 +229,16 @@ pub struct AnnotationStyle {
     pub blur_radius: u32,
     pub pixelate_block_size: u32,
     pub magnifier_zoom: f32,
+    pub opacity: u8,
+    pub font_family: FontFamilyChoice,
+    pub bold: bool,
+    pub italic: bool,
+    pub drop_shadow: bool,
+    pub step_style: StepStyle,
+    pub sticker_kind: StickerKind,
+    pub cutout_style: CutoutStyle,
+    #[serde(default)]
+    pub custom_font_name: Option<String>,
 }
 
 impl Default for AnnotationStyle {
@@ -98,7 +251,25 @@ impl Default for AnnotationStyle {
             blur_radius: 8,
             pixelate_block_size: 12,
             magnifier_zoom: 2.0,
+            opacity: 255,
+            font_family: FontFamilyChoice::SegoeUi,
+            bold: true,
+            italic: false,
+            drop_shadow: true,
+            step_style: StepStyle::Numbers,
+            sticker_kind: StickerKind::Check,
+            cutout_style: CutoutStyle::Dashed,
+            custom_font_name: None,
         }
+    }
+}
+
+impl AnnotationStyle {
+    /// Returns `stroke_color` with `opacity` applied.
+    pub fn effective_stroke_color(&self) -> [u8; 4] {
+        let mut c = self.stroke_color;
+        c[3] = ((c[3] as u16 * self.opacity as u16) / 255) as u8;
+        c
     }
 }
 
@@ -140,6 +311,16 @@ pub enum Annotation {
         color: [u8; 4],
         stroke_width: f32,
     },
+    CurvedArrow {
+        x1: f32,
+        y1: f32,
+        cx: f32,
+        cy: f32,
+        x2: f32,
+        y2: f32,
+        color: [u8; 4],
+        stroke_width: f32,
+    },
     Freehand {
         points: Vec<[f32; 2]>,
         color: [u8; 4],
@@ -157,6 +338,20 @@ pub enum Annotation {
         color: [u8; 4],
         font_size: f32,
         background_color: Option<[u8; 4]>,
+    },
+    StyledText {
+        x: f32,
+        y: f32,
+        text: String,
+        color: [u8; 4],
+        font_size: f32,
+        background_color: Option<[u8; 4]>,
+        font_family: FontFamilyChoice,
+        bold: bool,
+        italic: bool,
+        drop_shadow: bool,
+        #[serde(default)]
+        custom_font_name: Option<String>,
     },
     SpeechBalloon {
         x: f32,
@@ -179,6 +374,21 @@ pub enum Annotation {
         radius: f32,
         fill_color: [u8; 4],
         text_color: [u8; 4],
+    },
+    StepLabel {
+        x: f32,
+        y: f32,
+        label: String,
+        radius: f32,
+        fill_color: [u8; 4],
+        text_color: [u8; 4],
+    },
+    Sticker {
+        x: f32,
+        y: f32,
+        size: f32,
+        kind: StickerKind,
+        color: [u8; 4],
     },
     Blur {
         x: f32,
@@ -249,6 +459,14 @@ impl Annotation {
             Annotation::Line { x1, y1, x2, y2, .. } | Annotation::Arrow { x1, y1, x2, y2, .. } => {
                 (x1.min(*x2) - 8.0, y1.min(*y2) - 8.0, x1.max(*x2) + 8.0, y1.max(*y2) + 8.0)
             }
+            Annotation::CurvedArrow {
+                x1, y1, cx, cy, x2, y2, ..
+            } => (
+                x1.min(*x2).min(*cx) - 8.0,
+                y1.min(*y2).min(*cy) - 8.0,
+                x1.max(*x2).max(*cx) + 8.0,
+                y1.max(*y2).max(*cy) + 8.0,
+            ),
             Annotation::Freehand { points, stroke_width, .. }
             | Annotation::Highlighter { points, stroke_width, .. } => {
                 let pad = stroke_width.max(6.0);
@@ -268,13 +486,19 @@ impl Annotation {
                     (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
                 }
             }
-            Annotation::Text { x, y, text, font_size, .. } => {
+            Annotation::Text { x, y, text, font_size, .. }
+            | Annotation::StyledText { x, y, text, font_size, .. } => {
                 let est_w = (text.chars().count().max(1) as f32) * font_size * 0.65;
                 let est_h = font_size * 1.4;
                 (*x - 4.0, *y - 4.0, *x + est_w + 8.0, *y + est_h + 4.0)
             }
-            Annotation::StepBadge { x, y, radius, .. } => {
+            Annotation::StepBadge { x, y, radius, .. }
+            | Annotation::StepLabel { x, y, radius, .. } => {
                 (*x - *radius, *y - *radius, *x + *radius, *y + *radius)
+            }
+            Annotation::Sticker { x, y, size, .. } => {
+                let half = *size * 0.5;
+                (*x - half, *y - half, *x + half, *y + half)
             }
         }
     }
@@ -291,6 +515,19 @@ impl Annotation {
         let tol_sq = tol * tol;
         let near = |hx: f32, hy: f32| (px - hx) * (px - hx) + (py - hy) * (py - hy) <= tol_sq;
         match self {
+            Annotation::CurvedArrow {
+                x1, y1, cx, cy, x2, y2, ..
+            } => {
+                if near(*x1, *y1) {
+                    Some(AnnotationHandle::Start)
+                } else if near(*cx, *cy) {
+                    Some(AnnotationHandle::ControlPoint)
+                } else if near(*x2, *y2) {
+                    Some(AnnotationHandle::End)
+                } else {
+                    None
+                }
+            }
             Annotation::Line { x1, y1, x2, y2, .. } | Annotation::Arrow { x1, y1, x2, y2, .. } => {
                 if near(*x1, *y1) {
                     Some(AnnotationHandle::Start)
@@ -332,7 +569,16 @@ impl Annotation {
     pub fn apply_handle_drag(&mut self, handle: AnnotationHandle, px: f32, py: f32) {
         match (self, handle) {
             (
-                Annotation::Line { x1, y1, x2, y2, .. } | Annotation::Arrow { x1, y1, x2, y2, .. },
+                Annotation::CurvedArrow { cx, cy, .. },
+                AnnotationHandle::ControlPoint,
+            ) => {
+                *cx = px;
+                *cy = py;
+            }
+            (
+                Annotation::Line { x1, y1, x2, y2, .. }
+                | Annotation::Arrow { x1, y1, x2, y2, .. }
+                | Annotation::CurvedArrow { x1, y1, x2, y2, .. },
                 AnnotationHandle::Start,
             ) => {
                 let _ = (x2, y2);
@@ -340,7 +586,9 @@ impl Annotation {
                 *y1 = py;
             }
             (
-                Annotation::Line { x1, y1, x2, y2, .. } | Annotation::Arrow { x1, y1, x2, y2, .. },
+                Annotation::Line { x1, y1, x2, y2, .. }
+                | Annotation::Arrow { x1, y1, x2, y2, .. }
+                | Annotation::CurvedArrow { x1, y1, x2, y2, .. },
                 AnnotationHandle::End,
             ) => {
                 let _ = (x1, y1);
@@ -396,7 +644,10 @@ impl Annotation {
             Annotation::Rectangle { x, y, .. }
             | Annotation::Ellipse { x, y, .. }
             | Annotation::Text { x, y, .. }
+            | Annotation::StyledText { x, y, .. }
             | Annotation::StepBadge { x, y, .. }
+            | Annotation::StepLabel { x, y, .. }
+            | Annotation::Sticker { x, y, .. }
             | Annotation::Blur { x, y, .. }
             | Annotation::Pixelate { x, y, .. }
             | Annotation::Spotlight { x, y, .. }
@@ -405,6 +656,16 @@ impl Annotation {
             | Annotation::ImageOverlay { x, y, .. } => {
                 *x += dx;
                 *y += dy;
+            }
+            Annotation::CurvedArrow {
+                x1, y1, cx, cy, x2, y2, ..
+            } => {
+                *x1 += dx;
+                *y1 += dy;
+                *cx += dx;
+                *cy += dy;
+                *x2 += dx;
+                *y2 += dy;
             }
             Annotation::SpeechBalloon {
                 x,
@@ -438,6 +699,7 @@ impl Annotation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationHandle {
     Start,
+    ControlPoint,
     End,
     NorthWest,
     NorthEast,
@@ -482,7 +744,10 @@ impl EditorDocument {
             annotations: self.annotations.clone(),
         });
         self.redo_stack.clear();
-        if matches!(annotation, Annotation::StepBadge { .. }) {
+        if matches!(
+            annotation,
+            Annotation::StepBadge { .. } | Annotation::StepLabel { .. }
+        ) {
             self.next_step_number += 1;
         }
         self.annotations.push(annotation);
@@ -565,6 +830,27 @@ impl EditorDocument {
     /// Returns true if redo is available.
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// Returns number of redo steps currently available.
+    pub fn redo_count(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Returns readable descriptions of every recorded undo checkpoint (oldest -> newest).
+    pub fn undo_history_summary(&self) -> Vec<String> {
+        self.undo_stack
+            .iter()
+            .enumerate()
+            .map(|(idx, snap)| {
+                let n = idx + 1;
+                if snap.base_image.is_some() {
+                    format!("#{n}: Canvas / Image Transform ({} annotations)", snap.annotations.len())
+                } else {
+                    format!("#{n}: Annotations State ({} items)", snap.annotations.len())
+                }
+            })
+            .collect()
     }
 
     /// Removes all annotations cleanly (undoable).
@@ -686,8 +972,19 @@ impl EditorDocument {
         self.selected_index = None;
     }
 
-    /// Cuts a horizontal or vertical band out of the image and joins the remaining pieces with a seam line.
+    /// Cuts a horizontal or vertical band out of the image and joins the remaining pieces with a dashed seam line.
     pub fn apply_cutout(&mut self, is_horizontal: bool, start: i32, end: i32) {
+        self.apply_cutout_styled(is_horizontal, start, end, CutoutStyle::Dashed);
+    }
+
+    /// Cuts a horizontal or vertical band out of the image with a `Dashed`, `Zigzag`, or `Wave` seam.
+    pub fn apply_cutout_styled(
+        &mut self,
+        is_horizontal: bool,
+        start: i32,
+        end: i32,
+        cutout_style: CutoutStyle,
+    ) {
         let flat = self.render_flattened();
         let w = flat.width();
         let h = flat.height();
@@ -711,7 +1008,15 @@ impl EditorDocument {
                 imageops::replace(&mut out, &bot, 0, y0 as i64);
             }
             for x in 0..w {
-                let seam_y = (y0 as i32 + (((x / 6) % 2) as i32)).clamp(0, new_h as i32 - 1) as u32;
+                let offset = match cutout_style {
+                    CutoutStyle::Dashed => ((x / 6) % 2) as i32,
+                    CutoutStyle::Zigzag => {
+                        let phase = (x % 12) as i32;
+                        if phase < 6 { phase - 3 } else { 9 - phase }
+                    }
+                    CutoutStyle::Wave => (((x as f32 / 14.0) * std::f32::consts::TAU).sin() * 3.0).round() as i32,
+                };
+                let seam_y = (y0 as i32 + offset).clamp(0, new_h as i32 - 1) as u32;
                 out.put_pixel(x, seam_y, Rgba([220, 226, 236, 255]));
             }
             self.checkpoint_full_undo();
@@ -737,13 +1042,103 @@ impl EditorDocument {
                 imageops::replace(&mut out, &right, x0 as i64, 0);
             }
             for y in 0..h {
-                let seam_x = (x0 as i32 + (((y / 6) % 2) as i32)).clamp(0, new_w as i32 - 1) as u32;
+                let offset = match cutout_style {
+                    CutoutStyle::Dashed => ((y / 6) % 2) as i32,
+                    CutoutStyle::Zigzag => {
+                        let phase = (y % 12) as i32;
+                        if phase < 6 { phase - 3 } else { 9 - phase }
+                    }
+                    CutoutStyle::Wave => (((y as f32 / 14.0) * std::f32::consts::TAU).sin() * 3.0).round() as i32,
+                };
+                let seam_x = (x0 as i32 + offset).clamp(0, new_w as i32 - 1) as u32;
                 out.put_pixel(seam_x, y, Rgba([220, 226, 236, 255]));
             }
             self.checkpoint_full_undo();
             self.base_image = out;
             self.annotations.clear();
             self.selected_index = None;
+        }
+    }
+
+    /// Moves the currently selected annotation to the top of the draw stack.
+    pub fn bring_selected_to_front(&mut self) -> bool {
+        let Some(idx) = self.selected_index else {
+            return false;
+        };
+        if idx + 1 >= self.annotations.len() {
+            return false;
+        }
+        self.checkpoint_undo();
+        let item = self.annotations.remove(idx);
+        self.annotations.push(item);
+        self.selected_index = Some(self.annotations.len() - 1);
+        true
+    }
+
+    /// Moves the currently selected annotation to the bottom of the draw stack.
+    pub fn send_selected_to_back(&mut self) -> bool {
+        let Some(idx) = self.selected_index else {
+            return false;
+        };
+        if idx == 0 || idx >= self.annotations.len() {
+            return false;
+        }
+        self.checkpoint_undo();
+        let item = self.annotations.remove(idx);
+        self.annotations.insert(0, item);
+        self.selected_index = Some(0);
+        true
+    }
+
+    /// Moves the currently selected annotation one step forward in Z-order.
+    pub fn move_selected_up(&mut self) -> bool {
+        let Some(idx) = self.selected_index else {
+            return false;
+        };
+        if idx + 1 >= self.annotations.len() {
+            return false;
+        }
+        self.checkpoint_undo();
+        self.annotations.swap(idx, idx + 1);
+        self.selected_index = Some(idx + 1);
+        true
+    }
+
+    /// Moves the currently selected annotation one step backward in Z-order.
+    pub fn move_selected_down(&mut self) -> bool {
+        let Some(idx) = self.selected_index else {
+            return false;
+        };
+        if idx == 0 || idx >= self.annotations.len() {
+            return false;
+        }
+        self.checkpoint_undo();
+        self.annotations.swap(idx, idx - 1);
+        self.selected_index = Some(idx - 1);
+        true
+    }
+
+    /// Automatically trims uniform outer borders from the base image (flattening annotations first).
+    pub fn auto_crop(&mut self, tolerance: u8) {
+        let flat = self.render_flattened();
+        let cropped = auto_crop_image(&flat, tolerance);
+        self.checkpoint_full_undo();
+        self.base_image = cropped;
+        self.annotations.clear();
+        self.selected_index = None;
+    }
+
+    /// Expands the canvas non-destructively on all sides by `pad` pixels, shifting annotations cleanly.
+    pub fn expand_canvas(&mut self, pad: u32, bg: [u8; 4]) {
+        let p = pad.clamp(1, 512);
+        let new_w = self.base_image.width() + p * 2;
+        let new_h = self.base_image.height() + p * 2;
+        let mut out = RgbaImage::from_pixel(new_w, new_h, Rgba(bg));
+        imageops::overlay(&mut out, &self.base_image, p as i64, p as i64);
+        self.checkpoint_full_undo();
+        self.base_image = out;
+        for ann in &mut self.annotations {
+            ann.translate(p as f32, p as f32);
         }
     }
 

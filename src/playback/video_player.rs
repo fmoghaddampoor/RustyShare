@@ -41,6 +41,26 @@ struct SharedFrameState {
     last_error: Option<String>,
 }
 
+/// Extracted audio waveform summary across an entire video timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoAudioWaveform {
+    /// Normalized peak amplitude (`0.0..=1.0`) per timeline bucket; `0.0` indicates silence.
+    pub peaks: Vec<f32>,
+    /// Whether the container exposes a decodable audio stream.
+    pub has_audio_stream: bool,
+    /// Whether any bucket contains audible signal above the noise floor.
+    pub has_audible_sound: bool,
+    /// Maximum normalized amplitude (`0.0..=1.0`) found across the audio track.
+    pub peak_level: f32,
+    /// Total duration of the video container in seconds.
+    pub duration_secs: f64,
+}
+
+const MF_ALL_STREAMS_INDEX: u32 = 0xFFFF_FFFE;
+const WAVEFORM_SILENCE_FLOOR: f32 = 0.006;
+const WAVEFORM_AUDIBLE_THRESHOLD: f32 = 0.01;
+const WAVEFORM_DEFAULT_BARS: usize = 96;
+
 /// Built-in MP4 video+audio replayer powered by Windows Media Foundation `IMFSourceReader` + WASAPI.
 pub struct VideoPlayer {
     cmd_tx: Sender<PlayerCmd>,
@@ -54,6 +74,8 @@ pub struct VideoPlayer {
     duration_secs: f64,
     current_time_bits: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU64>,
+    live_audio_level_bits: Arc<AtomicU32>,
+    waveform: Arc<Mutex<Option<VideoAudioWaveform>>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -74,6 +96,8 @@ impl VideoPlayer {
         let is_muted = Arc::new(AtomicBool::new(false));
         let current_time_bits = Arc::new(AtomicU64::new(0.0f64.to_bits()));
         let volume_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+        let live_audio_level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let waveform = Arc::new(Mutex::new(None));
 
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<PlayerCmd>();
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<bool, String>>(1);
@@ -85,6 +109,7 @@ impl VideoPlayer {
         let muted_clone = Arc::clone(&is_muted);
         let time_clone = Arc::clone(&current_time_bits);
         let vol_clone = Arc::clone(&volume_bits);
+        let level_clone = Arc::clone(&live_audio_level_bits);
 
         let handle = thread::Builder::new()
             .name("rustyshare-video-player".to_string())
@@ -98,6 +123,7 @@ impl VideoPlayer {
                     muted_clone,
                     time_clone,
                     vol_clone,
+                    level_clone,
                     init_tx,
                 );
             })
@@ -116,6 +142,18 @@ impl VideoPlayer {
             }
         };
 
+        if has_audio {
+            spawn_waveform_extractor_thread(path.to_path_buf(), Arc::clone(&waveform));
+        } else if let Ok(mut guard) = waveform.lock() {
+            *guard = Some(VideoAudioWaveform {
+                peaks: vec![0.0; WAVEFORM_DEFAULT_BARS],
+                has_audio_stream: false,
+                has_audible_sound: false,
+                peak_level: 0.0,
+                duration_secs,
+            });
+        }
+
         Ok(Self {
             cmd_tx,
             shared,
@@ -128,6 +166,8 @@ impl VideoPlayer {
             duration_secs,
             current_time_bits,
             volume_bits,
+            live_audio_level_bits,
+            waveform,
             join_handle: Some(handle),
         })
     }
@@ -226,6 +266,16 @@ impl VideoPlayer {
     pub fn grab_current_frame(&self) -> Option<RgbaImage> {
         let guard = self.shared.lock().ok()?;
         guard.latest_frame.clone()
+    }
+
+    /// Returns the extracted full-timeline audio waveform once background scanning completes.
+    pub fn waveform_snapshot(&self) -> Option<VideoAudioWaveform> {
+        self.waveform.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Returns the live normalized audio level (`0.0..=1.0`) even when playback is muted.
+    pub fn live_audio_level(&self) -> f32 {
+        f32::from_bits(self.live_audio_level_bits.load(Ordering::Relaxed))
     }
 
     /// Returns any non-fatal playback error reported by the decoder thread.
@@ -331,7 +381,7 @@ impl Drop for AudioFeederHandle {
     }
 }
 
-fn spawn_audio_feeder() -> Option<AudioFeederHandle> {
+fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>) -> Option<AudioFeederHandle> {
     let queue = Arc::new(Mutex::new(VecDeque::with_capacity(57_600)));
     let playing = Arc::new(AtomicBool::new(true));
     let muted = Arc::new(AtomicBool::new(false));
@@ -361,9 +411,9 @@ fn spawn_audio_feeder() -> Option<AudioFeederHandle> {
             let chunk_samples = 960usize;
             let mut buf = vec![0i16; chunk_samples];
             while !stop_bg.load(Ordering::Relaxed) {
-                let is_active = play_bg.load(Ordering::Relaxed) && !mute_bg.load(Ordering::Relaxed);
+                let is_playing = play_bg.load(Ordering::Relaxed);
                 let mut had_audio = false;
-                if is_active {
+                if is_playing {
                     if let Ok(mut q) = q_bg.lock() {
                         if !q.is_empty() {
                             had_audio = true;
@@ -376,7 +426,14 @@ fn spawn_audio_feeder() -> Option<AudioFeederHandle> {
                 if !had_audio {
                     buf.fill(0);
                 }
-                let gain = if mute_bg.load(Ordering::Relaxed) || !play_bg.load(Ordering::Relaxed) {
+                // Publish live audio activity from raw decoded PCM so waveform meter stays active even when muted.
+                let slice_level = if had_audio {
+                    normalized_pcm_peak(&buf)
+                } else {
+                    0.0
+                };
+                live_audio_level_bits.store(slice_level.to_bits(), Ordering::Relaxed);
+                let gain = if mute_bg.load(Ordering::Relaxed) || !is_playing {
                     0.0
                 } else {
                     f32::from_bits(gain_bg.load(Ordering::Relaxed))
@@ -385,6 +442,7 @@ fn spawn_audio_feeder() -> Option<AudioFeederHandle> {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
+            live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         })
         .ok()?;
 
@@ -404,6 +462,7 @@ fn spawn_audio_feeder() -> Option<AudioFeederHandle> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn player_thread_main(
     path: PathBuf,
     cmd_rx: Receiver<PlayerCmd>,
@@ -413,6 +472,7 @@ fn player_thread_main(
     is_muted: Arc<AtomicBool>,
     current_time_bits: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU64>,
+    live_audio_level_bits: Arc<AtomicU32>,
     init_tx: Sender<Result<bool, String>>,
 ) {
     if let Err(err) = ensure_com_initialized() {
@@ -448,12 +508,12 @@ fn player_thread_main(
         }
     };
 
-    let audio_feeder = if audio_stream_idx.is_some() {
-        spawn_audio_feeder()
+    let has_audio = audio_stream_idx.is_some();
+    let audio_feeder = if has_audio {
+        spawn_audio_feeder(Arc::clone(&live_audio_level_bits))
     } else {
         None
     };
-    let has_audio = audio_feeder.is_some();
     let _ = init_tx.send(Ok(has_audio));
 
     let mut playing = true;
@@ -479,6 +539,7 @@ fn player_thread_main(
                         media_anchor_secs = f64::from_bits(current_time_bits.load(Ordering::Relaxed));
                         playing = false;
                         is_playing.store(false, Ordering::Relaxed);
+                        live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                         if let Some(ref feeder) = audio_feeder {
                             feeder.clear_and_set_playing(false);
                         }
@@ -602,6 +663,7 @@ fn player_thread_main(
             } else {
                 playing = false;
                 is_playing.store(false, Ordering::Relaxed);
+                live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 if let Some(ref feeder) = audio_feeder {
                     feeder.clear_and_set_playing(false);
                 }
@@ -633,8 +695,8 @@ fn player_thread_main(
                 }
             }
         } else if Some(stream_idx) == audio_stream_idx {
-            if let Some(ref feeder) = audio_feeder {
-                if let Ok(pcm) = unsafe { sample_to_pcm_i16_stereo(&sample, audio_fmt) } {
+            if let Ok(pcm) = unsafe { sample_to_pcm_i16_stereo(&sample, audio_fmt) } {
+                if let Some(ref feeder) = audio_feeder {
                     // Prevent unbounded audio queue growth when reading ahead of video clock
                     loop {
                         let q_len = feeder.queue.lock().map(|q| q.len()).unwrap_or(0);
@@ -649,6 +711,9 @@ fn player_thread_main(
                             q.pop_front();
                         }
                     }
+                } else {
+                    let level = normalized_pcm_peak(&pcm);
+                    live_audio_level_bits.store(level.to_bits(), Ordering::Relaxed);
                 }
             }
         }
@@ -976,4 +1041,203 @@ unsafe fn sample_to_pcm_i16_stereo(
     }
     let _ = buffer.Unlock();
     Ok(out)
+}
+
+/// Fast audio-only scan extracting normalized waveform peaks (`0.0..=1.0`) across a video file.
+pub fn extract_video_audio_waveform(
+    path: &Path,
+    bars: usize,
+) -> Result<VideoAudioWaveform, String> {
+    let bar_count = bars.max(1);
+    ensure_com_initialized()?;
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)
+            .map_err(|err| format!("MFStartup failed: {err}"))?;
+    }
+    let result = unsafe { extract_video_audio_waveform_inner(path, bar_count) };
+    unsafe {
+        let _ = MFShutdown();
+    }
+    result
+}
+
+unsafe fn extract_video_audio_waveform_inner(
+    path: &Path,
+    bar_count: usize,
+) -> Result<VideoAudioWaveform, String> {
+    let reader = open_source_reader(path)?;
+    let (_video_idx, raw_audio_idx) = find_stream_indices(&reader);
+    let duration_secs = query_duration_secs(&reader).unwrap_or(0.0).max(0.0);
+
+    let Some(audio_idx) = raw_audio_idx else {
+        return Ok(VideoAudioWaveform {
+            peaks: vec![0.0; bar_count],
+            has_audio_stream: false,
+            has_audible_sound: false,
+            peak_level: 0.0,
+            duration_secs,
+        });
+    };
+
+    let Ok(mut audio_fmt) = configure_audio_stream(&reader, audio_idx) else {
+        return Ok(VideoAudioWaveform {
+            peaks: vec![0.0; bar_count],
+            has_audio_stream: false,
+            has_audible_sound: false,
+            peak_level: 0.0,
+            duration_secs,
+        });
+    };
+
+    // Disable video stream decoding so waveform scanning only touches AAC/PCM audio packets.
+    let _ = reader.SetStreamSelection(MF_ALL_STREAMS_INDEX, false);
+    let _ = reader.SetStreamSelection(audio_idx, true);
+
+    let mut peaks = vec![0.0f32; bar_count];
+    let mut fallback_peaks = Vec::new();
+    let mut max_overall = 0.0f32;
+    let mut observed_end_secs = duration_secs;
+
+    loop {
+        let mut stream_idx: u32 = 0;
+        let mut flags: u32 = 0;
+        let mut timestamp_hns: i64 = 0;
+        let mut sample_opt: Option<IMFSample> = None;
+
+        reader
+            .ReadSample(
+                audio_idx,
+                0,
+                Some(&mut stream_idx),
+                Some(&mut flags),
+                Some(&mut timestamp_hns),
+                Some(&mut sample_opt),
+            )
+            .map_err(|err| format!("ReadSample(audio waveform) failed: {err}"))?;
+
+        if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+            if let Ok(fmt) = query_audio_format(&reader, audio_idx) {
+                audio_fmt = fmt;
+            }
+        }
+
+        if let Some(sample) = sample_opt {
+            if let Ok(pcm) = sample_to_pcm_i16_stereo(&sample, audio_fmt) {
+                let sample_start = (timestamp_hns as f64 / HNS_PER_SEC).max(0.0);
+                let total_frames = pcm.len() / 2;
+                let sample_dur = (total_frames as f64) / (AUDIO_SAMPLE_RATE as f64);
+                observed_end_secs = observed_end_secs.max(sample_start + sample_dur);
+
+                if duration_secs > 0.01 {
+                    accumulate_pcm_peaks_into_bins(
+                        &pcm,
+                        sample_start,
+                        duration_secs,
+                        &mut peaks,
+                        &mut max_overall,
+                    );
+                } else {
+                    let peak = normalized_pcm_peak(&pcm);
+                    max_overall = max_overall.max(peak);
+                    fallback_peaks.push(peak);
+                }
+            }
+        }
+
+        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            break;
+        }
+    }
+
+    if duration_secs <= 0.01 && !fallback_peaks.is_empty() {
+        resample_peaks_into(&fallback_peaks, &mut peaks);
+    }
+
+    for p in &mut peaks {
+        if *p < WAVEFORM_SILENCE_FLOOR {
+            *p = 0.0;
+        } else {
+            *p = p.clamp(0.0, 1.0);
+        }
+    }
+
+    Ok(VideoAudioWaveform {
+        peaks,
+        has_audio_stream: true,
+        has_audible_sound: max_overall >= WAVEFORM_AUDIBLE_THRESHOLD,
+        peak_level: max_overall.clamp(0.0, 1.0),
+        duration_secs: observed_end_secs,
+    })
+}
+
+fn spawn_waveform_extractor_thread(
+    path: PathBuf,
+    target: Arc<Mutex<Option<VideoAudioWaveform>>>,
+) {
+    let _ = thread::Builder::new()
+        .name("rustyshare-video-waveform".to_string())
+        .spawn(move || {
+            let extracted = extract_video_audio_waveform(&path, WAVEFORM_DEFAULT_BARS)
+                .unwrap_or(VideoAudioWaveform {
+                    peaks: vec![0.0; WAVEFORM_DEFAULT_BARS],
+                    has_audio_stream: false,
+                    has_audible_sound: false,
+                    peak_level: 0.0,
+                    duration_secs: 0.0,
+                });
+            if let Ok(mut guard) = target.lock() {
+                *guard = Some(extracted);
+            }
+        });
+}
+
+fn normalized_pcm_peak(pcm: &[i16]) -> f32 {
+    let max_abs = pcm
+        .iter()
+        .map(|&s| (s as i32).abs())
+        .max()
+        .unwrap_or(0) as f32;
+    (max_abs / 32767.0).clamp(0.0, 1.0)
+}
+
+fn accumulate_pcm_peaks_into_bins(
+    pcm: &[i16],
+    sample_start_secs: f64,
+    duration_secs: f64,
+    bins: &mut [f32],
+    max_overall: &mut f32,
+) {
+    let bar_count = bins.len();
+    if bar_count == 0 || duration_secs <= 0.0 {
+        return;
+    }
+    const CHUNK_STEREO_SAMPLES: usize = 128;
+    let mut frame_offset = 0usize;
+    for chunk in pcm.chunks(CHUNK_STEREO_SAMPLES) {
+        let peak = normalized_pcm_peak(chunk);
+        *max_overall = max_overall.max(peak);
+        let mid_frame = frame_offset + (chunk.len() / 4);
+        let t_secs = sample_start_secs + (mid_frame as f64) / (AUDIO_SAMPLE_RATE as f64);
+        let norm = (t_secs / duration_secs).clamp(0.0, 0.999_999);
+        let bin = (norm * (bar_count as f64)) as usize;
+        if let Some(slot) = bins.get_mut(bin) {
+            if peak > *slot {
+                *slot = peak;
+            }
+        }
+        frame_offset += chunk.len() / 2;
+    }
+}
+
+fn resample_peaks_into(src: &[f32], dst: &mut [f32]) {
+    if src.is_empty() || dst.is_empty() {
+        return;
+    }
+    let n_dst = dst.len();
+    for (idx, slot) in dst.iter_mut().enumerate() {
+        let start = (idx * src.len()) / n_dst;
+        let end = (((idx + 1) * src.len()) / n_dst).max(start + 1).min(src.len());
+        let peak = src[start..end].iter().copied().fold(0.0f32, f32::max);
+        *slot = peak;
+    }
 }

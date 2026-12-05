@@ -3,11 +3,22 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+/// Tray mouse click kind routed to `AppSettings::tray_*_click`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickKind {
+    LeftClick,
+    MiddleClick,
+    DoubleClick,
+}
+
 /// Commands triggered from the Windows system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenDashboard,
+    TrayClick(TrayClickKind),
     CaptureRegion,
+    CaptureRegionLight,
+    PinRegion,
     CaptureFullscreen,
     CaptureActiveWindow,
     ScrollingCapture,
@@ -15,6 +26,9 @@ pub enum TrayAction {
     ScanQr,
     OcrRegion,
     ColorPicker,
+    UploadFile,
+    UploadClipboard,
+    UploadText,
     OpenTools,
     RecordVideoRegion,
     RecordVideoFullscreen,
@@ -39,6 +53,8 @@ pub struct TrayController {
     tray_rx: Receiver<TrayIconEvent>,
     id_open_dashboard: MenuId,
     id_capture_region: MenuId,
+    id_capture_region_light: MenuId,
+    id_pin_region: MenuId,
     id_capture_fullscreen: MenuId,
     id_capture_active_window: MenuId,
     id_scrolling_capture: MenuId,
@@ -46,6 +62,9 @@ pub struct TrayController {
     id_scan_qr: MenuId,
     id_ocr_region: MenuId,
     id_color_picker: MenuId,
+    id_upload_file: MenuId,
+    id_upload_clipboard: MenuId,
+    id_upload_text: MenuId,
     id_open_tools: MenuId,
     id_record_video_region: MenuId,
     id_record_video_fullscreen: MenuId,
@@ -68,6 +87,8 @@ impl TrayController {
 
         let open_dashboard = MenuItem::new("Open RustyShare", true, None);
         let capture_region = MenuItem::new("Capture Region (Annotate)", true, None);
+        let capture_region_light = MenuItem::new("Capture Region (Light)", true, None);
+        let pin_region = MenuItem::new("Pin Region to Screen", true, None);
         let capture_fullscreen = MenuItem::new("Capture Fullscreen", true, None);
         let capture_active_window = MenuItem::new("Capture Active Window", true, None);
         let scrolling_capture = MenuItem::new("Scrolling Capture (Region)", true, None);
@@ -75,6 +96,9 @@ impl TrayController {
         let scan_qr = MenuItem::new("Scan QR Code (Region)", true, None);
         let ocr_region = MenuItem::new("OCR Text (Region)", true, None);
         let color_picker = MenuItem::new("Screen Color Picker", true, None);
+        let upload_file = MenuItem::new("Upload File...", true, None);
+        let upload_clipboard = MenuItem::new("Upload Clipboard", true, None);
+        let upload_text = MenuItem::new("Upload Text...", true, None);
         let open_tools = MenuItem::new("Tools & Utilities...", true, None);
         let record_video_region = MenuItem::new("Record Video (Region)", true, None);
         let record_video_fullscreen = MenuItem::new("Record Video (Fullscreen)", true, None);
@@ -106,7 +130,7 @@ impl TrayController {
             let should_wake = matches!(
                 event,
                 TrayIconEvent::Click {
-                    button: MouseButton::Left,
+                    button: MouseButton::Left | MouseButton::Middle,
                     button_state: MouseButtonState::Up,
                     ..
                 } | TrayIconEvent::DoubleClick {
@@ -124,6 +148,8 @@ impl TrayController {
         menu.append(&open_dashboard).map_err(menu_err)?;
         menu.append(&PredefinedMenuItem::separator()).map_err(menu_err)?;
         menu.append(&capture_region).map_err(menu_err)?;
+        menu.append(&capture_region_light).map_err(menu_err)?;
+        menu.append(&pin_region).map_err(menu_err)?;
         menu.append(&capture_fullscreen).map_err(menu_err)?;
         menu.append(&capture_active_window).map_err(menu_err)?;
         menu.append(&scrolling_capture).map_err(menu_err)?;
@@ -131,6 +157,10 @@ impl TrayController {
         menu.append(&scan_qr).map_err(menu_err)?;
         menu.append(&ocr_region).map_err(menu_err)?;
         menu.append(&color_picker).map_err(menu_err)?;
+        menu.append(&PredefinedMenuItem::separator()).map_err(menu_err)?;
+        menu.append(&upload_file).map_err(menu_err)?;
+        menu.append(&upload_clipboard).map_err(menu_err)?;
+        menu.append(&upload_text).map_err(menu_err)?;
         menu.append(&PredefinedMenuItem::separator()).map_err(menu_err)?;
         menu.append(&record_video_region).map_err(menu_err)?;
         menu.append(&record_video_fullscreen).map_err(menu_err)?;
@@ -164,6 +194,8 @@ impl TrayController {
             tray_rx,
             id_open_dashboard: open_dashboard.id().clone(),
             id_capture_region: capture_region.id().clone(),
+            id_capture_region_light: capture_region_light.id().clone(),
+            id_pin_region: pin_region.id().clone(),
             id_capture_fullscreen: capture_fullscreen.id().clone(),
             id_capture_active_window: capture_active_window.id().clone(),
             id_scrolling_capture: scrolling_capture.id().clone(),
@@ -171,6 +203,9 @@ impl TrayController {
             id_scan_qr: scan_qr.id().clone(),
             id_ocr_region: ocr_region.id().clone(),
             id_color_picker: color_picker.id().clone(),
+            id_upload_file: upload_file.id().clone(),
+            id_upload_clipboard: upload_clipboard.id().clone(),
+            id_upload_text: upload_text.id().clone(),
             id_open_tools: open_tools.id().clone(),
             id_record_video_region: record_video_region.id().clone(),
             id_record_video_fullscreen: record_video_fullscreen.id().clone(),
@@ -221,14 +256,26 @@ impl TrayController {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
+                } => {
+                    if !queued_open_dashboard {
+                        queued_open_dashboard = true;
+                        actions.push(TrayAction::TrayClick(TrayClickKind::LeftClick));
+                    }
                 }
-                | TrayIconEvent::DoubleClick {
+                TrayIconEvent::Click {
+                    button: MouseButton::Middle,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    actions.push(TrayAction::TrayClick(TrayClickKind::MiddleClick));
+                }
+                TrayIconEvent::DoubleClick {
                     button: MouseButton::Left,
                     ..
                 } => {
                     if !queued_open_dashboard {
                         queued_open_dashboard = true;
-                        actions.push(TrayAction::OpenDashboard);
+                        actions.push(TrayAction::TrayClick(TrayClickKind::DoubleClick));
                     }
                 }
                 _ => {}
@@ -242,6 +289,10 @@ impl TrayController {
             Some(TrayAction::OpenDashboard)
         } else if *id == self.id_capture_region {
             Some(TrayAction::CaptureRegion)
+        } else if *id == self.id_capture_region_light {
+            Some(TrayAction::CaptureRegionLight)
+        } else if *id == self.id_pin_region {
+            Some(TrayAction::PinRegion)
         } else if *id == self.id_capture_fullscreen {
             Some(TrayAction::CaptureFullscreen)
         } else if *id == self.id_capture_active_window {
@@ -258,6 +309,12 @@ impl TrayController {
             Some(TrayAction::OcrRegion)
         } else if *id == self.id_color_picker {
             Some(TrayAction::ColorPicker)
+        } else if *id == self.id_upload_file {
+            Some(TrayAction::UploadFile)
+        } else if *id == self.id_upload_clipboard {
+            Some(TrayAction::UploadClipboard)
+        } else if *id == self.id_upload_text {
+            Some(TrayAction::UploadText)
         } else if *id == self.id_record_video_region {
             Some(TrayAction::RecordVideoRegion)
         } else if *id == self.id_record_video_fullscreen {

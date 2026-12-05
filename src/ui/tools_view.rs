@@ -1,10 +1,21 @@
-use crate::capture::{copy_text_to_clipboard, save_image_to_file};
-use crate::config::AppSettings;
+use crate::capture::{
+    copy_text_to_clipboard, enumerate_detailed_windows, save_image_to_file, CaptureRect,
+    DetailedWindowInfo,
+};
+use crate::config::{AppSettings, ImageFormatSetting};
+use crate::recording::{convert_video_file, edit_video_advanced, generate_video_contact_sheet};
 use crate::tools::{
-    apply_effect_preset, combine_images, create_thumbnail_image, decode_qr_from_image,
-    generate_qr_image, split_image_grid, CombineDirection,
+    apply_dns_preset, apply_effect_preset, apply_effect_stack, batch_convert_images,
+    combine_images, compute_file_hashes, create_thumbnail_image, decode_qr_from_image,
+    delete_ftp_file, download_ftp_file, format_color_variants, generate_directory_index,
+    generate_qr_image, hsl_to_rgb, list_ftp_directory, list_network_adapters,
+    render_code_snippet_image, rgb_to_hsl, split_image_grid, CombineDirection, DnsPreset,
+    FileHashReport, FtpRemoteEntry, ImageEffectLayer, IndexFormat, NamedEffectPreset,
+    WatermarkCorner,
 };
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
+use crate::ui::win32_window::{set_window_always_on_top, toggle_window_borderless};
+use crate::uploader::{shorten_url_with_credentials, UploadQueueManager, UploadTaskStatus};
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, TextureHandle, TextureOptions,
     Ui, Vec2,
@@ -20,12 +31,24 @@ pub enum ToolsTab {
     Splitter,
     Effects,
     AutoCapture,
+    ColorPicker,
+    HashCheck,
+    DirIndexer,
+    MediaTools,
+    Inspector,
+    UrlTools,
+    CodeShot,
+    FtpClient,
+    DnsChanger,
+    UploadQueue,
 }
 
 /// Actions emitted by `ToolsViewState` back to `RustyShareApp`.
 #[derive(Debug, Clone)]
 pub enum ToolsViewEvent {
     ScanQrFromScreen,
+    LaunchScreenColorPicker,
+    CaptureWindowRect(CaptureRect),
     CopyImage(RgbaImage),
     SaveImageToHistory { image: RgbaImage, name_hint: String },
     PinImage { image: RgbaImage, title: String },
@@ -33,6 +56,11 @@ pub enum ToolsViewEvent {
     StartAutoCaptureRegion,
     StartAutoCaptureFullscreen,
     StopAutoCapture,
+    UploadFromUrl(String),
+    CancelUploadTask(String),
+    RetryUploadTask(String),
+    ClearUploadQueue,
+    CopyText(String),
     Status(String),
 }
 
@@ -55,6 +83,54 @@ pub struct ToolsViewState {
     thumb_sources: Vec<PathBuf>,
     thumb_max_w: u32,
     thumb_max_h: u32,
+    // Effects preset naming & layer defaults
+    new_preset_name: String,
+    new_watermark_text: String,
+    // Color Picker dialog
+    picker_rgb: [u8; 3],
+    picker_history: Vec<[u8; 3]>,
+    // Hash Checker
+    hash_target: Option<PathBuf>,
+    hash_report: Option<FileHashReport>,
+    hash_compare: String,
+    // Directory Indexer
+    index_dir: Option<PathBuf>,
+    index_depth: usize,
+    index_hidden: bool,
+    index_format: IndexFormat,
+    index_output: String,
+    // Media Tools (Batch Image Converter + Video Thumbnailer + Video Converter)
+    batch_img_inputs: Vec<PathBuf>,
+    batch_img_fmt_idx: usize,
+    batch_img_max_w: u32,
+    vid_tool_source: Option<PathBuf>,
+    vid_sheet_cols: u32,
+    vid_sheet_rows: u32,
+    vid_conv_width: u32,
+    vid_conv_fps: u32,
+    vid_conv_bitrate: u32,
+    // Window Inspector & Monitor Test
+    inspected_windows: Vec<DetailedWindowInfo>,
+    monitor_test_color_idx: Option<usize>,
+    // ShareX URL Tools, Code Snapshot, FTP Browser, DNS Changer, Advanced Video Edit
+    url_upload_input: String,
+    url_shorten_input: String,
+    url_shorten_result: String,
+    code_input: String,
+    code_title: String,
+    code_dark_theme: bool,
+    code_preview_tex: Option<TextureHandle>,
+    code_preview_img: Option<RgbaImage>,
+    ftp_entries: Vec<FtpRemoteEntry>,
+    ftp_status: String,
+    net_adapters: Vec<String>,
+    selected_adapter: String,
+    dns_status: String,
+    vid_adv_audio: Option<PathBuf>,
+    vid_adv_trim_start: f32,
+    vid_adv_trim_end: f32,
+    vid_adv_speed: f32,
+    vid_adv_mute: bool,
 }
 
 impl Default for ToolsViewState {
@@ -84,7 +160,72 @@ impl ToolsViewState {
             thumb_sources: Vec::new(),
             thumb_max_w: 480,
             thumb_max_h: 300,
+            new_preset_name: "My Effect Preset".to_string(),
+            new_watermark_text: "RustyShare".to_string(),
+            picker_rgb: [47, 124, 246],
+            picker_history: vec![[47, 124, 246], [235, 64, 52], [48, 164, 108], [250, 204, 21]],
+            hash_target: None,
+            hash_report: None,
+            hash_compare: String::new(),
+            index_dir: None,
+            index_depth: 3,
+            index_hidden: false,
+            index_format: IndexFormat::Markdown,
+            index_output: String::new(),
+            batch_img_inputs: Vec::new(),
+            batch_img_fmt_idx: 2,
+            batch_img_max_w: 0,
+            vid_tool_source: None,
+            vid_sheet_cols: 4,
+            vid_sheet_rows: 3,
+            vid_conv_width: 0,
+            vid_conv_fps: 30,
+            vid_conv_bitrate: 4000,
+            inspected_windows: Vec::new(),
+            monitor_test_color_idx: None,
+            url_upload_input: String::new(),
+            url_shorten_input: String::new(),
+            url_shorten_result: String::new(),
+            code_input: "fn main() {\n    println!(\"Hello, RustyShare!\");\n}".to_string(),
+            code_title: "main.rs".to_string(),
+            code_dark_theme: true,
+            code_preview_tex: None,
+            code_preview_img: None,
+            ftp_entries: Vec::new(),
+            ftp_status: String::new(),
+            net_adapters: Vec::new(),
+            selected_adapter: String::new(),
+            dns_status: String::new(),
+            vid_adv_audio: None,
+            vid_adv_trim_start: 0.0,
+            vid_adv_trim_end: 0.0,
+            vid_adv_speed: 1.0,
+            vid_adv_mute: false,
         }
+    }
+
+    /// Sets the active Color Picker RGB color and records it in palette history.
+    pub fn set_picked_hex(&mut self, hex: &str) {
+        let clean = hex.trim().trim_start_matches('#');
+        if clean.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&clean[0..2], 16),
+                u8::from_str_radix(&clean[2..4], 16),
+                u8::from_str_radix(&clean[4..6], 16),
+            ) {
+                self.picker_rgb = [r, g, b];
+                if !self.picker_history.contains(&self.picker_rgb) {
+                    self.picker_history.insert(0, self.picker_rgb);
+                    self.picker_history.truncate(12);
+                }
+            }
+        }
+    }
+
+    /// Updates QR code generator input text and switches to the QR tab.
+    pub fn show_qr_for_text(&mut self, text: impl Into<String>) {
+        self.qr_input = text.into();
+        self.active_tab = ToolsTab::QrCode;
     }
 
     /// Populates decoded QR strings from an external screen/history scan.
@@ -110,6 +251,7 @@ impl ToolsViewState {
         settings: &mut AppSettings,
         auto_capture_active: bool,
         auto_capture_count: u32,
+        upload_queue: &UploadQueueManager,
     ) -> Option<ToolsViewEvent> {
         let mut event: Option<ToolsViewEvent> = None;
 
@@ -121,7 +263,7 @@ impl ToolsViewState {
         );
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             tab_btn(
                 ui,
                 palette,
@@ -155,8 +297,8 @@ impl ToolsViewState {
                 &mut self.active_tab,
                 ToolsTab::Effects,
                 "Image Effects",
-                "Post-Capture Image Effects Preset",
-                "Configure auto padding, borders, rounded corners, drop shadows, and max width.",
+                "Stackable Image Effects Engine",
+                "Configure borders, shadows, watermarks, color adjustments, torn edges, and .sxie presets.",
             );
             tab_btn(
                 ui,
@@ -170,6 +312,102 @@ impl ToolsViewState {
                 },
                 "Auto Capture (Timelapse)",
                 "Repeatedly capture a screen region or full monitor on a timed interval.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::ColorPicker,
+                "Color Picker",
+                "ShareX Color Picker Dialog",
+                "Inspect and convert RGB, Hex, HSL, HSV, CMYK, and Decimal colors.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::HashCheck,
+                "Hash Checker",
+                "File Hash Calculator & Verifier",
+                "Compute CRC32, MD5, SHA-1, SHA-256, and SHA-512 checksums for any file.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::DirIndexer,
+                "Directory Indexer",
+                "Folder Tree Index Generator",
+                "Export clean HTML, Markdown, or text trees for any folder.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::MediaTools,
+                "Media & Video Tools",
+                "Batch Image Converter, Video Thumbnailer & Converter",
+                "Batch convert images to WebP/PNG/JPG, generate video contact sheets, or re-encode videos.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::Inspector,
+                "Window & Monitor",
+                "Window Inspector & Monitor Test",
+                "Inspect window bounds/PIDs, toggle Borderless/TopMost, or run a dead-pixel Monitor Test.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::UrlTools,
+                "URL Tools",
+                "Upload From URL & URL Shortener",
+                "Download and upload files directly from any web URL or shorten URLs.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::CodeShot,
+                "Code Snapshot",
+                "Code Snippet Image Generator",
+                "Render syntax-styled code cards ready to copy or upload.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::FtpClient,
+                "FTP/SFTP Client",
+                "Browse, Download & Delete Remote Files",
+                "Inspect your configured FTP/FTPS/SFTP upload directory via curl.",
+            );
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::DnsChanger,
+                "DNS Changer",
+                "Quick DNS Preset Switcher",
+                "Switch adapter DNS between DHCP, Cloudflare 1.1.1.1, Google 8.8.8.8, and Quad9.",
+            );
+            let q_cnt = upload_queue.active_count();
+            let q_lbl = if q_cnt > 0 {
+                format!("Upload Queue ({q_cnt})")
+            } else {
+                "Upload Queue".to_string()
+            };
+            tab_btn(
+                ui,
+                palette,
+                &mut self.active_tab,
+                ToolsTab::UploadQueue,
+                &q_lbl,
+                "Live Upload Queue",
+                "View upload progress bars, cancel in-flight uploads, retry failures, or clear finished items.",
             );
         });
         ui.add_space(10.0);
@@ -202,6 +440,36 @@ impl ToolsViewState {
                             auto_capture_active,
                             auto_capture_count,
                         );
+                    }
+                    ToolsTab::ColorPicker => {
+                        event = self.render_color_picker_tab(ui, palette);
+                    }
+                    ToolsTab::HashCheck => {
+                        event = self.render_hash_check_tab(ui, palette);
+                    }
+                    ToolsTab::DirIndexer => {
+                        event = self.render_dir_indexer_tab(ui, palette);
+                    }
+                    ToolsTab::MediaTools => {
+                        event = self.render_media_tools_tab(ui, palette, settings);
+                    }
+                    ToolsTab::Inspector => {
+                        event = self.render_inspector_tab(ui, ctx, palette);
+                    }
+                    ToolsTab::UrlTools => {
+                        event = self.render_url_tools_tab(ui, palette, settings);
+                    }
+                    ToolsTab::CodeShot => {
+                        event = self.render_code_shot_tab(ui, ctx, palette);
+                    }
+                    ToolsTab::FtpClient => {
+                        event = self.render_ftp_client_tab(ui, palette, settings);
+                    }
+                    ToolsTab::DnsChanger => {
+                        event = self.render_dns_changer_tab(ui, palette);
+                    }
+                    ToolsTab::UploadQueue => {
+                        event = self.render_upload_queue_tab(ui, palette, upload_queue);
                     }
                 });
             });
@@ -735,9 +1003,9 @@ impl ToolsViewState {
 
         ui.add_space(8.0);
         if with_usage_tip(
-            ui.button("Apply Preset to Image File..."),
-            "Apply effects to an existing image",
-            "Click to pick any image on disk, apply these effects, and save the result to History.",
+            ui.button("Apply Stack to Image File..."),
+            "Apply base + stackable layers to an existing image",
+            "Click to pick any image on disk, apply the preset & effect stack, and save to History.",
         )
         .clicked()
         {
@@ -747,7 +1015,7 @@ impl ToolsViewState {
             {
                 match image::open(&src) {
                     Ok(img) => {
-                        let styled = apply_effect_preset(&img.to_rgba8(), p);
+                        let styled = apply_effect_stack(&img.to_rgba8(), p, &settings.effect_layers);
                         event = Some(ToolsViewEvent::SaveImageToHistory {
                             image: styled,
                             name_hint: "Effect".to_string(),
@@ -759,6 +1027,310 @@ impl ToolsViewState {
                 }
             }
         }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Stackable Effect Pipeline (Applied Before Frame/Shadow)")
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Brightness/Contrast").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::BrightnessContrast {
+                    brightness: 8,
+                    contrast: 12.0,
+                });
+                changed = true;
+            }
+            if ui.button("+ Grayscale").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Grayscale);
+                changed = true;
+            }
+            if ui.button("+ Sepia").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Sepia);
+                changed = true;
+            }
+            if ui.button("+ Invert").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Invert);
+                changed = true;
+            }
+            if ui.button("+ Sharpen").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Sharpen { amount: 0.8 });
+                changed = true;
+            }
+            if ui.button("+ Blur").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Blur { sigma: 2.5 });
+                changed = true;
+            }
+            if ui.button("+ Torn Edges").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::TornEdges {
+                    depth: 8,
+                    wavelength: 20,
+                });
+                changed = true;
+            }
+            if ui.button("+ Reflection").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Reflection {
+                    height_pct: 25,
+                    opacity: 0.45,
+                    gap_px: 4,
+                });
+                changed = true;
+            }
+            if ui.button("+ Gradient Canvas").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::GradientBackground {
+                    padding_px: 28,
+                    top_color: [37, 99, 235, 255],
+                    bottom_color: [15, 23, 42, 255],
+                });
+                changed = true;
+            }
+            if ui.button("+ Auto-Crop").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::AutoCrop { tolerance: 12 });
+                changed = true;
+            }
+            if ui.button("+ Colorize").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Colorize {
+                    color: [37, 99, 235, 255],
+                    strength: 0.45,
+                });
+                changed = true;
+            }
+            if ui.button("+ Hue/Sat").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::HueSaturation {
+                    hue_deg: 25.0,
+                    saturation_pct: 25.0,
+                    lightness_pct: 0.0,
+                });
+                changed = true;
+            }
+            if ui.button("+ Gamma").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Gamma { gamma: 1.25 });
+                changed = true;
+            }
+            if ui.button("+ Pixelate").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Pixelate { block_size: 10 });
+                changed = true;
+            }
+            if ui.button("+ Outline").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Outline {
+                    thickness: 4,
+                    color: [239, 68, 68, 255],
+                });
+                changed = true;
+            }
+            if ui.button("+ Skew").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Skew {
+                    horiz_deg: 8.0,
+                    vert_deg: 0.0,
+                    bg: [0, 0, 0, 0],
+                });
+                changed = true;
+            }
+            if ui.button("+ Polaroid").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Polaroid {
+                    caption: "RustyShare".to_string(),
+                    border_px: 14,
+                    bottom_px: 44,
+                });
+                changed = true;
+            }
+            if ui.button("+ Slice").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Slice {
+                    min_slice_px: 6,
+                    max_shift_px: 12,
+                });
+                changed = true;
+            }
+            if ui.button("+ Checkerboard").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::Checkerboard {
+                    tile_px: 16,
+                    color_a: [235, 235, 235, 255],
+                    color_b: [200, 200, 200, 255],
+                });
+                changed = true;
+            }
+            if ui.button("+ Canvas Expand").clicked() {
+                settings.effect_layers.push(ImageEffectLayer::CanvasResize {
+                    width: 1920,
+                    height: 1080,
+                    anchor: WatermarkCorner::BottomRight,
+                    bg: [15, 23, 42, 255],
+                });
+                changed = true;
+            }
+            if ui.button("+ Image Watermark...").clicked() {
+                if let Some(wm_path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                {
+                    settings.effect_layers.push(ImageEffectLayer::ImageWatermark {
+                        image_path: wm_path,
+                        scale_pct: 18,
+                        opacity: 190,
+                        corner: WatermarkCorner::BottomRight,
+                        margin: 14,
+                    });
+                    changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Watermark text:");
+            ui.add(egui::TextEdit::singleline(&mut self.new_watermark_text).desired_width(180.0));
+            if ui.button("+ Watermark Layer").clicked() && !self.new_watermark_text.trim().is_empty() {
+                settings.effect_layers.push(ImageEffectLayer::TextWatermark {
+                    text: self.new_watermark_text.clone(),
+                    font_size: 20.0,
+                    color: [255, 255, 255, 210],
+                    corner: WatermarkCorner::BottomRight,
+                    margin: 14,
+                });
+                changed = true;
+            }
+        });
+
+        ui.menu_button("Add advanced effect", |ui| {
+            let choices = [
+                ("Colorize", ImageEffectLayer::Colorize { color: [64, 140, 255, 255], strength: 0.4 }),
+                ("Hue / Saturation", ImageEffectLayer::HueSaturation { hue_deg: 20.0, saturation_pct: 0.0, lightness_pct: 0.0 }),
+                ("Gamma", ImageEffectLayer::Gamma { gamma: 1.2 }),
+                ("Pixelate", ImageEffectLayer::Pixelate { block_size: 8 }),
+                ("Outline", ImageEffectLayer::Outline { thickness: 2, color: [0, 0, 0, 255] }),
+                ("Skew", ImageEffectLayer::Skew { horiz_deg: 8.0, vert_deg: 0.0, bg: [0; 4] }),
+                ("Polaroid frame", ImageEffectLayer::Polaroid { caption: String::new(), border_px: 12, bottom_px: 48 }),
+                ("Glitch slice", ImageEffectLayer::Slice { min_slice_px: 8, max_shift_px: 12 }),
+                ("Checkerboard", ImageEffectLayer::Checkerboard { tile_px: 16, color_a: [235, 235, 235, 255], color_b: [190, 190, 190, 255] }),
+                ("Canvas resize", ImageEffectLayer::CanvasResize { width: 1280, height: 720, anchor: WatermarkCorner::Center, bg: [0; 4] }),
+            ];
+            for (label, layer) in choices {
+                if ui.button(label).clicked() {
+                    settings.effect_layers.push(layer);
+                    changed = true;
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Logo watermark…").clicked() {
+                ui.close_menu();
+                if let Some(image_path) = rfd::FileDialog::new()
+                    .add_filter("Logo image", &["png", "jpg", "jpeg", "bmp", "webp"])
+                    .pick_file()
+                {
+                    settings.effect_layers.push(ImageEffectLayer::ImageWatermark {
+                        image_path, scale_pct: 15, opacity: 210,
+                        corner: WatermarkCorner::BottomRight, margin: 14,
+                    });
+                    changed = true;
+                }
+            }
+        });
+
+        let mut layer_swap: Option<(usize, usize)> = None;
+        let mut layer_del: Option<usize> = None;
+        let n_layers = settings.effect_layers.len();
+        for (idx, layer) in settings.effect_layers.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}. {}", idx + 1, layer.label()));
+                if idx > 0 && ui.small_button("↑").clicked() {
+                    layer_swap = Some((idx, idx - 1));
+                }
+                if idx + 1 < n_layers && ui.small_button("↓").clicked() {
+                    layer_swap = Some((idx, idx + 1));
+                }
+                if ui.small_button("×").clicked() {
+                    layer_del = Some(idx);
+                }
+            });
+            ui.push_id(idx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    changed |= render_advanced_effect_controls(ui, layer);
+                });
+            });
+        }
+        if let Some((a, b)) = layer_swap {
+            settings.effect_layers.swap(a, b);
+            changed = true;
+        }
+        if let Some(d) = layer_del {
+            settings.effect_layers.remove(d);
+            changed = true;
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Preset Name:");
+            ui.add(egui::TextEdit::singleline(&mut self.new_preset_name).desired_width(160.0));
+            if ui.button("Save Preset").clicked() && !self.new_preset_name.trim().is_empty() {
+                settings.saved_effect_presets.push(NamedEffectPreset {
+                    name: self.new_preset_name.trim().to_string(),
+                    base: settings.image_effect_preset.clone(),
+                    layers: settings.effect_layers.clone(),
+                });
+                changed = true;
+            }
+            if ui.button("Export .sxie...").clicked() {
+                let preset = NamedEffectPreset {
+                    name: self.new_preset_name.trim().to_string(),
+                    base: settings.image_effect_preset.clone(),
+                    layers: settings.effect_layers.clone(),
+                };
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("ShareX Effect Preset", &["sxie", "json"])
+                    .set_file_name("effect_preset.sxie")
+                    .save_file()
+                {
+                    if let Ok(json) = serde_json::to_string_pretty(&preset) {
+                        let _ = std::fs::write(&dest, json.as_bytes());
+                        event = Some(ToolsViewEvent::Status(format!(
+                            "Exported preset to {}",
+                            dest.display()
+                        )));
+                    }
+                }
+            }
+            if ui.button("Import .sxie...").clicked() {
+                if let Some(src) = rfd::FileDialog::new()
+                    .add_filter("ShareX Effect Preset", &["sxie", "json"])
+                    .pick_file()
+                {
+                    if let Ok(raw) = std::fs::read_to_string(&src) {
+                        if let Ok(imported) = serde_json::from_str::<NamedEffectPreset>(&raw) {
+                            settings.image_effect_preset = imported.base.clone();
+                            settings.effect_layers = imported.layers.clone();
+                            settings.saved_effect_presets.push(imported);
+                            changed = true;
+                            event = Some(ToolsViewEvent::Status("Imported effect preset".to_string()));
+                        }
+                    }
+                }
+            }
+        });
+        let mut load_preset_idx: Option<usize> = None;
+        let mut del_preset_idx: Option<usize> = None;
+        for (idx, preset) in settings.saved_effect_presets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("• {} ({} layers)", preset.name, preset.layers.len()));
+                if ui.small_button("Load").clicked() {
+                    load_preset_idx = Some(idx);
+                }
+                if ui.small_button("Delete").clicked() {
+                    del_preset_idx = Some(idx);
+                }
+            });
+        }
+        if let Some(i) = load_preset_idx {
+            let chosen = settings.saved_effect_presets[i].clone();
+            settings.image_effect_preset = chosen.base;
+            settings.effect_layers = chosen.layers;
+            changed = true;
+        }
+        if let Some(i) = del_preset_idx {
+            settings.saved_effect_presets.remove(i);
+            changed = true;
+        }
+        let _ = apply_effect_preset;
 
         if changed && event.is_none() {
             event = Some(ToolsViewEvent::SaveSettings);
@@ -877,6 +1449,836 @@ impl ToolsViewState {
 
         event
     }
+
+    fn render_color_picker_tab(&mut self, ui: &mut Ui, palette: &AppPalette) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("ShareX Color Picker & Converter").strong().color(palette.text_primary));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let mut srgba = Color32::from_rgb(self.picker_rgb[0], self.picker_rgb[1], self.picker_rgb[2]);
+            if ui.color_edit_button_srgba(&mut srgba).changed() {
+                self.picker_rgb = [srgba.r(), srgba.g(), srgba.b()];
+                if !self.picker_history.contains(&self.picker_rgb) {
+                    self.picker_history.insert(0, self.picker_rgb);
+                    self.picker_history.truncate(12);
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Pick from Screen...").color(Color32::WHITE))
+                        .fill(palette.accent),
+                )
+                .clicked()
+            {
+                event = Some(ToolsViewEvent::LaunchScreenColorPicker);
+            }
+        });
+
+        let (mut h, mut s, mut l) = rgb_to_hsl(self.picker_rgb);
+        let mut hsl_changed = false;
+        hsl_changed |= ui.add(egui::Slider::new(&mut h, 0.0..=360.0).text("Hue")).changed();
+        hsl_changed |= ui.add(egui::Slider::new(&mut s, 0.0..=100.0).text("Saturation")).changed();
+        hsl_changed |= ui.add(egui::Slider::new(&mut l, 0.0..=100.0).text("Lightness")).changed();
+        if hsl_changed {
+            self.picker_rgb = hsl_to_rgb(h, s, l);
+        }
+
+        let vars = format_color_variants(self.picker_rgb);
+        ui.add_space(6.0);
+        for (lbl, val) in [
+            ("HEX", vars.hex.clone()),
+            ("RGB", vars.rgb.clone()),
+            ("HSL", vars.hsl.clone()),
+            ("HSV", vars.hsv.clone()),
+            ("CMYK", vars.cmyk.clone()),
+            ("Decimal", vars.decimal.to_string()),
+        ] {
+            ui.horizontal(|ui| {
+                ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new(lbl).strong()));
+                ui.label(RichText::new(&val).monospace());
+                if ui.small_button("Copy").clicked() {
+                    let _ = copy_text_to_clipboard(&val);
+                    event = Some(ToolsViewEvent::Status(format!("Copied {lbl}: {val}")));
+                }
+            });
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Recent:");
+            for &swatch in &self.picker_history.clone() {
+                let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::same(4), c);
+                if resp.clicked() {
+                    self.picker_rgb = swatch;
+                }
+            }
+        });
+        event
+    }
+
+    fn render_hash_check_tab(&mut self, ui: &mut Ui, palette: &AppPalette) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("File Hash Checker (CRC32 / MD5 / SHA-1 / SHA-256 / SHA-512)").strong().color(palette.text_primary));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("Select File...").color(Color32::WHITE)).fill(palette.accent))
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    match compute_file_hashes(&p) {
+                        Ok(rep) => {
+                            self.hash_target = Some(p);
+                            self.hash_report = Some(rep);
+                        }
+                        Err(err) => {
+                            event = Some(ToolsViewEvent::Status(err));
+                        }
+                    }
+                }
+            }
+            if let Some(ref p) = self.hash_target {
+                ui.label(p.display().to_string());
+            }
+        });
+        if let Some(ref rep) = self.hash_report {
+            ui.add_space(6.0);
+            for (name, digest) in [
+                ("CRC-32", rep.crc32.as_str()),
+                ("MD5", rep.md5.as_str()),
+                ("SHA-1", rep.sha1.as_str()),
+                ("SHA-256", rep.sha256.as_str()),
+                ("SHA-512", rep.sha512.as_str()),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(name).strong()));
+                    ui.label(RichText::new(digest).monospace().size(11.5));
+                    if ui.small_button("Copy").clicked() {
+                        let _ = copy_text_to_clipboard(digest);
+                        event = Some(ToolsViewEvent::Status(format!("Copied {name}")));
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Verify Target Hash:");
+                ui.add(egui::TextEdit::singleline(&mut self.hash_compare).desired_width(360.0));
+                let target = self.hash_compare.trim().to_ascii_lowercase();
+                if !target.is_empty() {
+                    let matched = [
+                        &rep.crc32,
+                        &rep.md5,
+                        &rep.sha1,
+                        &rep.sha256,
+                        &rep.sha512,
+                    ]
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&target));
+                    if matched {
+                        ui.colored_label(palette.success, "MATCH");
+                    } else {
+                        ui.colored_label(palette.danger, "NO MATCH");
+                    }
+                }
+            });
+        }
+        event
+    }
+
+    fn render_dir_indexer_tab(&mut self, ui: &mut Ui, palette: &AppPalette) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("Directory Indexer").strong().color(palette.text_primary));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Choose Folder...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.index_dir = Some(dir);
+                }
+            }
+            if let Some(ref d) = self.index_dir {
+                ui.label(d.display().to_string());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut self.index_depth, 1..=8).text("Depth"));
+            styled_checkbox(ui, palette, &mut self.index_hidden, "Include dotfiles");
+            ui.selectable_value(&mut self.index_format, IndexFormat::Markdown, "Markdown");
+            ui.selectable_value(&mut self.index_format, IndexFormat::Html, "HTML");
+            ui.selectable_value(&mut self.index_format, IndexFormat::PlainText, "Plain Text");
+            if let Some(ref d) = self.index_dir {
+                if ui
+                    .add(egui::Button::new(RichText::new("Generate Index").color(Color32::WHITE)).fill(palette.accent))
+                    .clicked()
+                {
+                    match generate_directory_index(d, self.index_depth, self.index_hidden, self.index_format) {
+                        Ok(txt) => self.index_output = txt,
+                        Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                    }
+                }
+            }
+        });
+        if !self.index_output.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.button("Copy Index").clicked() {
+                    let _ = copy_text_to_clipboard(&self.index_output);
+                    event = Some(ToolsViewEvent::Status("Copied directory index".to_string()));
+                }
+                if ui.button("Save Index File...").clicked() {
+                    let ext = match self.index_format {
+                        IndexFormat::Html => "html",
+                        IndexFormat::Markdown => "md",
+                        IndexFormat::PlainText => "txt",
+                    };
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(format!("directory_index.{ext}"))
+                        .save_file()
+                    {
+                        let _ = std::fs::write(&dest, self.index_output.as_bytes());
+                        event = Some(ToolsViewEvent::Status(format!("Saved {}", dest.display())));
+                    }
+                }
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut self.index_output)
+                    .code_editor()
+                    .desired_rows(12)
+                    .desired_width(ui.available_width()),
+            );
+        }
+        event
+    }
+
+    fn render_media_tools_tab(
+        &mut self,
+        ui: &mut Ui,
+        palette: &AppPalette,
+        settings: &AppSettings,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("Batch Image Converter").strong().color(palette.text_primary));
+        ui.horizontal(|ui| {
+            if ui.button("Select Images...").clicked() {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"])
+                    .pick_files()
+                {
+                    self.batch_img_inputs = files;
+                }
+            }
+            ui.label(format!("{} files", self.batch_img_inputs.len()));
+            let formats = [
+                ImageFormatSetting::Png,
+                ImageFormatSetting::Jpeg { quality: 92 },
+                ImageFormatSetting::WebP,
+                ImageFormatSetting::Bmp,
+                ImageFormatSetting::Tiff,
+            ];
+            let cur_lbl = formats[self.batch_img_fmt_idx.min(formats.len() - 1)].label();
+            egui::ComboBox::from_id_salt("batch_img_fmt")
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for (idx, f) in formats.iter().enumerate() {
+                        ui.selectable_value(&mut self.batch_img_fmt_idx, idx, f.label());
+                    }
+                });
+            ui.add(egui::Slider::new(&mut self.batch_img_max_w, 0..=3840).text("Max Width"));
+            if !self.batch_img_inputs.is_empty() && ui.button("Convert to Folder...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let fmt = formats[self.batch_img_fmt_idx.min(formats.len() - 1)];
+                    match batch_convert_images(&self.batch_img_inputs, &dir, fmt, self.batch_img_max_w) {
+                        Ok(n) => {
+                            event = Some(ToolsViewEvent::Status(format!(
+                                "Converted {n} image(s) to {} in {}",
+                                fmt.extension(),
+                                dir.display()
+                            )));
+                        }
+                        Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                    }
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Video Thumbnailer (Contact Sheet) & Video Converter")
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Select Video File...").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi"])
+                    .pick_file()
+                {
+                    self.vid_tool_source = Some(p);
+                }
+            }
+            if let Some(ref p) = self.vid_tool_source {
+                ui.label(p.display().to_string());
+            }
+        });
+        if let Some(ref src) = self.vid_tool_source.clone() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut self.vid_sheet_cols, 1..=6).text("Cols"));
+                ui.add(egui::Slider::new(&mut self.vid_sheet_rows, 1..=6).text("Rows"));
+                if ui.button("Generate Contact Sheet PNG...").clicked() {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .add_filter("PNG", &["png"])
+                        .set_file_name("contact_sheet.png")
+                        .save_file()
+                    {
+                        match generate_video_contact_sheet(
+                            src,
+                            &dest,
+                            self.vid_sheet_cols,
+                            self.vid_sheet_rows,
+                            320,
+                        ) {
+                            Ok(res) => {
+                                event = Some(ToolsViewEvent::Status(format!(
+                                    "Saved contact sheet {}x{} -> {}",
+                                    res.width,
+                                    res.height,
+                                    dest.display()
+                                )));
+                            }
+                            Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut self.vid_conv_width, 0..=3840).text("Scale W (0=keep)"));
+                ui.add(egui::Slider::new(&mut self.vid_conv_fps, 10..=60).text("FPS"));
+                ui.add(egui::Slider::new(&mut self.vid_conv_bitrate, 500..=20000).text("kbps"));
+                if ui.button("Convert / Re-encode MP4...").clicked() {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .add_filter("MP4", &["mp4"])
+                        .set_file_name("converted.mp4")
+                        .save_file()
+                    {
+                        let tw = if self.vid_conv_width >= 64 {
+                            Some(self.vid_conv_width)
+                        } else {
+                            None
+                        };
+                        match convert_video_file(
+                            src,
+                            &dest,
+                            tw,
+                            self.vid_conv_fps,
+                            self.vid_conv_bitrate,
+                            Some(&settings.video.ffmpeg_custom_path),
+                            Some(&settings.video.ffmpeg_custom_args),
+                        ) {
+                            Ok(_) => {
+                                event = Some(ToolsViewEvent::Status(format!(
+                                    "Converted video -> {}",
+                                    dest.display()
+                                )));
+                            }
+                            Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Advanced Video Edit (Trim / Speed / Audio Replace)").strong());
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.vid_adv_trim_start).speed(0.5).range(0.0..=3600.0).prefix("Start s: "));
+                ui.add(egui::DragValue::new(&mut self.vid_adv_trim_end).speed(0.5).range(0.0..=3600.0).prefix("End s (0=full): "));
+                ui.add(egui::Slider::new(&mut self.vid_adv_speed, 0.25..=4.0).text("Speed"));
+                styled_checkbox(ui, palette, &mut self.vid_adv_mute, "Mute Audio");
+                if ui.button("Replace Audio...").clicked() {
+                    if let Some(a) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["mp3", "wav", "m4a", "aac", "ogg"])
+                        .pick_file()
+                    {
+                        self.vid_adv_audio = Some(a);
+                    }
+                }
+                if ui.button("Export Edited Video...").clicked() {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .add_filter("MP4", &["mp4"])
+                        .set_file_name("edited.mp4")
+                        .save_file()
+                    {
+                        let end_secs = if self.vid_adv_trim_end > self.vid_adv_trim_start {
+                            self.vid_adv_trim_end as f64
+                        } else {
+                            0.0
+                        };
+                        match edit_video_advanced(
+                            src,
+                            &dest,
+                            self.vid_adv_trim_start as f64,
+                            end_secs,
+                            self.vid_adv_speed,
+                            self.vid_adv_mute,
+                            self.vid_adv_audio.as_deref(),
+                            &settings.video.ffmpeg_custom_path,
+                        ) {
+                            Ok(_) => {
+                                event = Some(ToolsViewEvent::Status(format!(
+                                    "Saved edited video -> {}",
+                                    dest.display()
+                                )));
+                            }
+                            Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                        }
+                    }
+                }
+            });
+        }
+        event
+    }
+
+    fn render_inspector_tab(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        palette: &AppPalette,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Window Inspector & Monitor Test").strong().color(palette.text_primary));
+            if ui.button("Refresh Windows").clicked() || self.inspected_windows.is_empty() {
+                self.inspected_windows = enumerate_detailed_windows(None);
+            }
+            if ui
+                .add(egui::Button::new(RichText::new("Start Monitor Test").color(Color32::WHITE)).fill(palette.accent))
+                .clicked()
+            {
+                self.monitor_test_color_idx = Some(0);
+            }
+        });
+
+        if let Some(idx) = self.monitor_test_color_idx {
+            let test_colors = [
+                ("Black", Color32::BLACK),
+                ("White", Color32::WHITE),
+                ("Red", Color32::from_rgb(255, 0, 0)),
+                ("Green", Color32::from_rgb(0, 255, 0)),
+                ("Blue", Color32::from_rgb(0, 0, 255)),
+                ("Gray 50%", Color32::from_rgb(128, 128, 128)),
+            ];
+            let (cname, col) = test_colors[idx % test_colors.len()];
+            egui::Area::new(egui::Id::new("monitor_test_overlay"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let sr = ctx.screen_rect();
+                    let resp = ui.allocate_rect(sr, egui::Sense::click());
+                    ui.painter().rect_filled(sr, CornerRadius::ZERO, col);
+                    ui.painter().text(
+                        Pos2::new(sr.center().x, sr.min.y + 28.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Monitor Test: {cname}  —  Click / Space for next color, Esc to exit"),
+                        egui::FontId::proportional(15.0),
+                        if col == Color32::WHITE { Color32::BLACK } else { Color32::WHITE },
+                    );
+                    if resp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::ArrowRight)) {
+                        self.monitor_test_color_idx = Some((idx + 1) % test_colors.len());
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.monitor_test_color_idx = None;
+                    }
+                });
+        }
+
+        ui.add_space(6.0);
+        for win in &self.inspected_windows {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&win.title).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "[{}] PID {}  ({}×{} @ {},{})",
+                        win.class_name, win.pid, win.rect.width, win.rect.height, win.rect.x, win.rect.y
+                    ))
+                    .size(11.5)
+                    .color(palette.text_secondary),
+                );
+                if ui.small_button("Snap").clicked() {
+                    event = Some(ToolsViewEvent::CaptureWindowRect(win.rect));
+                }
+                if ui.small_button("TopMost").clicked() {
+                    set_window_always_on_top(win.hwnd, true);
+                }
+                if ui.small_button("Borderless").clicked() {
+                    toggle_window_borderless(win.hwnd, true);
+                }
+                if ui.small_button("Restore").clicked() {
+                    set_window_always_on_top(win.hwnd, false);
+                    toggle_window_borderless(win.hwnd, false);
+                }
+            });
+        }
+        event
+    }
+
+    fn render_url_tools_tab(
+        &mut self,
+        ui: &mut Ui,
+        palette: &AppPalette,
+        settings: &AppSettings,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("Upload From URL").strong().color(palette.text_primary));
+        ui.horizontal(|ui| {
+            ui.label("Source URL:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.url_upload_input)
+                    .hint_text("https://example.com/image.png")
+                    .desired_width(360.0),
+            );
+            if ui
+                .add(egui::Button::new(RichText::new("Download & Upload").color(Color32::WHITE)).fill(palette.accent))
+                .clicked()
+                && !self.url_upload_input.trim().is_empty()
+            {
+                event = Some(ToolsViewEvent::UploadFromUrl(
+                    self.url_upload_input.trim().to_string(),
+                ));
+            }
+        });
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "URL Shortener ({})",
+                settings.url_shortener.provider.label()
+            ))
+            .strong()
+            .color(palette.text_primary),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Long URL:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.url_shorten_input)
+                    .hint_text("https://very-long-url.example/path")
+                    .desired_width(360.0),
+            );
+            if ui.button("Shorten URL").clicked() && !self.url_shorten_input.trim().is_empty() {
+                match shorten_url_with_credentials(
+                    self.url_shorten_input.trim(),
+                    &settings.url_shortener,
+                    &settings.shortener_api_key,
+                    &settings.shortener_endpoint_url,
+                ) {
+                    Ok(short) => {
+                        self.url_shorten_result = short.clone();
+                        event = Some(ToolsViewEvent::CopyText(short));
+                    }
+                    Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                }
+            }
+        });
+        if !self.url_shorten_result.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("Shortened:");
+                ui.label(RichText::new(&self.url_shorten_result).monospace().strong());
+                if ui.button("Copy").clicked() {
+                    let _ = copy_text_to_clipboard(&self.url_shorten_result);
+                    event = Some(ToolsViewEvent::Status("Copied shortened URL".to_string()));
+                }
+            });
+        }
+        event
+    }
+
+    fn render_code_shot_tab(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        palette: &AppPalette,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.label(RichText::new("Code Snippet Image Generator").strong().color(palette.text_primary));
+        ui.horizontal(|ui| {
+            ui.label("Title:");
+            ui.add(egui::TextEdit::singleline(&mut self.code_title).desired_width(180.0));
+            styled_checkbox(ui, palette, &mut self.code_dark_theme, "Dark Card Theme");
+            if ui
+                .add(egui::Button::new(RichText::new("Render Preview").color(Color32::WHITE)).fill(palette.accent))
+                .clicked()
+            {
+                let img = render_code_snippet_image(&self.code_input, &self.code_title, self.code_dark_theme);
+                let ci = ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                );
+                self.code_preview_tex = Some(ctx.load_texture("code_shot_preview", ci, TextureOptions::LINEAR));
+                self.code_preview_img = Some(img);
+            }
+            if let Some(ref img) = self.code_preview_img {
+                if ui.button("Copy Image").clicked() {
+                    event = Some(ToolsViewEvent::CopyImage(img.clone()));
+                }
+                if ui.button("Save to History").clicked() {
+                    event = Some(ToolsViewEvent::SaveImageToHistory {
+                        image: img.clone(),
+                        name_hint: "CodeShot".to_string(),
+                    });
+                }
+            }
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut self.code_input)
+                .desired_rows(7)
+                .desired_width(f32::INFINITY)
+                .code_editor(),
+        );
+        if let Some(ref tex) = self.code_preview_tex {
+            ui.add_space(6.0);
+            let sz = tex.size_vec2();
+            let scale = (560.0 / sz.x.max(1.0)).min(1.0);
+            ui.image(egui::load::SizedTexture::new(tex.id(), sz * scale));
+        }
+        event
+    }
+
+    fn render_ftp_client_tab(
+        &mut self,
+        ui: &mut Ui,
+        palette: &AppPalette,
+        settings: &AppSettings,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Remote FTP / FTPS / SFTP Browser").strong().color(palette.text_primary));
+            if ui.button("Refresh Remote Folder").clicked() {
+                match list_ftp_directory(&settings.uploader, "") {
+                    Ok(entries) => {
+                        self.ftp_status = format!("Listed {} item(s)", entries.len());
+                        self.ftp_entries = entries;
+                    }
+                    Err(err) => self.ftp_status = err,
+                }
+            }
+        });
+        if !self.ftp_status.is_empty() {
+            ui.label(RichText::new(&self.ftp_status).color(palette.text_secondary));
+        }
+        let mut delete_name: Option<String> = None;
+        for entry in &self.ftp_entries {
+            ui.horizontal(|ui| {
+                let kind = if entry.is_dir { "[DIR]" } else { "[FILE]" };
+                ui.label(RichText::new(format!("{kind} {}", entry.name)).monospace());
+                if !entry.is_dir {
+                    if ui.small_button("Download...").clicked() {
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_file_name(&entry.name)
+                            .save_file()
+                        {
+                            match download_ftp_file(&settings.uploader, "", &entry.name, &dest) {
+                                Ok(_) => {
+                                    event = Some(ToolsViewEvent::Status(format!(
+                                        "Downloaded -> {}",
+                                        dest.display()
+                                    )));
+                                }
+                                Err(err) => event = Some(ToolsViewEvent::Status(err)),
+                            }
+                        }
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        delete_name = Some(entry.name.clone());
+                    }
+                }
+            });
+        }
+        if let Some(name) = delete_name {
+            match delete_ftp_file(&settings.uploader, "", &name) {
+                Ok(()) => {
+                    self.ftp_entries.retain(|e| e.name != name);
+                    self.ftp_status = format!("Deleted {name}");
+                }
+                Err(err) => self.ftp_status = err,
+            }
+        }
+        event
+    }
+
+    fn render_dns_changer_tab(&mut self, ui: &mut Ui, palette: &AppPalette) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Windows DNS Preset Switcher").strong().color(palette.text_primary));
+            if ui.button("Refresh Adapters").clicked() || self.net_adapters.is_empty() {
+                self.net_adapters = list_network_adapters();
+                if self.selected_adapter.is_empty() {
+                    if let Some(first) = self.net_adapters.first() {
+                        self.selected_adapter = first.clone();
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Adapter:");
+            egui::ComboBox::from_id_salt("dns_adapter_combo")
+                .selected_text(if self.selected_adapter.is_empty() {
+                    "(None)"
+                } else {
+                    &self.selected_adapter
+                })
+                .show_ui(ui, |ui| {
+                    for a in &self.net_adapters {
+                        ui.selectable_value(&mut self.selected_adapter, a.clone(), a);
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for &preset in DnsPreset::all() {
+                if ui.button(preset.label()).clicked() {
+                    match apply_dns_preset(&self.selected_adapter, preset) {
+                        Ok(msg) => {
+                            self.dns_status = msg.clone();
+                            event = Some(ToolsViewEvent::Status(msg));
+                        }
+                        Err(err) => self.dns_status = err,
+                    }
+                }
+            }
+        });
+        if !self.dns_status.is_empty() {
+            ui.label(RichText::new(&self.dns_status).color(palette.text_secondary));
+        }
+        event
+    }
+
+    fn render_upload_queue_tab(
+        &mut self,
+        ui: &mut Ui,
+        palette: &AppPalette,
+        upload_queue: &UploadQueueManager,
+    ) -> Option<ToolsViewEvent> {
+        let mut event = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Upload Queue").strong().color(palette.text_primary));
+            if ui.button("Clear Finished / Failed").clicked() {
+                event = Some(ToolsViewEvent::ClearUploadQueue);
+            }
+        });
+        let tasks = upload_queue.entries();
+        if tasks.is_empty() {
+            ui.label(
+                RichText::new("No uploads queued yet. Capture, drop a file, or use Upload File / URL.")
+                    .color(palette.text_secondary),
+            );
+            return event;
+        }
+        for t in tasks {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&t.file_name).strong());
+                ui.label(format!("[{}]", t.provider_label));
+                let frac = t.progress_fraction();
+                ui.add(egui::ProgressBar::new(frac).desired_width(140.0).show_percentage());
+                match &t.status {
+                    UploadTaskStatus::Queued => {
+                        ui.label("Queued");
+                    }
+                    UploadTaskStatus::Uploading => {
+                        ui.label(format!("{:.0} KB/s", t.speed_kbps()));
+                        if ui.small_button("Cancel").clicked() {
+                            event = Some(ToolsViewEvent::CancelUploadTask(t.id.clone()));
+                        }
+                    }
+                    UploadTaskStatus::Cancelling => {
+                        ui.label("Cancelling…");
+                    }
+                    UploadTaskStatus::Completed { final_url, .. } => {
+                        if ui.small_button("Copy URL").clicked() {
+                            event = Some(ToolsViewEvent::CopyText(final_url.clone()));
+                        }
+                    }
+                    UploadTaskStatus::Failed(err) => {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(239, 68, 68)));
+                        if ui.small_button("Retry").clicked() {
+                            event = Some(ToolsViewEvent::RetryUploadTask(t.id.clone()));
+                        }
+                    }
+                    UploadTaskStatus::Cancelled => {
+                        ui.label("Cancelled");
+                        if ui.small_button("Retry").clicked() {
+                            event = Some(ToolsViewEvent::RetryUploadTask(t.id.clone()));
+                        }
+                    }
+                }
+            });
+        }
+        event
+    }
+}
+
+fn render_advanced_effect_controls(ui: &mut Ui, layer: &mut ImageEffectLayer) -> bool {
+    use ImageEffectLayer::*;
+    let mut changed = false;
+    let mut position = |ui: &mut Ui, value: &mut WatermarkCorner| {
+        egui::ComboBox::from_id_salt("effect_anchor")
+            .selected_text(value.label())
+            .show_ui(ui, |ui| {
+                for &corner in WatermarkCorner::all() {
+                    changed |= ui.selectable_value(value, corner, corner.label()).changed();
+                }
+            });
+    };
+    match layer {
+        Colorize { color, strength } => {
+            changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
+            changed |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text("Strength")).changed();
+        }
+        HueSaturation { hue_deg, saturation_pct, lightness_pct } => {
+            changed |= ui.add(egui::DragValue::new(hue_deg).range(-180.0..=180.0).prefix("Hue ")).changed();
+            changed |= ui.add(egui::DragValue::new(saturation_pct).range(-100.0..=100.0).prefix("Saturation ")).changed();
+            changed |= ui.add(egui::DragValue::new(lightness_pct).range(-100.0..=100.0).prefix("Lightness ")).changed();
+        }
+        Gamma { gamma } => changed |= ui.add(egui::Slider::new(gamma, 0.1..=5.0).text("Gamma")).changed(),
+        Pixelate { block_size } => changed |= ui.add(egui::DragValue::new(block_size).range(2..=96).prefix("Block size ")).changed(),
+        Outline { thickness, color } => {
+            changed |= ui.add(egui::DragValue::new(thickness).range(1..=32).prefix("Thickness ")).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
+        }
+        Skew { horiz_deg, vert_deg, bg } => {
+            changed |= ui.add(egui::DragValue::new(horiz_deg).range(-45.0..=45.0).prefix("Horizontal ")).changed();
+            changed |= ui.add(egui::DragValue::new(vert_deg).range(-45.0..=45.0).prefix("Vertical ")).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(bg).changed();
+        }
+        Polaroid { caption, border_px, bottom_px } => {
+            changed |= ui.add(egui::TextEdit::singleline(caption).hint_text("Caption")).changed();
+            changed |= ui.add(egui::DragValue::new(border_px).range(1..=256).prefix("Border ")).changed();
+            changed |= ui.add(egui::DragValue::new(bottom_px).range(1..=512).prefix("Bottom ")).changed();
+        }
+        Slice { min_slice_px, max_shift_px } => {
+            changed |= ui.add(egui::DragValue::new(min_slice_px).range(1..=256).prefix("Slice height ")).changed();
+            changed |= ui.add(egui::DragValue::new(max_shift_px).range(0..=256).prefix("Maximum shift ")).changed();
+        }
+        Checkerboard { tile_px, color_a, color_b } => {
+            changed |= ui.add(egui::DragValue::new(tile_px).range(2..=256).prefix("Tile size ")).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(color_a).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(color_b).changed();
+        }
+        CanvasResize { width, height, anchor, bg } => {
+            position(ui, anchor);
+            changed |= ui.add(egui::DragValue::new(width).range(1..=8192).prefix("Width ")).changed();
+            changed |= ui.add(egui::DragValue::new(height).range(1..=8192).prefix("Height ")).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(bg).changed();
+        }
+        ImageWatermark { image_path, scale_pct, opacity, corner, margin } => {
+            position(ui, corner);
+            if let Some(name) = image_path.file_name() {
+                ui.label(name.to_string_lossy());
+            }
+            changed |= ui.add(egui::DragValue::new(scale_pct).range(1..=100).prefix("Scale ").suffix("%")).changed();
+            changed |= ui.add(egui::DragValue::new(opacity).prefix("Opacity ")).changed();
+            changed |= ui.add(egui::DragValue::new(margin).range(0..=300).prefix("Margin ")).changed();
+        }
+        _ => {}
+    }
+    changed
 }
 
 fn tab_btn(

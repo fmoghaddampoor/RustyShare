@@ -1,10 +1,25 @@
 use crate::config::AppSettings;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uuid::Uuid;
+
+/// Aggregate ShareX-style history statistics summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryStats {
+    pub total_items: usize,
+    pub images: usize,
+    pub gifs: usize,
+    pub videos: usize,
+    pub audio: usize,
+    pub uploaded: usize,
+    pub favorites: usize,
+    pub total_bytes: u64,
+}
 
 /// Kind of captured media stored in history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +85,8 @@ pub struct HistoryEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub uploaded_url: Option<String>,
+    #[serde(default)]
+    pub deletion_url: Option<String>,
 }
 
 impl HistoryEntry {
@@ -102,6 +119,7 @@ impl HistoryEntry {
             favorite: false,
             tags: Vec::new(),
             uploaded_url: None,
+            deletion_url: None,
         }
     }
 
@@ -341,10 +359,23 @@ impl HistoryStore {
 
     /// Stores the uploaded cloud URL for entry `id` and persists.
     pub fn set_uploaded_url(&mut self, id: &str, url: String) -> Result<bool, String> {
+        self.set_uploaded_result(id, url, None)
+    }
+
+    /// Stores the uploaded cloud URL and optional remote deletion URL for entry `id` and persists.
+    pub fn set_uploaded_result(
+        &mut self,
+        id: &str,
+        url: String,
+        deletion_url: Option<String>,
+    ) -> Result<bool, String> {
         let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
             return Ok(false);
         };
         entry.uploaded_url = Some(url);
+        if deletion_url.is_some() {
+            entry.deletion_url = deletion_url;
+        }
         self.save()?;
         Ok(true)
     }
@@ -373,5 +404,116 @@ impl HistoryStore {
                         .any(|t| t.to_ascii_lowercase().contains(&query))
             })
             .collect()
+    }
+
+    /// Computes item counts, total byte footprint, favorites, and uploaded URL count.
+    pub fn compute_stats(&self) -> HistoryStats {
+        let mut s = HistoryStats {
+            total_items: self.entries.len(),
+            ..HistoryStats::default()
+        };
+        for e in &self.entries {
+            match e.media_kind {
+                MediaKind::Image => s.images += 1,
+                MediaKind::Gif => s.gifs += 1,
+                MediaKind::Video => s.videos += 1,
+                MediaKind::Audio => s.audio += 1,
+            }
+            if e.uploaded_url.is_some() {
+                s.uploaded += 1;
+            }
+            if e.favorite {
+                s.favorites += 1;
+            }
+            s.total_bytes = s.total_bytes.saturating_add(e.size_bytes);
+        }
+        s
+    }
+
+    /// Exports all history entries to a RFC 4180 CSV file.
+    pub fn export_csv(&self, path: &Path) -> Result<(), String> {
+        let mut out = String::from("id,file_name,kind,width,height,bytes,created_at,favorite,tags,uploaded_url,file_path\n");
+        let esc = |v: &str| format!("\"{}\"", v.replace('"', "\"\""));
+        for e in &self.entries {
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{}",
+                esc(&e.id),
+                esc(&e.file_name),
+                e.media_kind.label(),
+                e.width,
+                e.height,
+                e.size_bytes,
+                esc(&e.created_at.to_rfc3339()),
+                e.favorite,
+                esc(&e.tags.join(";")),
+                esc(e.uploaded_url.as_deref().unwrap_or("")),
+                esc(&e.file_path.to_string_lossy()),
+            );
+        }
+        fs::write(path, out.as_bytes())
+            .map_err(|err| format!("Failed to export history CSV: {err}"))
+    }
+
+    /// Exports all history entries as a standalone dark-themed HTML gallery/table report.
+    pub fn export_html(&self, path: &Path) -> Result<(), String> {
+        let stats = self.compute_stats();
+        let mut out = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>RustyShare History Export</title>\
+            <style>body{{font-family:Segoe UI,sans-serif;background:#18191d;color:#ebedf3;padding:24px}}\
+            table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #383c48;padding:6px 10px;text-align:left}}\
+            th{{background:#23252c}}a{{color:#38bdf8}}</style></head><body>\
+            <h2>RustyShare History ({} items · {} uploaded)</h2><table>\
+            <tr><th>File</th><th>Type</th><th>Dimensions</th><th>Created</th><th>URL</th></tr>\n",
+            stats.total_items, stats.uploaded
+        );
+        for e in &self.entries {
+            let url_cell = match e.uploaded_url {
+                Some(ref u) => format!("<a href=\"{u}\">{u}</a>"),
+                None => "-".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}x{}</td><td>{}</td><td>{}</td></tr>",
+                e.file_name,
+                e.media_kind.label(),
+                e.width,
+                e.height,
+                e.created_at.format("%Y-%m-%d %H:%M"),
+                url_cell
+            );
+        }
+        out.push_str("</table></body></html>");
+        fs::write(path, out.as_bytes())
+            .map_err(|err| format!("Failed to export history HTML: {err}"))
+    }
+
+    /// Exports raw `history.json` entries to `path`.
+    pub fn export_json(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(&self.entries)
+            .map_err(|err| format!("Failed to serialize history JSON: {err}"))?;
+        fs::write(path, json.as_bytes())
+            .map_err(|err| format!("Failed to export history JSON: {err}"))
+    }
+
+    /// Imports entries from a JSON backup file, deduplicating by `id`. Returns number of added items.
+    pub fn import_json(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|err| format!("Failed to read history import {}: {err}", path.display()))?;
+        let incoming: Vec<HistoryEntry> = serde_json::from_str(&content)
+            .map_err(|err| format!("Failed to parse history JSON: {err}"))?;
+        let existing_ids: HashSet<String> = self.entries.iter().map(|e| e.id.clone()).collect();
+        let mut added = 0usize;
+        for entry in incoming {
+            if !existing_ids.contains(&entry.id) {
+                self.entries.push(entry);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            self.save()?;
+        }
+        Ok(added)
     }
 }

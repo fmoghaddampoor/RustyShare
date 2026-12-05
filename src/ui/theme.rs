@@ -1,4 +1,4 @@
-use crate::config::ThemeMode;
+use crate::config::{CustomThemeColors, ThemeMode};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Response,
     Sense, Shadow, Stroke, StrokeKind, TextStyle, Theme, ThemePreference, Ui, Vec2, Visuals,
@@ -74,6 +74,26 @@ impl AppPalette {
             },
         }
     }
+
+    /// Builds a palette from `mode` with optional user-customized RGB theme colors applied.
+    pub fn for_mode_with_custom(mode: ThemeMode, custom: Option<&CustomThemeColors>) -> Self {
+        let mut p = Self::for_mode(mode);
+        if let Some(c) = custom.filter(|c| c.enabled) {
+            p.window_bg = Color32::from_rgb(c.window_bg[0], c.window_bg[1], c.window_bg[2]);
+            p.header_bg = Color32::from_rgb(c.header_bg[0], c.header_bg[1], c.header_bg[2]);
+            p.sidebar_bg = Color32::from_rgb(c.sidebar_bg[0], c.sidebar_bg[1], c.sidebar_bg[2]);
+            p.card_bg = Color32::from_rgb(c.card_bg[0], c.card_bg[1], c.card_bg[2]);
+            p.accent = Color32::from_rgb(c.accent[0], c.accent[1], c.accent[2]);
+            p.selected_bg = p.accent;
+            p.text_primary = Color32::from_rgb(c.text_primary[0], c.text_primary[1], c.text_primary[2]);
+            p.text_secondary = Color32::from_rgb(
+                c.text_secondary[0],
+                c.text_secondary[1],
+                c.text_secondary[2],
+            );
+        }
+        p
+    }
 }
 
 /// Loads native Windows Segoe UI & Consolas/Cascadia fonts so typography is crisp and modern.
@@ -119,13 +139,22 @@ pub fn configure_fonts(ctx: &egui::Context) {
 
 /// Applies the selected `ThemeMode` visuals & crisp typography scale and returns `AppPalette`.
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> AppPalette {
+    apply_theme_with_custom(ctx, mode, None)
+}
+
+/// Applies `ThemeMode` visuals with optional custom ShareX theme overrides and returns `AppPalette`.
+pub fn apply_theme_with_custom(
+    ctx: &egui::Context,
+    mode: ThemeMode,
+    custom: Option<&CustomThemeColors>,
+) -> AppPalette {
     let preference = match mode {
         ThemeMode::Dark => ThemePreference::Dark,
         ThemeMode::Light => ThemePreference::Light,
     };
     ctx.set_theme(preference);
 
-    let palette = AppPalette::for_mode(mode);
+    let palette = AppPalette::for_mode_with_custom(mode, custom);
     let mut visuals = match mode {
         ThemeMode::Dark => Visuals::dark(),
         ThemeMode::Light => Visuals::light(),
