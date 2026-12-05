@@ -139,7 +139,10 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     let palette = apply_theme(&ctx, ThemeMode::Dark);
     let mut manager = CaptureToastManager::new();
     let image = RgbaImage::from_pixel(320, 180, Rgba([40, 110, 220, 255]));
-    let path = std::env::temp_dir().join(format!("rustyshare-toast-{}.png", uuid::Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!(
+        "rustyshare-toast-with-a-long-screenshot-filename-{}.png",
+        uuid::Uuid::new_v4()
+    ));
     image.save(&path).expect("save screenshot fixture");
     let entry = HistoryEntry::new(path.clone(), None, MediaKind::Image, 320, 180, None);
     manager.show_capture(entry, &image);
@@ -152,13 +155,27 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     let output = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {
         manager.render_window(ctx, &palette);
     });
-    let button_pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.text() == "Copy Path" => {
-            let pos = text.pos + text.galley.size() * 0.5;
-            shape.clip_rect.contains(pos).then_some(pos)
-        }
+    let card = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) if rect.fill == palette.toolbar_bg && rect.stroke.color == palette.accent => Some(rect.rect),
         _ => None,
-    }).expect("Copy Path button must be visible in the toast");
+    }).expect("toast card must be rendered");
+    assert!(window_rect.expand(0.5).contains_rect(card), "toast card exceeds the window: {card:?}");
+
+    let action_bounds = |label: &str| {
+        let (bounds, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some((egui::Rect::from_min_size(text.pos, text.galley.size()), shape.clip_rect))
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing toast button {label}"));
+        assert!(card.shrink(2.0).contains_rect(bounds), "{label} exceeds the toast card: {bounds:?}");
+        assert!(clip.intersect(window_rect).contains_rect(bounds), "{label} is clipped: {bounds:?}");
+        bounds
+    };
+    for label in ["Edit", "Copy Image", "Folder", "Pin", "×"] {
+        action_bounds(label);
+    }
+    let button_pos = action_bounds("Copy Path").center();
 
     let mut triggered = None;
     for pressed in [true, false] {

@@ -2,7 +2,7 @@ use crate::history::HistoryEntry;
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use egui::{
     Align2, Area, Color32, ColorImage, CornerRadius, Order, Pos2, Rect, RichText, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::RgbaImage;
 use std::path::PathBuf;
@@ -218,21 +218,18 @@ fn render_toast_card(
         .stroke(Stroke::new(1.5_f32, palette.accent))
         .corner_radius(CornerRadius::same(corner))
         .inner_margin(egui::Margin::same(10));
+    let max_content_width = NOTIFICATION_WINDOW_WIDTH - frame.total_margin().sum().x;
 
     let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width().min(max_content_width));
         if standalone {
-            let avail_w = ui.available_width().max(NOTIFICATION_WINDOW_WIDTH - 20.0);
-            let avail_h = ui.available_height().max(NOTIFICATION_WINDOW_HEIGHT - 20.0);
-            ui.set_min_size(Vec2::new(avail_w, avail_h));
-        } else {
-            ui.set_width(NOTIFICATION_WINDOW_WIDTH - 24.0);
-            ui.set_height(106.0);
+            ui.set_min_height(ui.available_height());
         }
 
         let thumb_size = if standalone {
-            Vec2::new(132.0, 102.0)
+            Vec2::new(132.0, 80.0)
         } else {
-            Vec2::new(112.0, 92.0)
+            Vec2::new(112.0, 76.0)
         };
 
         ui.horizontal(|ui| {
@@ -330,72 +327,67 @@ fn render_toast_card(
                     *dismissed = true;
                 }
 
-                ui.add_space(6.0);
-                let btn_area = ui.available_rect_before_wrap();
-                ui.allocate_new_ui(UiBuilder::new().max_rect(btn_area), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if with_usage_tip(
-                            ui.small_button("Edit"),
-                            "Open in Image Editor",
-                            "Annotate, blur, crop, or highlight this screenshot.",
-                        )
-                        .clicked()
-                        {
-                            *pending_event =
-                                Some(CaptureToastEvent::OpenInEditor(prepared.entry.clone()));
-                            *dismissed = true;
-                        }
-                        if with_usage_tip(
-                            ui.small_button("Copy Image"),
-                            "Copy Image to Clipboard",
-                            "Re-copy this screenshot image for pasting anywhere.",
-                        )
-                        .clicked()
-                        {
-                            *pending_event =
-                                Some(CaptureToastEvent::CopyImage(prepared.full_image.clone()));
-                            *dismissed = true;
-                        }
-                        if let Some(path) = &prepared.saved_path {
-                            if with_usage_tip(
-                                ui.small_button("Copy Path"),
-                                "Copy File Path",
-                                "Copy the full path of this saved screenshot as text.",
-                            )
-                            .clicked()
-                            {
-                                *pending_event = Some(CaptureToastEvent::CopyPath(path.clone()));
-                                *dismissed = true;
-                            }
-                        }
-                        if with_usage_tip(
-                            ui.small_button("Folder"),
-                            "Show in File Explorer",
-                            "Open the folder containing this saved capture.",
-                        )
-                        .clicked()
-                        {
-                            *pending_event =
-                                Some(CaptureToastEvent::RevealInExplorer(prepared.entry.clone()));
-                            *dismissed = true;
-                        }
-                        if with_usage_tip(
-                            ui.small_button("Pin"),
-                            "Pin to Screen",
-                            "Keep this screenshot floating above all windows.",
-                        )
-                        .clicked()
-                        {
-                            *pending_event = Some(CaptureToastEvent::PinImage(
-                                prepared.full_image.clone(),
-                                prepared.entry.file_name.clone(),
-                            ));
-                            *dismissed = true;
-                        }
-                    });
-                });
             });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if with_usage_tip(
+                ui.small_button("Edit"),
+                "Open in Image Editor",
+                "Annotate, blur, crop, or highlight this screenshot.",
+            )
+            .clicked()
+            {
+                *pending_event = Some(CaptureToastEvent::OpenInEditor(prepared.entry.clone()));
+                *dismissed = true;
+            }
+            if with_usage_tip(
+                ui.small_button("Copy Image"),
+                "Copy Image to Clipboard",
+                "Re-copy this screenshot image for pasting anywhere.",
+            )
+            .clicked()
+            {
+                *pending_event = Some(CaptureToastEvent::CopyImage(prepared.full_image.clone()));
+                *dismissed = true;
+            }
+            if let Some(path) = &prepared.saved_path {
+                if with_usage_tip(
+                    ui.small_button("Copy Path"),
+                    "Copy File Path",
+                    "Copy the full path of this saved screenshot as text.",
+                )
+                .clicked()
+                {
+                    *pending_event = Some(CaptureToastEvent::CopyPath(path.clone()));
+                    *dismissed = true;
+                }
+            }
+            if with_usage_tip(
+                ui.small_button("Folder"),
+                "Show in File Explorer",
+                "Open the folder containing this saved capture.",
+            )
+            .clicked()
+            {
+                *pending_event = Some(CaptureToastEvent::RevealInExplorer(prepared.entry.clone()));
+                *dismissed = true;
+            }
+            if with_usage_tip(
+                ui.small_button("Pin"),
+                "Pin to Screen",
+                "Keep this screenshot floating above all windows.",
+            )
+            .clicked()
+            {
+                *pending_event = Some(CaptureToastEvent::PinImage(
+                    prepared.full_image.clone(),
+                    prepared.entry.file_name.clone(),
+                ));
+                *dismissed = true;
+            }
         });
     });
 
