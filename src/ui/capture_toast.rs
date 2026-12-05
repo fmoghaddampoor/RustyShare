@@ -15,6 +15,7 @@ pub const NOTIFICATION_WINDOW_WIDTH: f32 = 412.0;
 pub const NOTIFICATION_WINDOW_HEIGHT: f32 = 136.0;
 
 const TOAST_LIFETIME_SECS: f32 = 5.0;
+const CLOSE_BUTTON_SIZE: Vec2 = Vec2::new(32.0, 24.0);
 
 /// User action clicked inside the floating bottom-right capture preview notification.
 #[derive(Debug, Clone)]
@@ -269,30 +270,37 @@ fn render_toast_card(
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let title_resp = ui.add(
-                        egui::Label::new(
-                            RichText::new("Screenshot Captured")
-                                .size(13.0)
-                                .strong()
-                                .color(palette.text_primary),
-                        )
-                        .sense(egui::Sense::click()),
+                    let title_width = (ui.available_width()
+                        - CLOSE_BUTTON_SIZE.x
+                        - ui.spacing().item_spacing.x)
+                        .max(0.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(title_width, CLOSE_BUTTON_SIZE.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let title = egui::Label::new(
+                                RichText::new("Screenshot Captured")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click());
+                            if ui.add(title).clicked() {
+                                *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                                *dismissed = true;
+                            }
+                        },
                     );
-                    if title_resp.clicked() {
-                        *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
+                    if with_usage_tip(
+                        toast_button(ui, "×", palette.danger, true),
+                        "Dismiss Notification",
+                        "Close this capture preview popup.",
+                    )
+                    .clicked()
+                    {
                         *dismissed = true;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if with_usage_tip(
-                            ui.small_button("×"),
-                            "Dismiss Notification",
-                            "Close this capture preview popup.",
-                        )
-                        .clicked()
-                        {
-                            *dismissed = true;
-                        }
-                    });
                 });
 
                 let meta_text = format!(
@@ -326,7 +334,6 @@ fn render_toast_card(
                     *pending_event = Some(CaptureToastEvent::OpenApp(prepared.entry.clone()));
                     *dismissed = true;
                 }
-
             });
         });
 
@@ -334,7 +341,7 @@ fn render_toast_card(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if with_usage_tip(
-                ui.small_button("Edit"),
+                toast_button(ui, "Edit", palette.accent, false),
                 "Open in Image Editor",
                 "Annotate, blur, crop, or highlight this screenshot.",
             )
@@ -344,7 +351,7 @@ fn render_toast_card(
                 *dismissed = true;
             }
             if with_usage_tip(
-                ui.small_button("Copy Image"),
+                toast_button(ui, "Copy Image", palette.accent, false),
                 "Copy Image to Clipboard",
                 "Re-copy this screenshot image for pasting anywhere.",
             )
@@ -355,7 +362,7 @@ fn render_toast_card(
             }
             if let Some(path) = &prepared.saved_path {
                 if with_usage_tip(
-                    ui.small_button("Copy Path"),
+                    toast_button(ui, "Copy Path", palette.accent, false),
                     "Copy File Path",
                     "Copy the full path of this saved screenshot as text.",
                 )
@@ -366,7 +373,7 @@ fn render_toast_card(
                 }
             }
             if with_usage_tip(
-                ui.small_button("Folder"),
+                toast_button(ui, "Folder", palette.accent, false),
                 "Show in File Explorer",
                 "Open the folder containing this saved capture.",
             )
@@ -376,7 +383,7 @@ fn render_toast_card(
                 *dismissed = true;
             }
             if with_usage_tip(
-                ui.small_button("Pin"),
+                toast_button(ui, "Pin", palette.accent, false),
                 "Pin to Screen",
                 "Keep this screenshot floating above all windows.",
             )
@@ -404,6 +411,43 @@ fn render_toast_card(
             .rect_filled(bar_rect, CornerRadius::same(1), palette.accent);
     }
     card_rect
+}
+
+/// Applies a toast-local hover highlight and paints a halo outside the button's hit area.
+fn toast_button(ui: &mut Ui, label: &str, color: Color32, dismiss: bool) -> egui::Response {
+    let previous = ui.visuals().widgets.hovered;
+    let previous_active = ui.visuals().widgets.active;
+    let visuals = ui.visuals_mut();
+    visuals.widgets.hovered.weak_bg_fill = color.gamma_multiply(if dismiss { 0.42 } else { 0.26 });
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, color);
+    visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.active.weak_bg_fill = color.gamma_multiply(if dismiss { 0.58 } else { 0.40 });
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, color);
+    visuals.widgets.active.expansion = 0.0;
+
+    let mut button = egui::Button::new(label).small();
+    if dismiss {
+        button = egui::Button::new(RichText::new(label).size(17.0).strong())
+            .small()
+            .min_size(CLOSE_BUTTON_SIZE);
+    }
+    let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let visuals = ui.visuals_mut();
+    visuals.widgets.hovered = previous;
+    visuals.widgets.active = previous_active;
+
+    if response.hovered() || response.is_pointer_button_down_on() {
+        let spread = if dismiss { 2.0 } else { 1.0 };
+        for (offset, opacity) in [(0.0, 0.55), (1.0, 0.26), (2.0, 0.12)] {
+            ui.painter().rect_stroke(
+                response.rect.expand(offset * spread),
+                CornerRadius::same(4 + (offset * spread) as u8),
+                Stroke::new(spread, color.gamma_multiply(opacity)),
+                StrokeKind::Outside,
+            );
+        }
+    }
+    response
 }
 
 fn fit_rect_preserving_aspect(container: Rect, img_w: f32, img_h: f32) -> Rect {

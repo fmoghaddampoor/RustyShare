@@ -145,7 +145,7 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     ));
     image.save(&path).expect("save screenshot fixture");
     let entry = HistoryEntry::new(path.clone(), None, MediaKind::Image, 320, 180, None);
-    manager.show_capture(entry, &image);
+    manager.show_capture(entry.clone(), &image);
     std::fs::remove_file(&path).expect("remove screenshot fixture");
 
     let window_rect = egui::Rect::from_min_size(
@@ -177,22 +177,60 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     }
     let button_pos = action_bounds("Copy Path").center();
 
-    let mut triggered = None;
-    for pressed in [true, false] {
+    for (label, color, stroke_width) in [
+        ("Copy Path", palette.accent, 1.0),
+        ("×", palette.danger, 2.0),
+    ] {
         let input = RawInput {
             screen_rect: Some(window_rect),
-            events: vec![
-                egui::Event::PointerMoved(button_pos),
-                egui::Event::PointerButton {
-                    pos: button_pos, button: egui::PointerButton::Primary, pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            events: vec![egui::Event::PointerMoved(action_bounds(label).center())],
             ..RawInput::default()
         };
         let _ = ctx.run(input, |ctx| {
-            triggered = manager.render_window(ctx, &palette);
+            manager.render_window(ctx, &palette);
         });
+        let hovered = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {
+            manager.render_window(ctx, &palette);
+        });
+        let halo: Vec<_> = hovered.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke_kind == egui::StrokeKind::Outside
+                    && rect.stroke.width == stroke_width
+                    && [0.55, 0.26, 0.12].iter().any(|alpha| rect.stroke.color == color.gamma_multiply(*alpha)) => Some(rect.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(halo.len(), 3, "expected a hover glow around {label}");
+        assert!(halo.iter().all(|rect| card.contains_rect(rect.expand(stroke_width))),
+            "{label} glow exceeds the toast");
     }
+
+    let click = |manager: &mut CaptureToastManager, pos| {
+        let mut triggered = None;
+        for pressed in [true, false] {
+            let input = RawInput {
+                screen_rect: Some(window_rect),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..RawInput::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                triggered = manager.render_window(ctx, &palette);
+            });
+        }
+        triggered
+    };
+    let triggered = click(&mut manager, button_pos);
     assert!(matches!(triggered, Some(CaptureToastEvent::CopyPath(ref captured)) if captured == &path));
+
+    manager.show_capture(entry, &image);
+    let _ = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {
+        manager.render_window(ctx, &palette);
+    });
+    assert!(click(&mut manager, action_bounds("×").center()).is_none());
+    assert!(!manager.is_active(), "the close button should dismiss the toast");
 }
