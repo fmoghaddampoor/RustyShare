@@ -1,4 +1,5 @@
 use crate::config::{CustomThemeColors, ThemeMode};
+use crate::editor::fonts::{INTER, ROBOTO_MONO};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Response,
     Sense, Shadow, Stroke, StrokeKind, TextStyle, Theme, ThemePreference, Ui, Vec2, Visuals,
@@ -96,42 +97,15 @@ impl AppPalette {
     }
 }
 
-/// Loads native Windows Segoe UI & Consolas/Cascadia fonts so typography is crisp and modern.
+/// Configures the bundled Inter and Roboto Mono typefaces with egui's open fallbacks.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-
-    let proportional_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    for path in proportional_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("win_ui".to_string(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-                list.insert(0, "win_ui".to_string());
-            }
-            break;
-        }
-    }
-
-    let mono_candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "win_mono".to_string(),
-                Arc::new(FontData::from_owned(bytes)),
-            );
-            if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-                list.insert(0, "win_mono".to_string());
-            }
-            break;
-        }
+    for (name, data, family) in [
+        ("Inter", INTER, FontFamily::Proportional),
+        ("Roboto Mono", ROBOTO_MONO, FontFamily::Monospace),
+    ] {
+        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(data)));
+        fonts.families.entry(family).or_default().insert(0, name.into());
     }
 
     ctx.set_fonts(fonts);

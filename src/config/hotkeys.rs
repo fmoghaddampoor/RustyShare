@@ -238,6 +238,16 @@ pub enum WorkflowActionKind {
     UploadFromUrl,
     /// Show transfer progress, results, and cancellation controls.
     OpenUploadQueue,
+    /// Cancel active uploads and clear pending confirmations.
+    StopUploads,
+    /// Shorten the HTTP(S) link in the clipboard and copy the result.
+    ShortenClipboardUrl,
+    /// Open the capture history.
+    OpenHistory,
+    /// Open the layered photo editor.
+    OpenPhotoEditor,
+    /// Open the background removal tool.
+    OpenBackgroundRemover,
     OpenLastInEditor,
 }
 
@@ -276,6 +286,11 @@ impl WorkflowActionKind {
             WorkflowActionKind::UploadText,
             WorkflowActionKind::UploadFromUrl,
             WorkflowActionKind::OpenUploadQueue,
+            WorkflowActionKind::StopUploads,
+            WorkflowActionKind::ShortenClipboardUrl,
+            WorkflowActionKind::OpenHistory,
+            WorkflowActionKind::OpenPhotoEditor,
+            WorkflowActionKind::OpenBackgroundRemover,
             WorkflowActionKind::OpenLastInEditor,
         ]
     }
@@ -314,6 +329,11 @@ impl WorkflowActionKind {
             WorkflowActionKind::UploadText => "Upload Text...",
             WorkflowActionKind::UploadFromUrl => "Upload From URL...",
             WorkflowActionKind::OpenUploadQueue => "Open Upload Queue",
+            WorkflowActionKind::StopUploads => "Stop Uploads",
+            WorkflowActionKind::ShortenClipboardUrl => "Shorten Clipboard URL",
+            WorkflowActionKind::OpenHistory => "Open History",
+            WorkflowActionKind::OpenPhotoEditor => "Open Photo Editor",
+            WorkflowActionKind::OpenBackgroundRemover => "Open Background Remover",
             WorkflowActionKind::OpenLastInEditor => "Open Last Capture in Editor",
         }
     }

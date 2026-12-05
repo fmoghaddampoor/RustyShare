@@ -1,7 +1,9 @@
-//! Interactive removal of connected, similarly colored image backgrounds.
+//! Background removal with a sampled color or an ONNX subject mask.
 
+use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{ColorImage, Sense, TextureHandle, TextureOptions, Ui};
 use image::RgbaImage;
+use std::path::PathBuf;
 
 /// Background-removal preview and the original image used to rebuild it.
 pub(crate) struct BackgroundRemover {
@@ -11,10 +13,19 @@ pub(crate) struct BackgroundRemover {
     sample: Option<(u32, u32)>,
     tolerance: u8,
     status: String,
+    runtime: Option<PathBuf>,
+    model: Option<PathBuf>,
+    inference: Option<Receiver<Result<RgbaImage, String>>>,
+    model_applied: bool,
 }
 
 impl Default for BackgroundRemover {
     fn default() -> Self {
+        let subject_asset = |name| {
+            let directory = std::env::current_exe().ok()?;
+            let path = directory.parent()?.join("subject").join(name);
+            path.is_file().then_some(path)
+        };
         Self {
             original: None,
             preview: None,
@@ -22,6 +33,10 @@ impl Default for BackgroundRemover {
             sample: None,
             tolerance: 30,
             status: String::new(),
+            runtime: subject_asset("onnxruntime.dll"),
+            model: subject_asset("u2netp.onnx"),
+            inference: None,
+            model_applied: false,
         }
     }
 }
@@ -29,6 +44,7 @@ impl Default for BackgroundRemover {
 impl BackgroundRemover {
     /// Loads images, previews a sampled background, and exports the result as PNG.
     pub(crate) fn render(&mut self, ui: &mut Ui) {
+        self.collect_inference(ui.ctx());
         ui.horizontal(|ui| {
             if ui.button("Open image").clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -36,6 +52,7 @@ impl BackgroundRemover {
                         Ok(image) => {
                             self.original = Some(image.into_rgba8());
                             self.sample = None;
+                            self.inference = None;
                             self.status.clear();
                             self.update_preview(ui.ctx());
                         }
@@ -51,13 +68,21 @@ impl BackgroundRemover {
                 self.update_preview(ui.ctx());
             }
             if ui
-                .add_enabled(self.sample.is_some(), egui::Button::new("Reset"))
+                .add_enabled(
+                    self.sample.is_some() || self.model_applied,
+                    egui::Button::new("Reset"),
+                )
                 .clicked()
             {
                 self.sample = None;
+                self.inference = None;
                 self.update_preview(ui.ctx());
             }
-            if let Some(preview) = self.preview.as_ref().filter(|_| self.sample.is_some()) {
+            if let Some(preview) = self
+                .preview
+                .as_ref()
+                .filter(|_| self.sample.is_some() || self.model_applied)
+            {
                 if ui.button("Save PNG").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PNG image", &["png"])
@@ -73,11 +98,12 @@ impl BackgroundRemover {
                 }
             }
         });
+        self.render_model_controls(ui);
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
         if let (Some(texture), Some(original)) = (&self.texture, &self.original) {
-            ui.label("Click the background to sample its color.");
+            ui.label("Click the background for color removal, or run an ONNX model to isolate the subject.");
             let pixels = texture.size_vec2();
             let scale = (ui.available_width() / pixels.x)
                 .min(440.0 / pixels.y)
@@ -93,9 +119,86 @@ impl BackgroundRemover {
                 let y = (((pos.y - response.rect.top()) / response.rect.height())
                     * original.height() as f32) as u32;
                 self.sample = Some((x.min(original.width() - 1), y.min(original.height() - 1)));
+                self.inference = None;
                 self.update_preview(ui.ctx());
             }
         }
+    }
+
+    fn render_model_controls(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(self.inference.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Select ONNX Runtime…")
+                    .on_hover_text(
+                        "Choose onnxruntime.dll from a trusted ONNX Runtime installation.",
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("ONNX Runtime", &["dll"])
+                        .pick_file()
+                    {
+                        self.runtime = Some(path);
+                    }
+                }
+                if ui.button("Select model…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Segmentation model", &["onnx"])
+                        .pick_file()
+                    {
+                        self.model = Some(path);
+                    }
+                }
+                if let Some(model) = &self.model {
+                    ui.label(model.file_name().unwrap_or_default().to_string_lossy());
+                }
+                let ready =
+                    self.original.is_some() && self.runtime.is_some() && self.model.is_some();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Isolate subject"))
+                    .clicked()
+                {
+                    if let (Some(original), Some(runtime), Some(model)) =
+                        (&self.original, &self.runtime, &self.model)
+                    {
+                        let (send, receive) = bounded(1);
+                        let (original, runtime, model) =
+                            (original.clone(), runtime.clone(), model.clone());
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let _ = send.send(super::subject_mask::remove_background(
+                                &original, &runtime, &model,
+                            ));
+                            ctx.request_repaint();
+                        });
+                        self.inference = Some(receive);
+                        self.status.clear();
+                    }
+                }
+            });
+        });
+        if self.inference.is_some() {
+            ui.spinner();
+        }
+    }
+
+    fn collect_inference(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.inference else { return };
+        match job.try_recv() {
+            Ok(Ok(preview)) => {
+                self.sample = None;
+                self.model_applied = true;
+                self.set_preview(ctx, preview);
+                self.status = "Subject mask applied".into();
+            }
+            Ok(Err(err)) => self.status = err,
+            Err(TryRecvError::Disconnected) => {
+                self.status = "Subject removal stopped unexpectedly".into()
+            }
+            Err(TryRecvError::Empty) => return,
+        }
+        self.inference = None;
     }
 
     fn update_preview(&mut self, ctx: &egui::Context) {
@@ -106,6 +209,11 @@ impl BackgroundRemover {
         if let Some((x, y)) = self.sample {
             remove_connected_color(&mut preview, x, y, self.tolerance);
         }
+        self.model_applied = false;
+        self.set_preview(ctx, preview);
+    }
+
+    fn set_preview(&mut self, ctx: &egui::Context, preview: RgbaImage) {
         // Fit the preview to the renderer's texture limit. Export retains the original size.
         let limit = ctx.input(|input| input.max_texture_side) as u32;
         let display = if preview.width().max(preview.height()) > limit {

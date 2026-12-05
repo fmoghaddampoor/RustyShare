@@ -1,8 +1,7 @@
 use crate::config::UrlCopyFormat;
-use crate::uploader::crypto::{base64_encode, sign_s3_v4_put, url_encode};
+use crate::uploader::crypto::{base64_encode, url_encode};
 use crate::uploader::http_client::{build_multipart_form, send_http_request, upload_cancelled};
 use crate::uploader::sxcu::{upload_via_sxcu, SxcuUploader};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::BufRead;
@@ -39,6 +38,10 @@ pub enum UploaderProvider {
     Immich,
     GitHubGist,
     Pastebin,
+    /// Client-side encrypted text pastes via a PrivateBin server.
+    PrivateBin,
+    /// File uploads to MediaFire.
+    MediaFire,
     DiscordWebhook,
     SmtpEmail,
     SxcuCustom,
@@ -68,6 +71,8 @@ impl UploaderProvider {
             UploaderProvider::Immich,
             UploaderProvider::GitHubGist,
             UploaderProvider::Pastebin,
+            UploaderProvider::PrivateBin,
+            UploaderProvider::MediaFire,
             UploaderProvider::DiscordWebhook,
             UploaderProvider::SmtpEmail,
             UploaderProvider::SxcuCustom,
@@ -97,6 +102,8 @@ impl UploaderProvider {
             UploaderProvider::Immich => "Immich",
             UploaderProvider::GitHubGist => "GitHub Gist",
             UploaderProvider::Pastebin => "Pastebin",
+            UploaderProvider::PrivateBin => "PrivateBin",
+            UploaderProvider::MediaFire => "MediaFire",
             UploaderProvider::DiscordWebhook => "Discord Webhook",
             UploaderProvider::SmtpEmail => "SMTP Email Attachment",
             UploaderProvider::SxcuCustom => "ShareX Custom Uploader (.sxcu)",
@@ -556,6 +563,14 @@ pub fn upload_file_for_kind(
         )?,
         UploaderProvider::GitHubGist => upload_github_gist(&file_name, &file_bytes, settings)?,
         UploaderProvider::Pastebin => upload_pastebin(&file_name, &file_bytes, settings)?,
+        UploaderProvider::PrivateBin => {
+            let (url, deletion) = super::privatebin::upload(&file_bytes, &settings.extra_destinations)?;
+            del_url = deletion;
+            url
+        }
+        UploaderProvider::MediaFire => super::mediafire::upload(
+            &file_name, mime, &file_bytes, &settings.extra_destinations,
+        )?,
         UploaderProvider::DiscordWebhook => {
             upload_discord_webhook(&file_name, mime, &file_bytes, settings)?
         }
@@ -575,7 +590,7 @@ pub fn upload_file_for_kind(
         UploaderProvider::CustomHttp => upload_custom_http(&file_name, mime, &file_bytes, settings)?,
     };
 
-    let shortened_url = if shortener.provider != UrlShortenerProvider::None {
+    let shortened_url = if provider != UploaderProvider::PrivateBin && shortener.provider != UrlShortenerProvider::None {
         Some(shorten_url(&direct_url, shortener)?)
     } else {
         None
@@ -870,56 +885,13 @@ fn upload_s3(
     file_bytes: &[u8],
     settings: &UploaderSettings,
 ) -> Result<String, String> {
-    let endpoint = settings.s3_endpoint_url.trim().trim_end_matches('/');
-    let bucket = settings.s3_bucket.trim().trim_matches('/');
-    let access_key = settings.s3_access_key.trim();
-    let secret_key = settings.s3_secret_key.trim();
-    if endpoint.is_empty() || bucket.is_empty() || access_key.is_empty() || secret_key.is_empty() {
-        return Err("S3 / R2 requires endpoint URL, bucket, access key, and secret key".to_string());
-    }
     let prefix = settings.s3_key_prefix.trim().trim_matches('/');
     let object_key = if prefix.is_empty() {
         file_name.to_string()
     } else {
         format!("{prefix}/{file_name}")
     };
-    let canonical_uri = format!("/{bucket}/{object_key}");
-    let full_url = format!("{endpoint}{canonical_uri}");
-    let host = endpoint
-        .strip_prefix("https://")
-        .or_else(|| endpoint.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("s3.amazonaws.com");
-    let region = if settings.s3_region.trim().is_empty() {
-        "us-east-1"
-    } else {
-        settings.s3_region.trim()
-    };
-    let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let (auth, x_date, x_sha) = sign_s3_v4_put(
-        host,
-        &canonical_uri,
-        region,
-        access_key,
-        secret_key,
-        file_bytes,
-        &amz_date,
-    );
-    let headers = vec![
-        ("Authorization".to_string(), auth),
-        ("x-amz-date".to_string(), x_date),
-        ("x-amz-content-sha256".to_string(), x_sha),
-        ("Content-Type".to_string(), mime.to_string()),
-    ];
-    let resp = send_http_request("PUT", &full_url, &headers, file_bytes, 60_000)?;
-    ensure_http_ok(&resp, "S3 / R2")?;
-
-    let public_base = settings.s3_public_base_url.trim().trim_end_matches('/');
-    if public_base.is_empty() {
-        Ok(full_url)
-    } else {
-        Ok(format!("{public_base}/{object_key}"))
-    }
+    super::s3::Bucket::new(settings)?.put(&object_key, mime, file_bytes)
 }
 
 fn upload_ftp_curl(

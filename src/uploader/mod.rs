@@ -2,14 +2,17 @@
 pub mod crypto;
 /// WinHTTP requests, multipart encoding, and transfer progress.
 pub mod http_client;
+mod mediafire;
 /// Browser authorization, loopback callbacks, and token refresh.
 pub mod oauth;
+pub(crate) mod privatebin;
 /// Service-specific integrations for additional upload destinations.
 pub mod extra_destinations;
 /// Upload provider configuration, routing, and protocol handlers.
 pub mod providers;
 /// Upload job state, progress, cancellation, and retry metadata.
 pub mod queue;
+pub(crate) mod s3;
 /// ShareX custom uploader profiles and response templates.
 pub mod sxcu;
 /// Stable file detection and processing rules for watched folders.

@@ -9,5 +9,6 @@ pub use model::{
 };
 pub use rasterizer::{
     annotate_image_file, apply_box_blur, apply_pixelate, blur_region_patch, draw_text_onto_rgba,
-    enumerate_windows_fonts, magnify_circle_patch, pixelate_region_patch, rasterize_annotations,
+    magnify_circle_patch, pixelate_region_patch, rasterize_annotations,
 };
+pub(crate) mod fonts;

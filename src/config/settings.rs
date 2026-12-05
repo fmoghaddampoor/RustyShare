@@ -191,6 +191,14 @@ pub struct AfterCaptureTasks {
     pub save_image_to_file: bool,
     pub open_in_editor: bool,
     pub copy_file_path_to_clipboard: bool,
+    /// Copy the directory that contains the saved screenshot.
+    pub copy_folder_path_to_clipboard: bool,
+    /// Reveal the saved screenshot in Windows Explorer.
+    pub reveal_in_explorer: bool,
+    /// Pin the captured image above other windows.
+    pub pin_to_screen: bool,
+    /// Scan the captured image for QR codes and show the result in Tools.
+    pub scan_qr: bool,
     #[serde(default)]
     pub auto_upload: bool,
     #[serde(default = "default_true")]
@@ -222,6 +230,10 @@ impl Default for AfterCaptureTasks {
             save_image_to_file: true,
             open_in_editor: false,
             copy_file_path_to_clipboard: false,
+            copy_folder_path_to_clipboard: false,
+            reveal_in_explorer: false,
+            pin_to_screen: false,
+            scan_qr: false,
             auto_upload: false,
             auto_copy_uploaded_url: true,
             show_action_menu: false,

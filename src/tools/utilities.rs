@@ -423,7 +423,7 @@ pub fn generate_directory_index(
         IndexFormat::Html => {
             let mut out = format!(
                 "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Index of {title}</title>\
-                <style>body{{font-family:Segoe UI,sans-serif;background:#11151d;color:#e6edf3;padding:24px}}\
+                <style>body{{font-family:system-ui,sans-serif;background:#11151d;color:#e6edf3;padding:24px}}\
                 li{{margin:3px 0}}.dir{{color:#38bdf8;font-weight:600}}.sz{{color:#94a3b8;font-size:12px}}</style>\
                 </head><body><h2>Directory Index: {title}</h2><ul>\n"
             );

@@ -1,5 +1,9 @@
-mod windows;
+#[path = "../../../installer/art.rs"]
+mod installer_art;
+#[path = "../../../installer/icon.rs"]
+mod installer_icon;
 
+use rustyshare_installer_action::{windows, BINARIES, INSTALL_KEY};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -15,12 +19,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const KEEP: usize = 5;
-const BINARIES: [&str; 2] = ["rustyshare.exe", "rustyshare-mcp.exe"];
-const INSTALL_KEY: &str = r"Software\RustyShare\Installer";
-const LEGACY_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{3CC56F62-8A49-4963-80B3-CF95F68F5B05}_is1";
 const WIX_SHA256: &str = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31";
 const WIX_URL: &str =
     "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip";
+const SUBJECT_VERSION: Version = Version(0, 2, 11);
+const ONNX_PACKAGE_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.4/microsoft.ml.onnxruntime.1.24.4.nupkg";
+const ONNX_PACKAGE_SHA256: &str =
+    "4b978d5065b85e7004b6c6f60ca494bd978fbe6836cbf0a0b52d82b61ab99638";
+const MODEL_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx";
+const MODEL_SHA256: &str = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8";
+const MODEL_LICENSE_URL: &str = "https://raw.githubusercontent.com/NathanUA/U-2-Net/89d9a2e60d4e114de742feb17ea62445f1c9f4e5/LICENSE";
+const MODEL_LICENSE_SHA256: &str =
+    "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4";
+const ONNX_PAYLOAD: [(&str, &str); 4] = [
+    ("runtimes/win-x64/native/onnxruntime.dll", "onnxruntime.dll"),
+    (
+        "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+        "onnxruntime_providers_shared.dll",
+    ),
+    ("LICENSE", "ONNX-Runtime-LICENSE.txt"),
+    (
+        "ThirdPartyNotices.txt",
+        "ONNX-Runtime-ThirdPartyNotices.txt",
+    ),
+];
 const BACKGROUND_JS: &str = r#"const HOST = "com.rustyshare.browser";
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({ id: "upload-image", title: "Upload image with RustyShare", contexts: ["image"] });
@@ -43,6 +65,12 @@ chrome.contextMenus.onClicked.addListener((item) => {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u16, u16, u16);
+
+impl From<(u16, u16, u16)> for Version {
+    fn from((major, minor, patch): (u16, u16, u16)) -> Self {
+        Self(major, minor, patch)
+    }
+}
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -172,13 +200,16 @@ fn main() -> Result<()> {
             "Cargo release build",
         )?;
     }
-    let built = windows::product_version(&release.join(BINARIES[0]))?;
+    let built = Version::from(windows::product_version(&release.join(BINARIES[0]))?);
     if built != version {
         return Err(format!("Expected a v{version} executable, found v{built}").into());
     }
 
     let stage = root.join("target/installer-tools").join(unique("publish"));
     fs::create_dir_all(&stage)?;
+    installer_icon::write_app_icon(&stage.join("RustyShare.ico"))?;
+    installer_art::write_bitmaps(&stage)?;
+    stage_asset_notices(&root, &stage)?;
     let browser = stage.join("browser");
     fs::create_dir(&browser)?;
     fs::copy(
@@ -186,6 +217,9 @@ fn main() -> Result<()> {
         browser.join("manifest.json"),
     )?;
     fs::write(browser.join("background.js"), BACKGROUND_JS)?;
+    if version >= SUBJECT_VERSION {
+        stage_subject_assets(&root.join("target/installer-tools"), &stage.join("subject"))?;
+    }
     let package = make_msi(&root, &wix, &stage, &browser, &release, &output, version)?;
     let folders = release_folders(&output)?;
     let mut kept: Vec<Version> = folders.iter().map(|folder| folder.version).collect();
@@ -209,7 +243,7 @@ fn main() -> Result<()> {
         println!("Converting retained RustyShare v{previous} to MSI.");
         make_msi(&root, &wix, &stage, &browser, &legacy, &output, previous)?;
     }
-    install(&package, version)?;
+    install(&package, &stage, version)?;
     for folder in release_folders(&output)? {
         if folder.legacy || !kept.contains(&folder.version) {
             remove_release(&output, &folder.path)?;
@@ -328,9 +362,29 @@ fn wix_tools(root: &Path) -> Result<PathBuf> {
         return Ok(tools);
     }
     fs::create_dir_all(&tools)?;
-    let zip = cache.join("wix-3.14.1.zip");
-    if !zip.is_file() || sha256(&zip)? != WIX_SHA256 {
-        let incoming = cache.join(unique("wix-download"));
+    let zip = download_verified(&cache, "wix-3.14.1.zip", WIX_URL, WIX_SHA256, "WiX")?;
+    run(
+        Command::new("tar.exe")
+            .arg("-xf")
+            .arg(zip)
+            .arg("-C")
+            .arg(&tools),
+        "WiX extraction",
+    )?;
+    Ok(tools)
+}
+
+/// Caches a release input only after its SHA-256 matches the reviewed version.
+fn download_verified(
+    cache: &Path,
+    name: &str,
+    url: &str,
+    expected_hash: &str,
+    label: &str,
+) -> Result<PathBuf> {
+    let destination = cache.join(name);
+    if !destination.is_file() || sha256(&destination)? != expected_hash {
+        let incoming = cache.join(unique("asset-download"));
         run(
             Command::new("curl.exe")
                 .args([
@@ -342,29 +396,82 @@ fn wix_tools(root: &Path) -> Result<PathBuf> {
                     "2",
                     "--max-time",
                     "120",
-                    WIX_URL,
+                    url,
                 ])
                 .arg("--output")
                 .arg(&incoming),
-            "WiX download",
+            label,
         )?;
-        if sha256(&incoming)? != WIX_SHA256 {
-            return Err("WiX download did not match the pinned checksum".into());
+        if sha256(&incoming)? != expected_hash {
+            let _ = fs::remove_file(&incoming);
+            return Err(format!("{label} download did not match the pinned checksum").into());
         }
-        if zip.exists() {
-            fs::remove_file(&zip)?;
-        }
-        fs::rename(incoming, &zip)?;
+        fs::rename(incoming, &destination)?;
     }
+    Ok(destination)
+}
+
+fn stage_subject_assets(cache: &Path, target: &Path) -> Result<()> {
+    let package = download_verified(
+        cache,
+        "onnxruntime-1.24.4.nupkg",
+        ONNX_PACKAGE_URL,
+        ONNX_PACKAGE_SHA256,
+        "ONNX Runtime",
+    )?;
+    let model = download_verified(
+        cache,
+        "u2netp.onnx",
+        MODEL_URL,
+        MODEL_SHA256,
+        "U2NETP model",
+    )?;
+    let license = download_verified(
+        cache,
+        "U2NETP-LICENSE.txt",
+        MODEL_LICENSE_URL,
+        MODEL_LICENSE_SHA256,
+        "U2NETP license",
+    )?;
+    fs::create_dir(target)?;
     run(
         Command::new("tar.exe")
             .arg("-xf")
-            .arg(zip)
+            .arg(package)
             .arg("-C")
-            .arg(&tools),
-        "WiX extraction",
+            .arg(target)
+            .args(ONNX_PAYLOAD.map(|(source, _)| source)),
+        "ONNX Runtime extraction",
     )?;
-    Ok(tools)
+    for (source, destination) in ONNX_PAYLOAD {
+        fs::rename(target.join(source), target.join(destination))?;
+    }
+    fs::copy(model, target.join("u2netp.onnx"))?;
+    fs::copy(license, target.join("U2NETP-LICENSE.txt"))?;
+    Ok(())
+}
+
+fn stage_asset_notices(root: &Path, stage: &Path) -> Result<()> {
+    let fonts = root.join("assets/fonts");
+    let mut notices = fs::read_to_string(fonts.join("README.md"))?;
+    for name in [
+        "Inter-OFL.txt",
+        "RobotoMono-OFL.txt",
+        "SourceSerif4-OFL.txt",
+        "egui-Hack-Regular.txt",
+        "egui-OFL.txt",
+        "egui-UFL.txt",
+        "egui-emoji-icon-font-mit-license.txt",
+    ] {
+        notices.push_str(&format!("\n\n{name}\n\n"));
+        notices.push_str(&fs::read_to_string(fonts.join(name))?);
+    }
+    notices.push_str(
+        "\n\nWiX Toolset 3.14.1\nhttps://github.com/wixtoolset/wix3/releases/tag/wix3141rtm\n\n",
+    );
+    notices.push_str(&fs::read_to_string(root.join("assets/WiX-LICENSE.txt"))?);
+    fs::write(stage.join("ThirdPartyAssetNotices.txt"), notices)?;
+    Ok(())
 }
 
 fn make_msi(
@@ -379,7 +486,13 @@ fn make_msi(
     let object = stage.join(format!("{version}.wixobj"));
     let msi = stage.join(version.filename());
     let installer = root.join("installer");
+    let action_dll = std::env::current_exe()?.with_file_name("rustyshare_installer_action.dll");
     let supports_browser = if version >= Version(0, 2, 5) {
+        "yes"
+    } else {
+        "no"
+    };
+    let supports_subjects = if version >= SUBJECT_VERSION {
         "yes"
     } else {
         "no"
@@ -390,9 +503,16 @@ fn make_msi(
             .arg(format!("-dAppVersion={version}"))
             .arg(definition("AppExecutable", &binaries.join(BINARIES[0])))
             .arg(definition("McpExecutable", &binaries.join(BINARIES[1])))
-            .arg(definition("AppIcon", &installer.join("RustyShare.ico")))
+            .arg(definition("InstallerActionDll", &action_dll))
+            .arg(definition("AppIcon", &stage.join("RustyShare.ico")))
+            .arg(definition(
+                "AssetNotices",
+                &stage.join("ThirdPartyAssetNotices.txt"),
+            ))
             .arg(definition("BrowserDir", browser))
             .arg(format!("-dIncludeBrowser={supports_browser}"))
+            .arg(definition("SubjectDir", &stage.join("subject")))
+            .arg(format!("-dIncludeSubject={supports_subjects}"))
             .arg("-out")
             .arg(&object)
             .arg(installer.join("RustyShare.wxs")),
@@ -411,6 +531,8 @@ fn make_msi(
                 "-ext",
                 "WixUtilExtension",
             ])
+            .arg(definition("WixUIBannerBmp", &stage.join("banner.bmp")))
+            .arg(definition("WixUIDialogBmp", &stage.join("dialog.bmp")))
             .arg("-out")
             .arg(&msi)
             .arg(object),
@@ -424,17 +546,7 @@ fn make_msi(
     Ok(final_msi)
 }
 
-fn install(package: &Path, version: Version) -> Result<()> {
-    let local =
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?);
-    let mut known = vec![local.join("Programs/RustyShare")];
-    known.extend(windows::registry_path(INSTALL_KEY, "Path"));
-    known.extend(windows::registry_path(LEGACY_KEY, "InstallLocation"));
-    let files = known
-        .iter()
-        .flat_map(|path| BINARIES.map(|name| path.join(name)))
-        .collect::<Vec<_>>();
-    windows::close_installed_processes(&files)?;
+fn install(package: &Path, stage: &Path, version: Version) -> Result<()> {
     let log = std::env::temp_dir().join(format!("{}.log", unique("RustyShare-setup")));
     let mut code = None;
     for attempt in 0..3 {
@@ -457,8 +569,28 @@ fn install(package: &Path, version: Version) -> Result<()> {
     let directory = windows::registry_path(INSTALL_KEY, "Path")
         .ok_or("Installer did not register RustyShare")?;
     let exe = directory.join(BINARIES[0]);
-    if windows::product_version(&exe)? != version {
+    if Version::from(windows::product_version(&exe)?) != version {
         return Err("Installed executable version mismatch".into());
+    }
+    let notices = "ThirdPartyAssetNotices.txt";
+    if sha256(&directory.join(notices))? != sha256(&stage.join(notices))? {
+        return Err("Installed asset notices differ from the package".into());
+    }
+    if version >= SUBJECT_VERSION {
+        for name in ONNX_PAYLOAD
+            .map(|(_, name)| name)
+            .into_iter()
+            .chain(["u2netp.onnx", "U2NETP-LICENSE.txt"])
+        {
+            if sha256(&directory.join("subject").join(name))?
+                != sha256(&stage.join("subject").join(name))?
+            {
+                return Err(format!(
+                    "Installed subject-removal asset differs from the package: {name}"
+                )
+                .into());
+            }
+        }
     }
     let mut running = Vec::new();
     for _ in 0..20 {
@@ -469,7 +601,17 @@ fn install(package: &Path, version: Version) -> Result<()> {
         thread::sleep(Duration::from_millis(250));
     }
     if running.is_empty() {
-        running.push(Command::new(&exe).current_dir(directory).spawn()?.id());
+        let mut child = Command::new(&exe).current_dir(directory).spawn()?;
+        thread::sleep(Duration::from_secs(1));
+        running = windows::installed_processes(std::slice::from_ref(&exe))?;
+        if running.is_empty() {
+            let status = child.try_wait()?;
+            return Err(format!(
+                "RustyShare did not stay running after installation ({status:?}). Log: {}",
+                log.display()
+            )
+            .into());
+        }
     }
     windows::notify_shortcuts(&exe);
     println!(

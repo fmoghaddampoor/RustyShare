@@ -95,6 +95,7 @@ enum BackgroundJobResult {
     FfmpegInstalled(Result<PathBuf, String>),
     TrimmedMp4(Result<PostProcessResult, String>),
     ExportedGif(Result<PostProcessResult, String>),
+    ShortenedClipboardUrl(Result<String, String>),
     RemoteDeleted(Result<String, String>),
 }
 
@@ -893,6 +894,12 @@ impl RustyShareApp {
                 BackgroundJobResult::ExportedGif(Err(err)) => {
                     self.set_status(format!("GIF export failed: {err}"));
                 }
+                BackgroundJobResult::ShortenedClipboardUrl(result) => {
+                    match result.and_then(|url| copy_text_to_clipboard(&url)) {
+                        Ok(()) => self.set_status("Copied shortened URL"),
+                        Err(err) => self.set_status(format!("Could not shorten clipboard URL: {err}")),
+                    }
+                }
             }
         }
 
@@ -1570,6 +1577,15 @@ impl RustyShareApp {
         if self.settings.play_capture_sound {
             sounds::play_capture_shutter_with(self.settings.custom_capture_sound_wav.as_deref());
         }
+        if self.settings.after_capture.pin_to_screen {
+            self.pinned_snips.pin_image(image.clone(), entry.file_name.clone());
+        }
+        if self.settings.after_capture.scan_qr {
+            match decode_qr_from_image(&image) {
+                Ok(payloads) => self.tools_view.set_decoded_qr(payloads),
+                Err(err) => self.tools_view.set_decoded_qr_error(err),
+            }
+        }
         if open_in_editor {
             self.open_image_file_in_editor(ctx, &entry.file_path);
             if self.settings.show_capture_toast {
@@ -1579,10 +1595,21 @@ impl RustyShareApp {
         }
         if self.settings.after_capture.show_action_menu {
             self.after_capture_menu = Some((entry.clone(), image.clone()));
-            self.show_dashboard(ctx, self.dashboard_page.clone());
+        }
+        if self.settings.after_capture.show_action_menu || self.settings.after_capture.scan_qr {
+            if self.settings.show_capture_toast {
+                self.capture_toast.show_capture(entry, &image);
+            }
+            let page = if self.settings.after_capture.scan_qr {
+                DashboardPage::Tools
+            } else {
+                self.dashboard_page.clone()
+            };
+            self.show_dashboard(ctx, page);
             if let Some(hwnd) = self.hwnd {
                 win32_window::bring_to_foreground(hwnd);
             }
+            return;
         }
         if stay_on_visible_dashboard || self.settings.show_main_window_after_capture {
             if self.settings.show_capture_toast {
@@ -1823,6 +1850,13 @@ impl RustyShareApp {
         )?;
         if self.settings.after_capture.copy_file_path_to_clipboard {
             let _ = copy_text_to_clipboard(&output_path.to_string_lossy());
+        } else if self.settings.after_capture.copy_folder_path_to_clipboard {
+            if let Some(folder) = output_path.parent() {
+                let _ = copy_text_to_clipboard(&folder.to_string_lossy());
+            }
+        }
+        if self.settings.after_capture.reveal_in_explorer {
+            win32_window::reveal_file_in_explorer(&output_path);
         }
         if self.settings.after_capture.save_thumbnail {
             let sibling_thumb = output_path.with_file_name(format!(
@@ -4320,6 +4354,7 @@ impl RustyShareApp {
             })();
             if let Ok(ref mut res) = outcome {
                 if short_settings.provider != UrlShortenerProvider::None
+                    && provider != crate::uploader::UploaderProvider::PrivateBin
                     && !cancel_flag.load(Ordering::Relaxed)
                 {
                     if let Ok(short) = shorten_url_with_credentials(
@@ -4599,6 +4634,29 @@ impl RustyShareApp {
                 self.tools_view.active_tab = ToolsTab::UploadQueue;
                 self.show_dashboard(ctx, DashboardPage::Tools);
             }
+            WorkflowActionKind::StopUploads => {
+                self.active_hotkey_override = None;
+                let count = self.upload_queue.cancel_all() + self.pending_uploads.len();
+                self.pending_uploads.clear();
+                self.set_status(format!("Stopped {count} upload(s)"));
+            }
+            WorkflowActionKind::ShortenClipboardUrl => {
+                self.active_hotkey_override = None;
+                self.shorten_clipboard_url();
+            }
+            WorkflowActionKind::OpenHistory => {
+                self.active_hotkey_override = None;
+                self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+            }
+            WorkflowActionKind::OpenPhotoEditor | WorkflowActionKind::OpenBackgroundRemover => {
+                self.active_hotkey_override = None;
+                self.tools_view.active_tab = if wf.action == WorkflowActionKind::OpenPhotoEditor {
+                    ToolsTab::PhotoEditor
+                } else {
+                    ToolsTab::BackgroundRemover
+                };
+                self.show_dashboard(ctx, DashboardPage::Tools);
+            }
             WorkflowActionKind::OpenLastInEditor => {
                 self.active_hotkey_override = None;
                 if let Some(latest) = self.history.latest_image().cloned() {
@@ -4733,6 +4791,31 @@ impl RustyShareApp {
         }
     }
 
+    fn shorten_clipboard_url(&mut self) {
+        let url = read_text_from_clipboard().ok().and_then(|text| url::Url::parse(text.trim()).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some());
+        let Some(url) = url else {
+            self.set_status("The clipboard does not contain an HTTP or HTTPS URL");
+            return;
+        };
+        if url.fragment().is_some() {
+            self.set_status("URL fragments stay local. Remove the fragment to shorten the link.");
+            return;
+        }
+        let settings = self.settings.url_shortener.clone();
+        if settings.provider == UrlShortenerProvider::None {
+            self.set_status("Configure a URL shortener in Settings first");
+            return;
+        }
+        let api_key = self.settings.shortener_api_key.clone();
+        let endpoint = self.settings.shortener_endpoint_url.clone();
+        let tx = self.bg_job_tx.clone();
+        thread::spawn(move || {
+            let result = shorten_url_with_credentials(url.as_str(), &settings, &api_key, &endpoint);
+            let _ = tx.send(BackgroundJobResult::ShortenedClipboardUrl(result));
+        });
+    }
+
     fn upload_raw_text(&mut self, text: &str) {
         let out_path = match self.settings.generate_output_path("txt") {
             Ok(p) => p,
@@ -4764,9 +4847,11 @@ impl RustyShareApp {
         };
         let tx = self.bg_job_tx.clone();
         let fname = entry.file_name.clone();
+        let extra_destinations = self.settings.uploader.extra_destinations.clone();
         self.set_status(format!("Requesting remote delete for {fname}..."));
         thread::spawn(move || {
-            let res = delete_remote_url(&del_url)
+            let res = crate::uploader::privatebin::delete_if_paste_url(&del_url, &extra_destinations)
+                .unwrap_or_else(|| delete_remote_url(&del_url))
                 .map(|()| format!("Remote upload deleted for {fname}"));
             let _ = tx.send(BackgroundJobResult::RemoteDeleted(res));
         });

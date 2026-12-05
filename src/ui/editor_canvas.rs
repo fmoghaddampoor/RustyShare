@@ -2,7 +2,7 @@ use crate::capture::{read_image_from_clipboard, CaptureRect};
 use crate::config::ThemeMode;
 use crate::editor::model::AnnotationHandle;
 use crate::editor::{
-    blur_region_patch, enumerate_windows_fonts, format_step_value, magnify_circle_patch,
+    blur_region_patch, format_step_value, magnify_circle_patch,
     pixelate_region_patch, Annotation, AnnotationStyle, AnnotationTool, CutoutStyle,
     EditorDocument, FontFamilyChoice, StepStyle, StickerKind,
 };
@@ -1192,7 +1192,7 @@ impl AnnotationEditorState {
                         bold: self.style.bold,
                         italic: self.style.italic,
                         drop_shadow: self.style.drop_shadow,
-                        custom_font_name: self.style.custom_font_name.clone(),
+                        custom_font_name: None,
                     }
                 };
                 self.document.push_annotation(ann);
@@ -2020,32 +2020,9 @@ pub fn render_editor_tools_bar(
                         .width(86.0)
                         .show_ui(ui, |ui| {
                             for &fam in FontFamilyChoice::all() {
-                                if ui.selectable_value(&mut style.font_family, fam, fam.label()).clicked() {
-                                    style.custom_font_name = None;
-                                }
+                                ui.selectable_value(&mut style.font_family, fam, fam.label());
                             }
                         });
-                    let win_fonts = enumerate_windows_fonts();
-                    if !win_fonts.is_empty() {
-                        let sel_font = style
-                            .custom_font_name
-                            .as_deref()
-                            .unwrap_or("System TTF...");
-                        egui::ComboBox::from_id_salt("editor_win_font_family")
-                            .selected_text(sel_font)
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(style.custom_font_name.is_none(), "Use Preset Font").clicked() {
-                                    style.custom_font_name = None;
-                                }
-                                for (name, _) in win_fonts {
-                                    let active = style.custom_font_name.as_deref() == Some(name.as_str());
-                                    if ui.selectable_label(active, name).clicked() {
-                                        style.custom_font_name = Some(name.clone());
-                                    }
-                                }
-                            });
-                    }
                     styled_checkbox(ui, palette, &mut style.bold, "B");
                     styled_checkbox(ui, palette, &mut style.italic, "I");
                     styled_checkbox(ui, palette, &mut style.drop_shadow, "Shadow");

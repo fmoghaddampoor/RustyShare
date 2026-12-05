@@ -154,30 +154,30 @@ impl StepStyle {
 #[serde(rename_all = "snake_case")]
 pub enum FontFamilyChoice {
     #[default]
-    SegoeUi,
-    Arial,
-    Consolas,
-    Georgia,
+    #[serde(alias = "segoe_ui", alias = "arial")]
+    Inter,
+    #[serde(alias = "consolas")]
+    RobotoMono,
+    #[serde(alias = "georgia")]
+    SourceSerif4,
 }
 
 impl FontFamilyChoice {
     /// All supported font families.
     pub fn all() -> &'static [FontFamilyChoice] {
         &[
-            FontFamilyChoice::SegoeUi,
-            FontFamilyChoice::Arial,
-            FontFamilyChoice::Consolas,
-            FontFamilyChoice::Georgia,
+            FontFamilyChoice::Inter,
+            FontFamilyChoice::RobotoMono,
+            FontFamilyChoice::SourceSerif4,
         ]
     }
 
     /// Display label.
     pub fn label(self) -> &'static str {
         match self {
-            FontFamilyChoice::SegoeUi => "Segoe UI",
-            FontFamilyChoice::Arial => "Arial",
-            FontFamilyChoice::Consolas => "Consolas",
-            FontFamilyChoice::Georgia => "Georgia",
+            FontFamilyChoice::Inter => "Inter",
+            FontFamilyChoice::RobotoMono => "Roboto Mono",
+            FontFamilyChoice::SourceSerif4 => "Source Serif 4",
         }
     }
 }
@@ -237,8 +237,6 @@ pub struct AnnotationStyle {
     pub step_style: StepStyle,
     pub sticker_kind: StickerKind,
     pub cutout_style: CutoutStyle,
-    #[serde(default)]
-    pub custom_font_name: Option<String>,
 }
 
 impl Default for AnnotationStyle {
@@ -252,14 +250,13 @@ impl Default for AnnotationStyle {
             pixelate_block_size: 12,
             magnifier_zoom: 2.0,
             opacity: 255,
-            font_family: FontFamilyChoice::SegoeUi,
+            font_family: FontFamilyChoice::default(),
             bold: true,
             italic: false,
             drop_shadow: true,
             step_style: StepStyle::Numbers,
             sticker_kind: StickerKind::Check,
             cutout_style: CutoutStyle::Dashed,
-            custom_font_name: None,
         }
     }
 }
@@ -350,7 +347,7 @@ pub enum Annotation {
         bold: bool,
         italic: bool,
         drop_shadow: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         custom_font_name: Option<String>,
     },
     SpeechBalloon {

@@ -7,10 +7,13 @@ RustyShare is a Windows desktop app for screenshot capture, annotation, recordin
 - **Capture** opens fullscreen, window, monitor, region, and scrolling modes. Region capture can annotate before saving. Capture settings control what happens afterward, including saving, copying, opening the editor, and uploading.
 - **History** stores captures and recordings. Open a GIF, choose **Trim GIF**, then choose the inclusive first and last frames. The trimmed GIF appears in History as a new file.
 - **Hotkeys → Custom Workflows** lets you bind video or GIF recording to the active window, the last selected region, or a custom rectangle. Custom-region capture and recording use virtual desktop coordinates, which can be negative on secondary monitors.
-- **Tools → Background Remover** lets you open an image, click a background color, and adjust tolerance before saving a transparent PNG. It removes connected pixels similar to the sampled color.
-- **Tools → Photo Editor** opens, stacks, positions, and adjusts image layers. Import a same-size grayscale mask for a layer, save an editable `.rsphoto` project, or export a flattened PNG.
+- **Tools → Background Remover** isolates the subject using the bundled U2NETP model and ONNX Runtime. Open an image, choose **Isolate subject**, then save a transparent PNG. Click a background color to use connected-color removal, or select another compatible ONNX segmentation model.
+- **Tools → Photo Editor** opens, stacks, positions, and adjusts image layers. Drag out a rectangular or elliptical selection to limit the **Soften brush** or **Clone stamp**. Right-click to sample the clone source. Import a same-size grayscale mask, save an editable `.rsphoto` project, or export a flattened PNG.
+- **Tools → Remote Storage** browses FTP, SFTP, and S3/R2. The S3 browser uses the endpoint, bucket, and credentials from **Uploaders & Watch**. It supports viewing folders, paging through files, uploading, downloading, and deleting objects.
 - **Settings → Uploaders & Watch** configures independent image, text, and file destinations, URL shortening, and watch folders. **Confirm before uploading** shows the file and destination. **Show upload result** opens the resulting link with copy and open actions.
 - **Google Cloud Storage** accepts an OAuth sign-in or a Storage access token. The bucket's permissions determine access to the returned object URL. **Immich** takes a server URL and an API key and can create public links when enabled.
+- **PrivateBin** encrypts text locally and can add a paste password, expiration, or burn-after-reading setting. Use an ASCII paste password with older PrivateBin versions. **MediaFire** requires an account, developer application ID, and API key.
+- **After Capture** settings can pin the screenshot, scan it for QR codes, reveal the saved file in Explorer, or copy its folder path. Custom workflows can stop uploads, shorten clipboard links, and open History, the Photo Editor, or Background Remover.
 
 ## Build and inspect the code
 
@@ -28,7 +31,11 @@ Use `cargo rustdoc --lib --locked -- -W missing_docs` to locate public API items
 
 ## Publish an installer
 
-The Rust publisher builds and stages the application, browser integration, and desktop and Start menu shortcuts in one Windows Installer package. It uses WiX, installs the package silently, verifies the replacement app is running, and commits and pushes the release.
+The Rust publisher builds and stages the application, browser integration, subject-removal runtime and model, and desktop and Start menu shortcuts in one Windows Installer package. It verifies SHA-256 checksums for downloaded assets, uses WiX, installs the package silently, verifies the replacement app is running, and commits and pushes the release.
+
+Use `msiexec /i "RustyShare-x64.msi" /qn /norestart` for unattended installation. Setup closes any running installed RustyShare or MCP process and opens RustyShare when installation succeeds. In interactive setup, you can give setup permission to close the processes, close them yourself and retry, or cancel.
+
+RustyShare draws its own branding and toolbar icons and generates its capture sounds. The app and editor use redistributable open fonts, and the installer includes their notices. Saved annotations that referenced a Windows font use a bundled font when reopened. Native operating-system controls use the platform's default style. [Asset sources and licenses](assets/README.md)
 
 ```powershell
 cargo run --manifest-path tools/publisher/Cargo.toml -- --bump patch

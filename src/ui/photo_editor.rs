@@ -1,6 +1,7 @@
 //! Layered photo editing, project persistence, and flattened PNG export.
 
-use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
+use super::photo_retouch::{PhotoTool, Selection, Stroke};
+use egui::{ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui};
 use image::{imageops, ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -50,6 +51,13 @@ pub(crate) struct PhotoEditor {
     selected: usize,
     preview: Option<TextureHandle>,
     status: String,
+    tool: PhotoTool,
+    selection: Option<Selection>,
+    drag_origin: Option<Pos2>,
+    clone_source: Option<Pos2>,
+    last_brush_point: Option<Pos2>,
+    brush_radius: f32,
+    undo_pixels: Option<RgbaImage>,
 }
 
 impl PhotoEditor {
@@ -82,6 +90,7 @@ impl PhotoEditor {
                                 mask: None,
                             });
                             self.selected = self.layers.len() - 1;
+                            self.reset_brush();
                             self.status.clear();
                             changed = true;
                         }
@@ -138,6 +147,7 @@ impl PhotoEditor {
             return;
         }
 
+        let previous_layer = self.selected;
         egui::ComboBox::from_id_salt("photo_layer")
             .selected_text(&self.layers[self.selected].controls.name)
             .show_ui(ui, |ui| {
@@ -145,6 +155,9 @@ impl PhotoEditor {
                     ui.selectable_value(&mut self.selected, index, &layer.controls.name);
                 }
             });
+        if self.selected != previous_layer {
+            self.reset_brush();
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.selected > 0, egui::Button::new("Move back"))
@@ -152,6 +165,7 @@ impl PhotoEditor {
             {
                 self.layers.swap(self.selected, self.selected - 1);
                 self.selected -= 1;
+                self.reset_brush();
                 changed = true;
             }
             if ui
@@ -163,17 +177,20 @@ impl PhotoEditor {
             {
                 self.layers.swap(self.selected, self.selected + 1);
                 self.selected += 1;
+                self.reset_brush();
                 changed = true;
             }
             if ui.button("Remove layer").clicked() {
                 self.layers.remove(self.selected);
                 self.selected = self.selected.min(self.layers.len().saturating_sub(1));
+                self.reset_brush();
                 changed = true;
             }
         });
         if let Some(layer) = self.layers.get_mut(self.selected) {
             changed |= layer.render_controls(ui, &mut self.status);
         }
+        changed |= self.render_retouch_controls(ui);
         if changed {
             self.update_preview(ui);
         }
@@ -182,8 +199,178 @@ impl PhotoEditor {
             let scale = (ui.available_width() / pixels.x)
                 .min(440.0 / pixels.y)
                 .min(1.0);
-            ui.image((texture.id(), pixels * scale));
+            let response = ui.add(
+                egui::Image::new((texture.id(), pixels * scale))
+                    .sense(egui::Sense::click_and_drag()),
+            );
+            if self.edit_preview(&response) {
+                self.update_preview(ui);
+                ui.ctx().request_repaint();
+            }
+            if let Some(selection) = self.selection {
+                let top_left = self.to_preview(response.rect, selection.bounds.min);
+                let bottom_right = self.to_preview(response.rect, selection.bounds.max);
+                let area = Rect::from_min_max(top_left, bottom_right);
+                let stroke = egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color);
+                if selection.ellipse {
+                    ui.painter().add(egui::Shape::ellipse_stroke(
+                        area.center(),
+                        area.size() * 0.5,
+                        stroke,
+                    ));
+                } else {
+                    ui.painter()
+                        .rect_stroke(area, 0.0, stroke, egui::StrokeKind::Inside);
+                }
+            }
+            if let Some(source) = self.clone_source.filter(|_| self.tool == PhotoTool::Clone) {
+                let marker = self.to_preview(response.rect, source);
+                ui.painter().circle_stroke(
+                    marker,
+                    5.0,
+                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                );
+            }
         }
+    }
+
+    fn render_retouch_controls(&mut self, ui: &mut Ui) -> bool {
+        if self.layers.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.tool, PhotoTool::Rectangle, "Rectangle selection");
+            ui.selectable_value(&mut self.tool, PhotoTool::Ellipse, "Ellipse selection");
+            ui.selectable_value(&mut self.tool, PhotoTool::Soften, "Soften brush");
+            ui.selectable_value(&mut self.tool, PhotoTool::Clone, "Clone stamp");
+            if ui
+                .add_enabled(
+                    self.selection.is_some(),
+                    egui::Button::new("Clear selection"),
+                )
+                .clicked()
+            {
+                self.selection = None;
+            }
+            if !self.tool.is_selection() {
+                if self.brush_radius == 0.0 {
+                    self.brush_radius = 18.0;
+                }
+                ui.add(egui::Slider::new(&mut self.brush_radius, 2.0..=72.0).text("Brush radius"));
+                if self.tool == PhotoTool::Clone {
+                    ui.label("Right-click the canvas to set the clone source.");
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.undo_pixels.is_some(),
+                    egui::Button::new("Undo brush stroke"),
+                )
+                .clicked()
+            {
+                if let Some(pixels) = self.undo_pixels.take() {
+                    self.layers[self.selected].image = pixels;
+                    self.last_brush_point = None;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    fn reset_brush(&mut self) {
+        self.drag_origin = None;
+        self.clone_source = None;
+        self.last_brush_point = None;
+        self.undo_pixels = None;
+    }
+
+    fn to_canvas(&self, rect: Rect, point: Pos2) -> Pos2 {
+        let point = rect.clamp(point);
+        egui::pos2(
+            (point.x - rect.left()) / rect.width() * self.size.0 as f32,
+            (point.y - rect.top()) / rect.height() * self.size.1 as f32,
+        )
+    }
+
+    fn to_preview(&self, rect: Rect, point: Pos2) -> Pos2 {
+        rect.min
+            + egui::vec2(
+                point.x / self.size.0 as f32 * rect.width(),
+                point.y / self.size.1 as f32 * rect.height(),
+            )
+    }
+
+    fn edit_preview(&mut self, response: &egui::Response) -> bool {
+        let Some(pointer) = response.interact_pointer_pos() else {
+            return false;
+        };
+        let position = self.to_canvas(response.rect, pointer);
+        let primary = egui::PointerButton::Primary;
+        if self.tool.is_selection() {
+            if response.drag_started_by(primary) {
+                let origin = response
+                    .ctx
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pointer);
+                self.drag_origin = Some(self.to_canvas(response.rect, origin));
+            }
+            if let Some(start) = self
+                .drag_origin
+                .filter(|_| response.dragged_by(primary) || response.drag_stopped_by(primary))
+            {
+                let bounds = Rect::from_two_pos(start, position);
+                self.selection = bounds.is_positive().then_some(Selection {
+                    bounds,
+                    ellipse: self.tool == PhotoTool::Ellipse,
+                });
+            }
+            return false;
+        }
+        if self.tool == PhotoTool::Clone && response.secondary_clicked() {
+            self.clone_source = Some(position);
+            return false;
+        }
+        let source = if self.tool == PhotoTool::Clone {
+            let Some(source) = self.clone_source else {
+                return false;
+            };
+            Some(source)
+        } else {
+            None
+        };
+        let fresh = response.drag_started_by(primary) || response.clicked();
+        if !(fresh || response.dragged_by(primary)) {
+            return false;
+        }
+        if fresh {
+            self.undo_pixels = Some(self.layers[self.selected].image.clone());
+            self.drag_origin = Some(position);
+            self.last_brush_point = None;
+        }
+        let (Some(original), Some(origin)) = (&self.undo_pixels, self.drag_origin) else {
+            return false;
+        };
+        let layer = &mut self.layers[self.selected];
+        let stroke = Stroke {
+            original,
+            layer_origin: egui::pos2(layer.controls.x as f32, layer.controls.y as f32),
+            selection: self.selection,
+            radius: self.brush_radius,
+            clone_offset: source.map(|source| source - origin),
+        };
+        let previous = self.last_brush_point.unwrap_or(position);
+        let steps =
+            ((position.distance(previous) / (self.brush_radius * 0.5)).ceil() as u32).clamp(1, 128);
+        for step in 1..=steps {
+            stroke.dab(
+                &mut layer.image,
+                previous.lerp(position, step as f32 / steps as f32),
+            );
+        }
+        self.last_brush_point = Some(position);
+        true
     }
 
     /// Renders visible layers in order, applying position, brightness, opacity, and mask.

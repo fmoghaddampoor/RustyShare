@@ -653,6 +653,14 @@ impl SettingsViewState {
                         "Show 'After Capture' quick action menu popup",
                     )
                     .changed();
+                    for (task, label) in [
+                        (&mut settings.after_capture.pin_to_screen, "Pin screenshot to the screen after capture"),
+                        (&mut settings.after_capture.scan_qr, "Scan screenshot for QR codes after capture"),
+                        (&mut settings.after_capture.reveal_in_explorer, "Reveal saved screenshot in Explorer"),
+                        (&mut settings.after_capture.copy_folder_path_to_clipboard, "Copy the saved screenshot folder path"),
+                    ] {
+                        changed |= styled_checkbox(ui, palette, task, label).changed();
+                    }
                     changed |= styled_checkbox(
                         ui,
                         palette,
@@ -1693,6 +1701,33 @@ impl SettingsViewState {
                                 "Paste expiration code",
                                 "Enter N (Never), 10M, 1H, 1D, 1W, 2W, or 1M.",
                             );
+                        }
+                        UploaderProvider::PrivateBin => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Server URL", &mut extra.privatebin_url,
+                                "PrivateBin installation", "Enter its HTTPS address.");
+                            changed |= text_row(ui, "HTTP username", &mut extra.privatebin_username,
+                                "Optional Basic authentication", "Leave blank for a public server.");
+                            changed |= secret_row(ui, "HTTP password", &mut extra.privatebin_http_password,
+                                "Server password", "Used only for HTTP Basic authentication.");
+                            changed |= secret_row(ui, "Paste password", &mut extra.privatebin_paste_password,
+                                "Optional paste password", "Recipients need this password along with the link.");
+                            changed |= text_row(ui, "Expiration", &mut extra.privatebin_expire,
+                                "PrivateBin expiration policy", "Use a server value such as 1hour, 1day or 1week. Blank uses 1week.");
+                            changed |= ui.checkbox(&mut extra.privatebin_burn, "Burn after reading").changed();
+                        }
+                        UploaderProvider::MediaFire => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Email", &mut extra.mediafire_email,
+                                "MediaFire account email", "Enter the email used to sign in.");
+                            changed |= secret_row(ui, "Password", &mut extra.mediafire_password,
+                                "MediaFire account password", "Used to request an upload session.");
+                            changed |= text_row(ui, "Application ID", &mut extra.mediafire_app_id,
+                                "MediaFire application ID", "Enter your MediaFire developer application ID.");
+                            changed |= secret_row(ui, "API key", &mut extra.mediafire_api_key,
+                                "MediaFire API key", "Enter the key for this application ID.");
+                            changed |= text_row(ui, "Path", &mut extra.mediafire_path,
+                                "MediaFire upload path", "Leave blank to use the default folder.");
                         }
                         UploaderProvider::DiscordWebhook => {
                             changed |= secret_row(

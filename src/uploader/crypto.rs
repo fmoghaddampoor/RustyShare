@@ -179,6 +179,25 @@ pub fn sign_s3_v4_put(
     payload: &[u8],
     amz_date: &str,
 ) -> (String, String, String) {
+    sign_s3_v4(
+        S3CanonicalRequest { method: "PUT", uri: canonical_uri, query: "", host, payload },
+        region, access_key, secret_key, amz_date,
+    )
+}
+
+/// The method, target and body exactly as sent over HTTP by the S3 client.
+pub(crate) struct S3CanonicalRequest<'a> {
+    pub method: &'a str,
+    pub uri: &'a str,
+    pub query: &'a str,
+    pub host: &'a str,
+    pub payload: &'a [u8],
+}
+
+pub(crate) fn sign_s3_v4(
+    request: S3CanonicalRequest<'_>, region: &str, access_key: &str, secret_key: &str, amz_date: &str,
+) -> (String, String, String) {
+    let S3CanonicalRequest { method, uri, query, host, payload } = request;
     let date_stamp = amz_date.get(..8).unwrap_or("19700101");
     let payload_hash = sha256_hex(payload);
     let canonical_headers = format!(
@@ -186,7 +205,7 @@ pub fn sign_s3_v4_put(
     );
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
-        "PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        "{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
     let scope = format!("{date_stamp}/{region}/s3/aws4_request");
     let string_to_sign = format!(

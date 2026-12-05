@@ -32,6 +32,28 @@ pub struct ExtraDestinations {
     pub immich_api_key: String,
     /// Request a public link for the uploaded asset.
     pub immich_public_link: bool,
+    /// Account email used for MediaFire session authentication.
+    pub mediafire_email: String,
+    /// MediaFire account password.
+    pub mediafire_password: String,
+    /// MediaFire application identifier.
+    pub mediafire_app_id: String,
+    /// API key paired with the MediaFire application identifier.
+    pub mediafire_api_key: String,
+    /// Destination path inside the MediaFire account.
+    pub mediafire_path: String,
+    /// HTTPS address of a PrivateBin installation.
+    pub privatebin_url: String,
+    /// Username for optional HTTP Basic authentication on the PrivateBin server.
+    pub privatebin_username: String,
+    /// Password for HTTP Basic authentication.
+    pub privatebin_http_password: String,
+    /// Optional additional password needed to decrypt the paste.
+    pub privatebin_paste_password: String,
+    /// Expiration setting supported by the PrivateBin server.
+    pub privatebin_expire: String,
+    /// Ask the server to delete the paste when it is read.
+    pub privatebin_burn: bool,
 }
 
 impl std::fmt::Debug for ExtraDestinations {

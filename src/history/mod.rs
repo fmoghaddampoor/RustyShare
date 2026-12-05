@@ -460,7 +460,7 @@ impl HistoryStore {
         let stats = self.compute_stats();
         let mut out = format!(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>RustyShare History Export</title>\
-            <style>body{{font-family:Segoe UI,sans-serif;background:#18191d;color:#ebedf3;padding:24px}}\
+            <style>body{{font-family:system-ui,sans-serif;background:#18191d;color:#ebedf3;padding:24px}}\
             table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #383c48;padding:6px 10px;text-align:left}}\
             th{{background:#23252c}}a{{color:#38bdf8}}</style></head><body>\
             <h2>RustyShare History ({} items · {} uploaded)</h2><table>\

@@ -20,12 +20,15 @@ pub mod media_viewer;
 /// Text recognition results and actions.
 pub mod ocr_dialog;
 mod photo_editor;
+mod photo_retouch;
 /// Floating always-on-top screenshot windows.
 pub mod pinned_window;
 /// On-screen bounds for an active recording.
 pub mod recording_border;
 /// Recording transport, timing, and audio controls.
 pub mod recording_hud;
+mod s3_browser;
+mod subject_mask;
 /// Application settings panels.
 pub mod settings_view;
 /// Dashboard navigation and quick actions.

@@ -39,7 +39,7 @@ fn new_annotation_variants_and_step_styles_render_pixels() {
             color: [255, 255, 255, 255],
             font_size: 20.0,
             background_color: Some([0, 0, 0, 180]),
-            font_family: FontFamilyChoice::Consolas,
+            font_family: FontFamilyChoice::RobotoMono,
             bold: true,
             italic: true,
             drop_shadow: true,

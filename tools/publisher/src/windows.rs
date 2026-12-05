@@ -16,11 +16,11 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+pub(crate) fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn os_string(buffer: &[u16]) -> OsString {
+pub(crate) fn os_string(buffer: &[u16]) -> OsString {
     let length = buffer
         .iter()
         .position(|&ch| ch == 0)
@@ -53,7 +53,7 @@ pub fn registry_path(key: &str, name: &str) -> Option<PathBuf> {
     (status == 0).then(|| PathBuf::from(os_string(&buffer)))
 }
 
-pub fn product_version(path: &Path) -> io::Result<super::Version> {
+pub fn product_version(path: &Path) -> io::Result<(u16, u16, u16)> {
     let path = wide(path);
     unsafe {
         let len = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
@@ -81,7 +81,7 @@ pub fn product_version(path: &Path) -> io::Result<super::Version> {
             ));
         }
         let info = std::ptr::read_unaligned(pointer.cast::<VS_FIXEDFILEINFO>());
-        Ok(super::Version(
+        Ok((
             (info.dwProductVersionMS >> 16) as u16,
             info.dwProductVersionMS as u16,
             (info.dwProductVersionLS >> 16) as u16,
@@ -100,7 +100,7 @@ pub fn installed_processes(paths: &[PathBuf]) -> io::Result<Vec<u32>> {
     process_ids(paths, false)
 }
 
-pub fn close_installed_processes(paths: &[PathBuf]) -> io::Result<()> {
+pub(crate) fn close_installed_processes(paths: &[PathBuf]) -> io::Result<()> {
     process_ids(paths, true).map(|_| ())
 }
 
@@ -129,19 +129,13 @@ fn process_ids(paths: &[PathBuf], close: bool) -> io::Result<Vec<u32>> {
             let process = unsafe { OpenProcess(rights, 0, entry.th32ProcessID) };
             if !process.is_null() {
                 let process = Handle(process);
-                if image_path(process.0).is_some_and(|path| {
-                    paths
-                        .iter()
-                        .any(|known| known.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-                }) {
+                if matches_path(&process, paths) {
                     if close {
-                        println!(
-                            "Closing installed {} process {}.",
-                            leaf.to_string_lossy(),
-                            entry.th32ProcessID
-                        );
                         if unsafe { TerminateProcess(process.0, 0) } == 0 {
-                            return Err(io::Error::last_os_error());
+                            let error = io::Error::last_os_error();
+                            if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
+                                return Err(error);
+                            }
                         }
                         if unsafe { WaitForSingleObject(process.0, 5000) } != WAIT_OBJECT_0 {
                             return Err(io::Error::new(
@@ -152,11 +146,29 @@ fn process_ids(paths: &[PathBuf], close: bool) -> io::Result<Vec<u32>> {
                     }
                     ids.push(entry.th32ProcessID);
                 }
+            } else if close {
+                let query = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID)
+                };
+                if !query.is_null() && matches_path(&Handle(query), paths) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Could not stop the running RustyShare process",
+                    ));
+                }
             }
         }
         found = unsafe { Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(ids)
+}
+
+fn matches_path(process: &Handle, paths: &[PathBuf]) -> bool {
+    image_path(process.0).is_some_and(|path| {
+        paths
+            .iter()
+            .any(|known| known.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+    })
 }
 
 pub fn notify_shortcuts(exe: &Path) {

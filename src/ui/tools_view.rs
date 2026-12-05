@@ -133,6 +133,8 @@ pub struct ToolsViewState {
     code_preview_img: Option<RgbaImage>,
     ftp_entries: Vec<FtpRemoteEntry>,
     ftp_status: String,
+    browse_s3: bool,
+    s3_browser: super::s3_browser::S3Browser,
     net_adapters: Vec<String>,
     selected_adapter: String,
     dns_status: String,
@@ -207,6 +209,8 @@ impl ToolsViewState {
             code_preview_img: None,
             ftp_entries: Vec::new(),
             ftp_status: String::new(),
+            browse_s3: false,
+            s3_browser: Default::default(),
             net_adapters: Vec::new(),
             selected_adapter: String::new(),
             dns_status: String::new(),
@@ -401,9 +405,9 @@ impl ToolsViewState {
                 palette,
                 &mut self.active_tab,
                 ToolsTab::FtpClient,
-                "FTP/SFTP Client",
+                "Remote Storage",
                 "Browse, Download & Delete Remote Files",
-                "Inspect your configured FTP/FTPS/SFTP upload directory via curl.",
+                "Browse FTP, FTPS, SFTP, and S3-compatible storage.",
             );
             tab_btn(
                 ui,
@@ -2088,6 +2092,14 @@ impl ToolsViewState {
         palette: &AppPalette,
         settings: &AppSettings,
     ) -> Option<ToolsViewEvent> {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.browse_s3, false, "FTP / SFTP");
+            ui.selectable_value(&mut self.browse_s3, true, "S3 / R2");
+        });
+        if self.browse_s3 {
+            self.s3_browser.render(ui, &settings.uploader);
+            return None;
+        }
         let mut event = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Remote FTP / FTPS / SFTP Browser").strong().color(palette.text_primary));

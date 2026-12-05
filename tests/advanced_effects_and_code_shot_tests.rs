@@ -1,8 +1,6 @@
 use image::{Rgba, RgbaImage};
 use rustyshare::config::{CustomThemeColors, ThemeMode};
-use rustyshare::editor::{
-    enumerate_windows_fonts, Annotation, EditorDocument, FontFamilyChoice,
-};
+use rustyshare::editor::{Annotation, EditorDocument, FontFamilyChoice};
 use rustyshare::tools::{
     apply_effect_layer, render_code_snippet_image, ImageEffectLayer, WatermarkCorner,
 };
@@ -115,8 +113,17 @@ fn code_shot_custom_theme_fonts_and_undo_history() {
     assert_eq!(custom_pal.accent.to_array(), [220, 38, 38, 255]);
     assert_eq!(custom_pal.window_bg.to_array(), [12, 14, 18, 255]);
 
-    let fonts = enumerate_windows_fonts();
-    assert!(!fonts.is_empty(), "Windows Fonts directory should expose at least one font");
+    for (legacy, fallback) in [
+        ("segoe_ui", FontFamilyChoice::Inter),
+        ("arial", FontFamilyChoice::Inter),
+        ("consolas", FontFamilyChoice::RobotoMono),
+        ("georgia", FontFamilyChoice::SourceSerif4),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<FontFamilyChoice>(serde_json::json!(legacy)).unwrap(),
+            fallback
+        );
+    }
 
     let base = RgbaImage::from_pixel(320, 200, Rgba([20, 25, 35, 255]));
     let mut doc = EditorDocument::new(base);
@@ -131,7 +138,7 @@ fn code_shot_custom_theme_fonts_and_undo_history() {
         bold: false,
         italic: false,
         drop_shadow: true,
-        custom_font_name: fonts.first().map(|(n, _)| n.clone()),
+        custom_font_name: Some("Legacy Windows font".into()),
     });
     assert_eq!(doc.undo_history_summary().len(), 1);
     assert_eq!(doc.redo_count(), 0);

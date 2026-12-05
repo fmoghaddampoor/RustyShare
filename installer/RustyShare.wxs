@@ -19,13 +19,22 @@
                       Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{3CC56F62-8A49-4963-80B3-CF95F68F5B05}_is1"
                       Name="UninstallString" Type="raw" Win64="yes" />
     </Property>
+    <Property Id="LEGACYINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="ReadLegacyInstallFolder" Root="HKCU"
+                      Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\{3CC56F62-8A49-4963-80B3-CF95F68F5B05}_is1"
+                      Name="InstallLocation" Type="raw" Win64="yes" />
+    </Property>
     <SetProperty Id="WixQuietExecCmdLine" Value="[LEGACYUNINSTALL] /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
                  Before="RemoveLegacyInstall" Sequence="execute">LEGACYUNINSTALL AND NOT Installed</SetProperty>
     <CustomAction Id="RemoveLegacyInstall" BinaryKey="WixCA" DllEntry="WixQuietExec" Return="check" />
+    <Binary Id="RustyShareInstallerAction" SourceFile="$(var.InstallerActionDll)" />
+    <CustomAction Id="PrepareRustyShareInstall" BinaryKey="RustyShareInstallerAction"
+                  DllEntry="PrepareRustyShareInstall" Execute="immediate" Return="check" />
     <CustomAction Id="LaunchRustyShare" FileKey="RustyShareExe" ExeCommand="" Return="asyncNoWait" />
     <InstallExecuteSequence>
+      <Custom Action="PrepareRustyShareInstall" Before="InstallValidate">NOT REMOVE AND (NOT Installed OR REINSTALL)</Custom>
       <Custom Action="RemoveLegacyInstall" Before="InstallInitialize">LEGACYUNINSTALL AND NOT Installed</Custom>
-      <Custom Action="LaunchRustyShare" After="InstallFinalize">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="LaunchRustyShare" After="InstallFinalize">NOT REMOVE AND (NOT Installed OR REINSTALL)</Custom>
     </InstallExecuteSequence>
     <UIRef Id="RustyShareInstallerUI" />
 
@@ -36,6 +45,7 @@
             <Component Id="RustyShareProgram" Guid="B4DCE66E-90E0-4B8A-9A9A-0D34B486F5CB" Win64="yes">
               <File Id="RustyShareExe" Name="rustyshare.exe" Source="$(var.AppExecutable)" />
               <File Id="RustyShareMcp" Name="rustyshare-mcp.exe" Source="$(var.McpExecutable)" />
+              <File Id="AssetNotices" Name="ThirdPartyAssetNotices.txt" Source="$(var.AssetNotices)" />
               <Shortcut Id="StartShortcut" Directory="StartMenuRustyShare" Name="RustyShare"
                         Target="[#RustyShareExe]" WorkingDirectory="INSTALLFOLDER" Icon="RustyShare.ico" />
               <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="RustyShare"
@@ -57,6 +67,21 @@
               </Component>
             </Directory>
             <?endif?>
+            <?if $(var.IncludeSubject) = yes ?>
+            <Directory Id="SubjectFolder" Name="subject">
+              <Component Id="SubjectRemoval" Guid="E846B6A4-1D4F-4AFC-BD22-780D52C26676" Win64="yes">
+                <File Id="OnnxRuntime" Source="$(var.SubjectDir)\onnxruntime.dll" />
+                <File Id="OnnxProviders" Source="$(var.SubjectDir)\onnxruntime_providers_shared.dll" />
+                <File Id="SubjectModel" Source="$(var.SubjectDir)\u2netp.onnx" />
+                <File Id="ModelLicense" Source="$(var.SubjectDir)\U2NETP-LICENSE.txt" />
+                <File Id="OnnxLicense" Source="$(var.SubjectDir)\ONNX-Runtime-LICENSE.txt" />
+                <File Id="OnnxNotices" Source="$(var.SubjectDir)\ONNX-Runtime-ThirdPartyNotices.txt" />
+                <RemoveFolder Id="RemoveSubjectFolder" On="uninstall" />
+                <RegistryValue Root="HKCU" Key="Software\RustyShare\Installer" Name="SubjectRemoval"
+                               Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <?endif?>
           </Directory>
         </Directory>
       </Directory>
@@ -70,6 +95,9 @@
       <?if $(var.IncludeBrowser) = yes ?>
       <ComponentRef Id="BrowserExtension" />
       <?endif?>
+      <?if $(var.IncludeSubject) = yes ?>
+      <ComponentRef Id="SubjectRemoval" />
+      <?endif?>
     </Feature>
   </Product>
   <Fragment>
@@ -80,9 +108,9 @@
     <CustomAction Id="ShowStartShortcut" Property="RUSTYSHARE_EXPLORER"
                   ExeCommand="/select,&quot;[StartMenuRustyShare]RustyShare.lnk&quot;" Return="asyncNoWait" />
     <UI Id="RustyShareInstallerUI">
-      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
-      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
-      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Normal" FaceName="MS Shell Dlg" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="MS Shell Dlg" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="MS Shell Dlg" Size="9" Bold="yes" />
       <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
       <DialogRef Id="WelcomeDlg" />
       <DialogRef Id="ProgressDlg" />

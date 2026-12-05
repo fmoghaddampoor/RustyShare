@@ -1,116 +1,14 @@
+use super::fonts::annotation_font;
 use crate::capture::save_image_to_file;
 use crate::config::ImageFormatSetting;
 use crate::editor::model::{Annotation, FontFamilyChoice, StickerKind};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{imageops, Rgba, RgbaImage};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::OnceLock;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
-
-static SYSTEM_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-static WINDOWS_FONTS: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
-static CUSTOM_FONT_CACHE: OnceLock<Mutex<HashMap<String, FontArc>>> = OnceLock::new();
-
-/// Enumerates installed `.ttf` / `.otf` fonts under `C:\Windows\Fonts` sorted by display stem.
-pub fn enumerate_windows_fonts() -> &'static [(String, PathBuf)] {
-    WINDOWS_FONTS
-        .get_or_init(|| {
-            let mut list: Vec<(String, PathBuf)> = Vec::new();
-            let fonts_dir = Path::new(r"C:\Windows\Fonts");
-            if let Ok(rd) = std::fs::read_dir(fonts_dir) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    let ext = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    if ext == "ttf" || ext == "otf" {
-                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                            let label = stem.replace('_', " ");
-                            if !label.is_empty() {
-                                list.push((label, p));
-                            }
-                        }
-                    }
-                }
-            }
-            list.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-            list.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-            list
-        })
-        .as_slice()
-}
-
-fn load_named_windows_font(name: &str) -> Option<FontArc> {
-    let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(found) = guard.get(name) {
-            return Some(found.clone());
-        }
-    }
-    let path = enumerate_windows_fonts()
-        .iter()
-        .find(|(label, _)| label.eq_ignore_ascii_case(name))
-        .map(|(_, p)| p.clone())?;
-    let bytes = std::fs::read(&path).ok()?;
-    let font = FontArc::try_from_vec(bytes).ok()?;
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(name.to_string(), font.clone());
-    }
-    Some(font)
-}
-
-fn load_system_font() -> Option<&'static FontArc> {
-    SYSTEM_FONT
-        .get_or_init(|| {
-            let candidates = [
-                r"C:\Windows\Fonts\segoeuib.ttf",
-                r"C:\Windows\Fonts\segoeui.ttf",
-                r"C:\Windows\Fonts\arialbd.ttf",
-                r"C:\Windows\Fonts\arial.ttf",
-            ];
-            for path in candidates {
-                if let Ok(bytes) = std::fs::read(path) {
-                    if let Ok(font) = FontArc::try_from_vec(bytes) {
-                        return Some(font);
-                    }
-                }
-            }
-            None
-        })
-        .as_ref()
-}
-
-fn load_styled_font(family: FontFamilyChoice, bold: bool, italic: bool) -> Option<FontArc> {
-    let candidates: &[&str] = match (family, bold, italic) {
-        (FontFamilyChoice::SegoeUi, true, true) => &[r"C:\Windows\Fonts\segoeuiz.ttf", r"C:\Windows\Fonts\segoeuib.ttf"],
-        (FontFamilyChoice::SegoeUi, true, false) => &[r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\segoeui.ttf"],
-        (FontFamilyChoice::SegoeUi, false, true) => &[r"C:\Windows\Fonts\segoeuii.ttf", r"C:\Windows\Fonts\segoeui.ttf"],
-        (FontFamilyChoice::SegoeUi, false, false) => &[r"C:\Windows\Fonts\segoeui.ttf"],
-        (FontFamilyChoice::Arial, true, true) => &[r"C:\Windows\Fonts\arialbi.ttf", r"C:\Windows\Fonts\arialbd.ttf"],
-        (FontFamilyChoice::Arial, true, false) => &[r"C:\Windows\Fonts\arialbd.ttf", r"C:\Windows\Fonts\arial.ttf"],
-        (FontFamilyChoice::Arial, false, true) => &[r"C:\Windows\Fonts\ariali.ttf", r"C:\Windows\Fonts\arial.ttf"],
-        (FontFamilyChoice::Arial, false, false) => &[r"C:\Windows\Fonts\arial.ttf"],
-        (FontFamilyChoice::Consolas, true, _) => &[r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf"],
-        (FontFamilyChoice::Consolas, false, true) => &[r"C:\Windows\Fonts\consolai.ttf", r"C:\Windows\Fonts\consola.ttf"],
-        (FontFamilyChoice::Consolas, false, false) => &[r"C:\Windows\Fonts\consola.ttf"],
-        (FontFamilyChoice::Georgia, true, _) => &[r"C:\Windows\Fonts\georgiab.ttf", r"C:\Windows\Fonts\georgia.ttf"],
-        (FontFamilyChoice::Georgia, false, true) => &[r"C:\Windows\Fonts\georgiai.ttf", r"C:\Windows\Fonts\georgia.ttf"],
-        (FontFamilyChoice::Georgia, false, false) => &[r"C:\Windows\Fonts\georgia.ttf"],
-    };
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = FontArc::try_from_vec(bytes) {
-                return Some(font);
-            }
-        }
-    }
-    load_system_font().cloned()
-}
 
 /// Renders all annotations onto a clone of `base_image` and returns the flattened RGBA image.
 pub fn rasterize_annotations(base_image: &RgbaImage, annotations: &[Annotation]) -> RgbaImage {
@@ -491,7 +389,7 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
     }
 
     let mut deferred_text: Option<(f32, f32, String, [u8; 4], f32, bool)> = None;
-    let mut deferred_styled: Option<(f32, f32, String, [u8; 4], f32, FontFamilyChoice, bool, bool, bool, Option<String>)> = None;
+    let mut deferred_styled: Option<(f32, f32, String, [u8; 4], f32, FontFamilyChoice, bool, bool, bool)> = None;
 
     match annotation {
         Annotation::Rectangle {
@@ -713,7 +611,7 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
             bold,
             italic,
             drop_shadow,
-            custom_font_name,
+            ..
         } => {
             if let Some(bg) = background_color {
                 let est_w = (text.chars().count().max(1) as f32) * font_size * 0.6 + 12.0;
@@ -733,7 +631,6 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
                 *bold,
                 *italic,
                 *drop_shadow,
-                custom_font_name.clone(),
             ));
         }
         Annotation::SpeechBalloon {
@@ -849,17 +746,13 @@ fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
     if let Some((tx, ty, text, color, font_size, centered)) = deferred_text {
         draw_text_onto_rgba(img, tx, ty, &text, color, font_size, centered);
     }
-    if let Some((tx, ty, text, color, font_size, family, bold, italic, drop_shadow, custom_font)) = deferred_styled {
-        let chosen = custom_font
-            .as_deref()
-            .and_then(load_named_windows_font)
-            .or_else(|| load_styled_font(family, bold, italic));
-        if let Some(font) = chosen {
+    if let Some((tx, ty, text, color, font_size, family, bold, italic, drop_shadow)) = deferred_styled {
+        if let Some(font) = annotation_font(family, bold, italic) {
             if drop_shadow {
                 let sa = ((color[3] as f32) * 0.55).round() as u8;
-                draw_text_using_arc(img, &font, tx + 1.5, ty + 1.5, &text, [0, 0, 0, sa], font_size, false);
+                draw_text_using_arc(img, font, tx + 1.5, ty + 1.5, &text, [0, 0, 0, sa], font_size, false);
             }
-            draw_text_using_arc(img, &font, tx, ty, &text, color, font_size, false);
+            draw_text_using_arc(img, font, tx, ty, &text, color, font_size, false);
         } else {
             draw_text_onto_rgba(img, tx, ty, &text, color, font_size, false);
         }
@@ -979,11 +872,11 @@ fn draw_text_with_font(
     bold: bool,
     italic: bool,
 ) {
-    let Some(font) = load_styled_font(family, bold, italic) else {
+    let Some(font) = annotation_font(family, bold, italic) else {
         draw_fallback_blocks(img, x, y, text, color, font_size);
         return;
     };
-    draw_text_using_arc(img, &font, x, y, text, color, font_size, centered);
+    draw_text_using_arc(img, font, x, y, text, color, font_size, centered);
 }
 
 fn stroke_polyline(pixmap: &mut Pixmap, points: &[[f32; 2]], color: [u8; 4], stroke_width: f32) {
@@ -1019,7 +912,7 @@ pub fn draw_text_onto_rgba(
     font_size: f32,
     centered: bool,
 ) {
-    let Some(font) = load_system_font() else {
+    let Some(font) = annotation_font(FontFamilyChoice::default(), true, false) else {
         draw_fallback_blocks(img, x, y, text, color, font_size);
         return;
     };
@@ -1028,11 +921,15 @@ pub fn draw_text_onto_rgba(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_emoji_stamp(symbol: &str) -> Option<RgbaImage> {
-    let windows = std::env::var_os("WINDIR")?;
-    let file = std::path::PathBuf::from(windows).join("Fonts").join("seguiemj.ttf");
-    let font = FontArc::try_from_vec(std::fs::read(file).ok()?).ok()?;
+    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+    let font = FONT.get_or_init(|| {
+        FontArc::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).ok()
+    }).as_ref()?;
+    if !symbol.chars().any(|character| font.glyph_id(character).0 != 0) {
+        return None;
+    }
     let mut image = RgbaImage::new(112, 112);
-    draw_text_using_arc(&mut image, &font, 56.0, 7.0, symbol, [255, 182, 53, 255], 96.0, true);
+    draw_text_using_arc(&mut image, font, 56.0, 7.0, symbol, [255, 182, 53, 255], 96.0, true);
     image.pixels().any(|pixel| pixel[3] > 0).then_some(image)
 }
 

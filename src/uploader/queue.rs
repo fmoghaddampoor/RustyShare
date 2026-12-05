@@ -179,6 +179,19 @@ impl UploadQueueManager {
         false
     }
 
+    /// Signals cancellation for every queued or uploading item and returns the number signalled.
+    pub fn cancel_all(&mut self) -> usize {
+        let mut count = 0;
+        for entry in &mut self.entries {
+            if matches!(entry.status, UploadTaskStatus::Uploading | UploadTaskStatus::Queued) {
+                entry.cancel_flag.store(true, Ordering::Relaxed);
+                entry.status = UploadTaskStatus::Cancelling;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Returns `(history_entry_id, file_path, copy_url)` so a Failed/Cancelled item can be retried.
     pub fn retry_payload(&self, queue_id: &str) -> Option<(String, PathBuf, bool)> {
         self.entries
