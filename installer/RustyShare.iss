@@ -34,18 +34,33 @@ Name: "{app}"; BeforeInstall: UninstallPrevious
 [Files]
 Source: "{#ReleaseDir}\rustyshare.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\rustyshare-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "RustyShare.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"; IconFilename: "{app}\RustyShare.ico"
-Name: "{userdesktop}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"; IconFilename: "{app}\RustyShare.ico"
+Name: "{group}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\rustyshare.exe"; Description: "Launch RustyShare"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustyshare.exe"; Description: "Launch RustyShare (right-click its taskbar icon to pin)"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: "/select,""{group}\RustyShare.lnk"""; Description: "Show shortcut so you can pin it to Start"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
 const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#RustyShareAppId}}_is1';
+  SHCNE_UPDATEITEM = $00002000;
+  SHCNF_PATHW = $0005;
+
+procedure SHChangeNotify(EventId: Integer; Flags: Cardinal; Item1: String; Item2: Integer);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, ExpandConstant('{app}\rustyshare.exe'), 0);
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, ExpandConstant('{group}\RustyShare.lnk'), 0);
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, ExpandConstant('{userdesktop}\RustyShare.lnk'), 0);
+  end;
+end;
 
 procedure RegisterExtraCloseApplicationsResources;
 var
