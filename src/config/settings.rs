@@ -599,6 +599,10 @@ fn default_scroll_delay() -> u64 {
     280
 }
 
+fn default_scroll_start_delay_ms() -> u64 { 300 }
+
+fn default_scroll_preview() -> bool { true }
+
 /// Complete persisted settings for RustyShare.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -645,6 +649,18 @@ pub struct AppSettings {
     pub scroll_right_trim_px: u32,
     #[serde(default)]
     pub scroll_overlap_px: u32,
+    #[serde(default = "default_scroll_start_delay_ms")]
+    pub scroll_start_delay_ms: u64,
+    #[serde(default)]
+    pub scroll_to_start: bool,
+    #[serde(default)]
+    pub scroll_auto_ignore_bottom: bool,
+    #[serde(default = "default_scroll_preview")]
+    pub scroll_preview: bool,
+    #[serde(default)]
+    pub ocr_service_url: String,
+    #[serde(default)]
+    pub browser_extension_id: String,
     #[serde(default = "default_true")]
     pub show_capture_toast: bool,
     #[serde(default)]
@@ -729,6 +745,12 @@ impl Default for AppSettings {
             scroll_bottom_trim_px: 0,
             scroll_right_trim_px: 0,
             scroll_overlap_px: 0,
+            scroll_start_delay_ms: default_scroll_start_delay_ms(),
+            scroll_to_start: false,
+            scroll_auto_ignore_bottom: false,
+            scroll_preview: default_scroll_preview(),
+            ocr_service_url: String::new(),
+            browser_extension_id: String::new(),
             show_capture_toast: true,
             show_main_window_after_capture: false,
             play_capture_sound: true,

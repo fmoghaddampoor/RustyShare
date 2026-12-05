@@ -3,6 +3,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UploadPreferences {
+    pub provider: Option<super::UploaderProvider>,
+    pub after_upload: crate::config::AfterUploadTasks,
+    pub move_to_folder: Option<PathBuf>,
+    pub delete_after_upload: bool,
+}
+
 /// Lifecycle state of an upload task in `UploadQueueManager`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadTaskStatus {
@@ -34,6 +42,7 @@ impl UploadTaskStatus {
 /// Tracked upload job displayed in the ShareX-style Upload Queue view.
 #[derive(Debug, Clone)]
 pub struct UploadTaskEntry {
+    pub(crate) preferences: UploadPreferences,
     pub id: String,
     pub history_entry_id: String,
     pub file_path: PathBuf,
@@ -104,6 +113,7 @@ impl UploadQueueManager {
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let entry = UploadTaskEntry {
+            preferences: UploadPreferences::default(),
             id: id.clone(),
             history_entry_id,
             file_path,
@@ -118,6 +128,16 @@ impl UploadQueueManager {
         };
         self.entries.insert(0, entry);
         (id, bytes_sent, cancel_flag)
+    }
+
+    pub(crate) fn set_preferences(&mut self, queue_id: &str, preferences: UploadPreferences) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == queue_id) {
+            entry.preferences = preferences;
+        }
+    }
+
+    pub(crate) fn preferences(&self, queue_id: &str) -> Option<UploadPreferences> {
+        self.entries.iter().find(|entry| entry.id == queue_id).map(|entry| entry.preferences.clone())
     }
 
     /// Marks queue entry `queue_id` completed.

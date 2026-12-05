@@ -34,13 +34,15 @@ Name: "{app}"; BeforeInstall: UninstallPrevious
 [Files]
 Source: "{#ReleaseDir}\rustyshare.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\rustyshare-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\browser\manifest.json"; DestDir: "{app}\browser"; Flags: ignoreversion
+Source: "..\browser\background.js"; DestDir: "{app}\browser"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\RustyShare"; Filename: "{app}\rustyshare.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\rustyshare.exe"; Description: "Launch RustyShare (right-click its taskbar icon to pin)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustyshare.exe"; Flags: nowait; StatusMsg: "Starting RustyShare…"
 Filename: "{win}\explorer.exe"; Parameters: "/select,""{group}\RustyShare.lnk"""; Description: "Show shortcut so you can pin it to Start"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]

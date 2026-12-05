@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod http_client;
 pub mod oauth;
+pub mod extra_destinations;
 pub mod providers;
 pub mod queue;
 pub mod sxcu;

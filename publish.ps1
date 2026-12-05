@@ -259,7 +259,9 @@ Write-Host "Installing RustyShare v$version for the current user..." -Foreground
 $setupLog = Join-Path ([System.IO.Path]::GetTempPath()) "RustyShare-Setup-$([guid]::NewGuid()).log"
 $setupProcess = Start-Process -FilePath $latestInstaller `
     -ArgumentList '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', "/LOG=`"$setupLog`"" `
-    -WindowStyle Hidden -Wait -PassThru
+    -WindowStyle Hidden -PassThru
+# Wait for setup's exit code while allowing the installed GUI to keep running.
+$setupProcess.WaitForExit()
 if ($setupProcess.ExitCode -in 8, 3010) {
     throw "RustyShare v$version was published. Windows must restart to finish the installation. Setup log: $setupLog"
 }

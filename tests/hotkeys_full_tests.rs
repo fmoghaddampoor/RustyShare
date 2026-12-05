@@ -195,6 +195,9 @@ fn ctrl_one_and_modifier_combinations_display_and_convert_cleanly() {
             filename_template: Some("Region_%H-%M".to_string()),
             apply_image_effect: Some(true),
             external_cli_command: Some("echo {path}".to_string()),
+            capture_cursor: Some(true),
+            upload_provider: Some(rustyshare::uploader::UploaderProvider::Nextcloud),
+            ..HotkeyTaskOverride::default()
         }),
     };
 

@@ -59,6 +59,7 @@ use crate::uploader::{
 };
 use crate::uploader::http_client::{track_upload, UploadTransfer};
 use crate::uploader::oauth::OAuthSession;
+use crate::uploader::queue::UploadPreferences;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, RichText, ViewportCommand, WindowLevel};
 use image::RgbaImage;
@@ -73,8 +74,7 @@ enum BackgroundJobResult {
         queue_id: String,
         entry_id: String,
         copy_url: bool,
-        move_to_folder: Option<PathBuf>,
-        delete_after_upload: bool,
+        preferences: UploadPreferences,
         outcome: Result<UploadOutcome, String>,
     },
     UrlDownloaded {
@@ -92,6 +92,7 @@ enum BackgroundJobResult {
     },
     UpdateChecked(Result<UpdateCheckInfo, String>),
     UpdateDownloaded(Result<PathBuf, String>),
+    FfmpegInstalled(Result<PathBuf, String>),
     TrimmedMp4(Result<PostProcessResult, String>),
     ExportedGif(Result<PostProcessResult, String>),
     RemoteDeleted(Result<String, String>),
@@ -145,12 +146,14 @@ pub struct RustyShareApp {
     pinned_snips: PinnedSnipManager,
     capture_toast: CaptureToastManager,
     scrolling_rx: Option<Receiver<ScrollingCaptureUpdate>>,
+    scrolling_preview: Option<(RgbaImage, egui::TextureHandle)>,
     auto_capture_region: Option<CaptureRect>,
     auto_capture_next_at: Option<Instant>,
     auto_capture_count: u32,
     show_about_dialog: bool,
     available_update: Option<UpdateCheckInfo>,
     update_downloading: bool,
+    ffmpeg_installing: bool,
     downloaded_update: Option<PathBuf>,
     tray: Option<TrayController>,
     hotkey_mgr: Option<HotkeyManager>,
@@ -335,12 +338,14 @@ impl RustyShareApp {
             pinned_snips: PinnedSnipManager::new(),
             capture_toast: CaptureToastManager::new(),
             scrolling_rx: None,
+            scrolling_preview: None,
             auto_capture_region: None,
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
             available_update: None,
             update_downloading: false,
+            ffmpeg_installing: false,
             downloaded_update: None,
             tray,
             hotkey_mgr,
@@ -492,12 +497,14 @@ impl RustyShareApp {
             pinned_snips: PinnedSnipManager::new(),
             capture_toast: CaptureToastManager::new(),
             scrolling_rx: None,
+            scrolling_preview: None,
             auto_capture_region: None,
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
             available_update: None,
             update_downloading: false,
+            ffmpeg_installing: false,
             downloaded_update: None,
             tray: None,
             hotkey_mgr: None,
@@ -638,25 +645,16 @@ impl RustyShareApp {
                 }
             }
             if let Some(img) = completed_img {
-                match self.save_snapshot_image(
-                    &img,
-                    self.settings.after_capture.copy_image_to_clipboard,
-                    self.settings.after_capture.save_image_to_file,
-                ) {
-                    Ok(entry) => {
-                        self.set_status(format!("Saved scrolling capture {}", entry.file_name));
-                        self.finish_snapshot_capture(
-                            ctx,
-                            entry,
-                            img,
-                            self.settings.after_capture.open_in_editor,
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_status(format!("Scrolling save failed: {err}"));
-                        self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
-                    }
+                if self.settings.scroll_preview {
+                    let thumb = image::imageops::thumbnail(&img, 1600, 4096);
+                    let preview = egui::ColorImage::from_rgba_unmultiplied(
+                        [thumb.width() as usize, thumb.height() as usize], thumb.as_raw(),
+                    );
+                    let texture = ctx.load_texture("scroll-preview", preview, egui::TextureOptions::LINEAR);
+                    self.scrolling_preview = Some((img, texture));
+                    self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+                } else {
+                    self.save_scrolling_capture(ctx, img);
                 }
             } else if let Some(err) = failed_msg {
                 self.set_status(format!("Scrolling capture failed: {err}"));
@@ -677,8 +675,7 @@ impl RustyShareApp {
                     queue_id,
                     entry_id,
                     copy_url,
-                    move_to_folder,
-                    delete_after_upload,
+                    preferences,
                     outcome,
                 } => match outcome {
                     Ok(res) => {
@@ -712,13 +709,13 @@ impl RustyShareApp {
                             let formatted = format_uploaded_url(
                                 &res.final_url,
                                 &file_name,
-                                self.settings.after_upload.copy_url_format,
+                                preferences.after_upload.copy_url_format,
                             );
                             let _ = copy_text_to_clipboard(&formatted);
                             self.set_status(format!(
                                 "Uploaded via {} (copied {}): {}",
                                 res.provider_name,
-                                self.settings.after_upload.copy_url_format.label(),
+                                preferences.after_upload.copy_url_format.label(),
                                 res.final_url
                             ));
                         } else {
@@ -727,14 +724,14 @@ impl RustyShareApp {
                                 res.provider_name, res.final_url
                             ));
                         }
-                        if self.settings.after_upload.open_url_in_browser {
+                        if preferences.after_upload.open_url_in_browser {
                             win32_window::open_url_in_browser(&res.final_url);
                         }
-                        if self.settings.after_upload.show_qr_after_upload {
+                        if preferences.after_upload.show_qr_after_upload {
                             self.tools_view.show_qr_for_text(&res.final_url);
                             self.show_dashboard(ctx, DashboardPage::Tools);
                         }
-                        if let Some(dest_dir) = move_to_folder {
+                        if let Some(dest_dir) = preferences.move_to_folder {
                             if let Some(ref src_p) = local_path {
                                 if src_p.exists() && std::fs::create_dir_all(&dest_dir).is_ok() {
                                     let target = dest_dir.join(&file_name);
@@ -745,8 +742,8 @@ impl RustyShareApp {
                                     }
                                 }
                             }
-                        } else if self.settings.after_upload.delete_local_after_upload
-                            || delete_after_upload
+                        } else if preferences.after_upload.delete_local_after_upload
+                            || preferences.delete_after_upload
                         {
                             if let Some(p) = local_path {
                                 if p.exists() {
@@ -817,6 +814,19 @@ impl RustyShareApp {
                     }
                     Err(err) => self.set_status(format!("Update check failed: {err}")),
                 },
+                BackgroundJobResult::FfmpegInstalled(result) => {
+                    self.ffmpeg_installing = false;
+                    match result {
+                        Ok(path) => {
+                            self.settings.video.ffmpeg_custom_path = path.to_string_lossy().into_owned();
+                            match self.settings.save() {
+                                Ok(()) => self.set_status("FFmpeg installed and configured"),
+                                Err(err) => self.set_status(format!("FFmpeg installed but settings could not be saved: {err}")),
+                            }
+                        }
+                        Err(err) => self.set_status(format!("FFmpeg setup failed: {err}")),
+                    }
+                }
                 BackgroundJobResult::UpdateDownloaded(result) => {
                     self.update_downloading = false;
                     match result {
@@ -1271,6 +1281,17 @@ impl RustyShareApp {
                 },
                 Err(message) => IpcResponse::Error { message },
             },
+            IpcRequest::UploadFromBrowser { url } => {
+                if self.settings.browser_extension_id.is_empty() || !crate::browser::is_web_url(&url) {
+                    return IpcResponse::Error { message: "Browser uploads are not configured or the URL is invalid".into() };
+                }
+                self.spawn_upload_url_download(url);
+                IpcResponse::Ok {
+                    message: "Download queued in RustyShare".into(), entry: None,
+                    is_recording: self.recorder.is_recording(), recording_mode: self.recorder.state().map(|state| state.mode),
+                    output_path: None, elapsed_secs: None,
+                }
+            }
             IpcRequest::ReloadFromDisk => {
                 let reloaded = AppSettings::load();
                 let theme_changed = reloaded.theme != self.settings.theme;
@@ -1392,7 +1413,7 @@ impl RustyShareApp {
         let cursor_pos = get_cursor_screen_pos();
         match capture_virtual_screen().and_then(|f| f.into_rgba_image()) {
             Ok(mut img) => {
-                if self.settings.capture_cursor_in_screenshots
+                if self.should_capture_cursor()
                     && matches!(
                         purpose,
                         CaptureOverlayPurpose::SnapshotAnnotate
@@ -1612,6 +1633,10 @@ impl RustyShareApp {
     }
 
     fn begin_scrolling_capture(&mut self, ctx: &egui::Context, rect: CaptureRect) {
+        if self.scrolling_rx.is_some() || self.scrolling_preview.is_some() {
+            self.set_status("Finish the current scrolling capture first");
+            return;
+        }
         self.hide_to_tray(ctx);
         if self.hwnd.is_some() {
             win32_window::flush_dwm();
@@ -1626,9 +1651,29 @@ impl RustyShareApp {
             bottom_trim_px: self.settings.scroll_bottom_trim_px,
             right_trim_px: self.settings.scroll_right_trim_px,
             overlap_px: Some(self.settings.scroll_overlap_px).filter(|&px| px > 0),
+            start_delay_ms: self.settings.scroll_start_delay_ms,
+            scroll_to_start: self.settings.scroll_to_start,
+            auto_ignore_bottom_edge: self.settings.scroll_auto_ignore_bottom,
         };
         self.scrolling_rx = Some(capture_scrolling_region_with_options(rect, opts));
         ctx.request_repaint();
+    }
+
+    fn save_scrolling_capture(&mut self, ctx: &egui::Context, image: RgbaImage) {
+        match self.save_snapshot_image(
+            &image,
+            self.settings.after_capture.copy_image_to_clipboard,
+            self.settings.after_capture.save_image_to_file,
+        ) {
+            Ok(entry) => {
+                self.set_status(format!("Finished scrolling capture {}", entry.file_name));
+                self.finish_snapshot_capture(ctx, entry, image, self.settings.after_capture.open_in_editor, false);
+            }
+            Err(err) => {
+                self.set_status(format!("Scrolling save failed: {err}"));
+                self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+            }
+        }
     }
 
     fn capture_snapshot_sync(
@@ -1663,7 +1708,7 @@ impl RustyShareApp {
             _ => capture_virtual_screen()?,
         };
         let mut image = frame.to_rgba_image()?;
-        if self.settings.capture_cursor_in_screenshots {
+        if self.should_capture_cursor() {
             draw_cursor_onto_rgba(&mut image, frame.origin_x, frame.origin_y);
         }
         if !annotations.is_empty() {
@@ -1727,7 +1772,8 @@ impl RustyShareApp {
                 None,
             ));
         }
-        let ext = self.settings.image_format.extension();
+        let format = ov.as_ref().and_then(|o| o.image_format).unwrap_or(self.settings.image_format);
+        let ext = format.extension();
         let (window_title, process_name) = get_foreground_window_meta();
         let fn_ctx = FilenameContext {
             window_title,
@@ -1736,6 +1782,9 @@ impl RustyShareApp {
             height: image.height(),
         };
         let mut settings_for_path = self.settings.clone();
+        if let Some(directory) = ov.as_ref().and_then(|o| o.output_directory.as_ref()) {
+            settings_for_path.output_directory.clone_from(directory);
+        }
         if let Some(tmpl) = ov
             .as_ref()
             .and_then(|o| o.filename_template.as_ref())
@@ -1750,7 +1799,7 @@ impl RustyShareApp {
         let output_path = save_image_with_options(
             image,
             &requested_path,
-            self.settings.image_format,
+            format,
             self.settings.optimize_png,
             self.settings.auto_jpeg_threshold_kb,
         )?;
@@ -1825,10 +1874,19 @@ impl RustyShareApp {
             .and_then(|o| o.auto_upload)
             .unwrap_or(self.settings.after_capture.auto_upload);
         if should_upload {
-            self.spawn_upload_job(
+            let copy_url = ov.as_ref().and_then(|o| o.copy_uploaded_url)
+                .unwrap_or(self.settings.after_capture.auto_copy_uploaded_url);
+            let preferences = UploadPreferences {
+                provider: ov.as_ref().and_then(|o| o.upload_provider),
+                after_upload: ov.and_then(|o| o.after_upload)
+                    .unwrap_or_else(|| self.settings.after_upload.clone()),
+                ..UploadPreferences::default()
+            };
+            self.spawn_upload_job_with_options(
                 added.id.clone(),
                 added.file_path.clone(),
-                self.settings.after_capture.auto_copy_uploaded_url,
+                copy_url,
+                preferences,
             );
         }
         Ok(added)
@@ -2685,7 +2743,7 @@ impl RustyShareApp {
             )
             .show(ctx, |ui| {
                 let header_rect = ui.max_rect();
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     let (logo_rect, _) =
                         ui.allocate_exact_size(egui::Vec2::new(26.0, 26.0), egui::Sense::hover());
                     paint_rustyshare_emblem(ui.painter(), logo_rect.center(), 11.5_f32);
@@ -3435,7 +3493,9 @@ impl RustyShareApp {
                                 if let Some((entry_id, file_path, copy_url)) =
                                     self.upload_queue.retry_payload(&qid)
                                 {
-                                    self.spawn_upload_job(entry_id, file_path, copy_url);
+                                    if let Some(preferences) = self.upload_queue.preferences(&qid) {
+                                        self.spawn_upload_job_with_options(entry_id, file_path, copy_url, preferences);
+                                    }
                                 }
                             }
                             ToolsViewEvent::ClearUploadQueue => {
@@ -3509,10 +3569,44 @@ impl RustyShareApp {
                                     let _ = tx.send(BackgroundJobResult::UpdateChecked(res));
                                 });
                             }
+                            SettingsEvent::InstallFfmpeg => {
+                                if !self.ffmpeg_installing {
+                                    self.ffmpeg_installing = true;
+                                    self.set_status("Downloading FFmpeg from Gyan.dev's GitHub release…");
+                                    let tx = self.bg_job_tx.clone();
+                                    let ctx = ctx.clone();
+                                    thread::spawn(move || {
+                                        let root = AppSettings::config_directory().join("ffmpeg");
+                                        let result = crate::tools::ffmpeg_setup::install_ffmpeg(&root);
+                                        let _ = tx.send(BackgroundJobResult::FfmpegInstalled(result));
+                                        ctx.request_repaint();
+                                    });
+                                }
+                            }
                             SettingsEvent::IpcConfigChanged => {
                                 let _ = self.settings.save();
                                 self.reload_ipc_server(ctx);
                                 self.set_status("MCP IPC settings updated");
+                            }
+                            SettingsEvent::RegisterBrowserExtension(id) => {
+                                let id = id.trim();
+                                let registration = if id.is_empty() {
+                                    Ok(())
+                                } else {
+                                    std::env::current_exe().map_err(|err| err.to_string())
+                                        .and_then(|path| crate::browser::register_extension(&path, id))
+                                };
+                                match registration {
+                                    Ok(()) => {
+                                        self.settings.browser_extension_id = id.to_string();
+                                        match self.settings.save() {
+                                            Ok(()) if id.is_empty() => self.set_status("Disconnected browser uploads"),
+                                            Ok(()) => self.set_status("Browser extension registered for Chrome and Edge"),
+                                            Err(err) => self.set_status(format!("Could not save browser settings: {err}")),
+                                        }
+                                    }
+                                    Err(err) => self.set_status(err),
+                                }
                             }
                             SettingsEvent::CopyText(text) => {
                                 let _ = copy_text_to_clipboard(&text);
@@ -3789,6 +3883,34 @@ impl RustyShareApp {
             }
         }
 
+        if let Some((image, preview)) = self.scrolling_preview.take() {
+            let mut open = true;
+            let mut save = false;
+            let mut discard = false;
+            egui::Window::new("Scrolling Capture Preview")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(660.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        save = ui.button("Finish Capture").clicked();
+                        discard = ui.button("Discard").clicked();
+                        ui.label(format!("{} × {} px", image.width(), image.height()));
+                    });
+                    egui::ScrollArea::both().max_height(ctx.screen_rect().height() * 0.65).show(ui, |ui| {
+                        let scale = (ui.available_width() / preview.size_vec2().x).min(1.0);
+                        ui.image((preview.id(), preview.size_vec2() * scale));
+                    });
+                });
+            if save {
+                self.save_scrolling_capture(ctx, image);
+            } else if open && !discard {
+                self.scrolling_preview = Some((image, preview));
+            } else {
+                self.set_status("Discarded scrolling capture");
+            }
+        }
+
         if let Some(toast) = render_about_dialog(ctx, &palette, &mut self.show_about_dialog) {
             self.set_status(toast);
         }
@@ -4022,7 +4144,15 @@ impl RustyShareApp {
     }
 
     fn spawn_upload_job(&mut self, entry_id: String, file_path: PathBuf, copy_url: bool) {
-        self.spawn_upload_job_with_options(entry_id, file_path, copy_url, None, false);
+        self.spawn_upload_job_with_options(entry_id, file_path, copy_url, UploadPreferences {
+            after_upload: self.settings.after_upload.clone(),
+            ..UploadPreferences::default()
+        });
+    }
+
+    fn should_capture_cursor(&self) -> bool {
+        self.active_hotkey_override.as_ref().and_then(|override_| override_.capture_cursor)
+            .unwrap_or(self.settings.capture_cursor_in_screenshots)
     }
 
     fn spawn_upload_job_with_options(
@@ -4030,24 +4160,26 @@ impl RustyShareApp {
         entry_id: String,
         file_path: PathBuf,
         copy_url: bool,
-        move_to_folder: Option<PathBuf>,
-        delete_after_upload: bool,
+        mut preferences: UploadPreferences,
     ) {
         let mut up_settings = self.settings.uploader.clone();
         let short_settings = self.settings.url_shortener.clone();
         let shortener_api_key = self.settings.shortener_api_key.clone();
         let shortener_endpoint_url = self.settings.shortener_endpoint_url.clone();
         let tx = self.bg_job_tx.clone();
-        let provider = crate::uploader::resolve_provider_for_kind(
-            &up_settings,
-            crate::uploader::UploadContentKind::from_path(&file_path),
-        );
+        let kind = crate::uploader::UploadContentKind::from_path(&file_path);
+        let provider = preferences.provider.unwrap_or_else(|| crate::uploader::resolve_provider_for_kind(&up_settings, kind));
+        preferences.provider = Some(provider);
+        up_settings.provider = provider;
+        up_settings.text_provider = None;
+        up_settings.file_provider = None;
         let (queue_id, bytes_sent, cancel_flag) = self.upload_queue.enqueue(
             entry_id.clone(),
             file_path.clone(),
             provider.label(),
             copy_url,
         );
+        self.upload_queue.set_preferences(&queue_id, preferences.clone());
         self.set_status(format!(
             "Uploading {} via {}...",
             file_path
@@ -4062,8 +4194,7 @@ impl RustyShareApp {
                     queue_id,
                     entry_id,
                     copy_url,
-                    move_to_folder,
-                    delete_after_upload,
+                    preferences,
                     outcome: Err("Upload cancelled by user".to_string()),
                 });
                 return;
@@ -4105,8 +4236,7 @@ impl RustyShareApp {
                 queue_id,
                 entry_id,
                 copy_url,
-                move_to_folder,
-                delete_after_upload,
+                preferences,
                 outcome,
             });
         });
@@ -4183,8 +4313,12 @@ impl RustyShareApp {
                     added.id,
                     added.file_path,
                     hit.copy_url,
-                    hit.move_to_folder,
-                    hit.delete_after_upload,
+                    UploadPreferences {
+                        after_upload: self.settings.after_upload.clone(),
+                        move_to_folder: hit.move_to_folder,
+                        delete_after_upload: hit.delete_after_upload,
+                        ..UploadPreferences::default()
+                    },
                 );
             } else if let Some(dest_dir) = hit.move_to_folder {
                 if std::fs::create_dir_all(&dest_dir).is_ok() {

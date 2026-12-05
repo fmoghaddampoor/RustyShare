@@ -37,6 +37,9 @@ pub struct ScrollingOptions {
     pub bottom_trim_px: u32,
     pub right_trim_px: u32,
     pub overlap_px: Option<u32>,
+    pub start_delay_ms: u64,
+    pub scroll_to_start: bool,
+    pub auto_ignore_bottom_edge: bool,
 }
 
 impl Default for ScrollingOptions {
@@ -50,6 +53,9 @@ impl Default for ScrollingOptions {
             bottom_trim_px: 0,
             right_trim_px: 0,
             overlap_px: None,
+            start_delay_ms: 120,
+            scroll_to_start: false,
+            auto_ignore_bottom_edge: false,
         }
     }
 }
@@ -332,7 +338,19 @@ pub fn capture_scrolling_region_with_options(
     let eff_rect = CaptureRect::new(rect.x, rect.y + top as i32, rect.width - right, rect.height - top - bottom);
 
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(options.start_delay_ms.clamp(120, 10_000)));
+        if options.scroll_to_start {
+            let center_x = eff_rect.x + eff_rect.width as i32 / 2;
+            let center_y = eff_rect.y + eff_rect.height as i32 / 2;
+            unsafe {
+                let _ = SetCursorPos(center_x, center_y);
+                keybd_event(0x11, 0, 0, 0); // Ctrl+Home
+                keybd_event(0x24, 0, 0, 0);
+                keybd_event(0x24, 0, KEYEVENTF_KEYUP, 0);
+                keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0);
+            }
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
         let mut frames: Vec<RgbaImage> = Vec::with_capacity(max_frames);
         match capture_rect(eff_rect).and_then(|f| f.to_rgba_image()) {
             Ok(first) => {
@@ -406,6 +424,9 @@ pub fn capture_scrolling_region_with_options(
             }
         }
 
+        if !horizontal && options.auto_ignore_bottom_edge {
+            trim_shared_footer(&mut frames);
+        }
         let stitched = if horizontal {
             stitch_horizontal_with_overlap(&frames, options.overlap_px)
         } else {
@@ -415,4 +436,26 @@ pub fn capture_scrolling_region_with_options(
     });
 
     rx
+}
+
+fn trim_shared_footer(frames: &mut [RgbaImage]) {
+    let Some(first) = frames.first() else { return };
+    if frames.len() < 2 {
+        return;
+    }
+    let (width, height) = first.dimensions();
+    let stride = width as usize * 4;
+    let identical_rows = (1..=height / 4)
+        .take_while(|&offset| {
+            let start = (height - offset) as usize * stride;
+            let row = &first.as_raw()[start..start + stride];
+            frames[1..].iter().all(|image| &image.as_raw()[start..start + stride] == row)
+        })
+        .count() as u32;
+    // Require a distinct boundary so a large stationary area is not mistaken for a footer.
+    if identical_rows >= 4 && identical_rows < height / 4 {
+        for image in frames {
+            *image = imageops::crop_imm(image, 0, 0, width, height - identical_rows).to_image();
+        }
+    }
 }

@@ -30,6 +30,10 @@ pub(crate) fn upload_cancelled() -> bool {
     })
 }
 
+pub(crate) fn current_upload_transfer() -> Option<UploadTransfer> {
+    UPLOAD_TRANSFER.with_borrow(Clone::clone)
+}
+
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_FLAG_SECURE: u32 = 0x00800000;

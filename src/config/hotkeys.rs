@@ -94,6 +94,12 @@ pub struct HotkeyTaskOverride {
     pub filename_template: Option<String>,
     pub apply_image_effect: Option<bool>,
     pub external_cli_command: Option<String>,
+    pub output_directory: Option<std::path::PathBuf>,
+    pub capture_cursor: Option<bool>,
+    pub image_format: Option<crate::config::ImageFormatSetting>,
+    pub upload_provider: Option<crate::uploader::UploaderProvider>,
+    pub after_upload: Option<crate::config::AfterUploadTasks>,
+    pub copy_uploaded_url: Option<bool>,
 }
 
 /// Serializable keybinding definition for a global hotkey.

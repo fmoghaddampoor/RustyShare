@@ -41,6 +41,8 @@ pub enum ToolsTab {
     FtpClient,
     DnsChanger,
     UploadQueue,
+    ClipboardViewer,
+    NetworkMonitor,
 }
 
 /// Actions emitted by `ToolsViewState` back to `RustyShareApp`.
@@ -67,6 +69,8 @@ pub enum ToolsViewEvent {
 /// UI state for ShareX Section 2 utilities (QR Code, Combiner, Splitter/Thumbnails, Effects, Auto Capture).
 pub struct ToolsViewState {
     pub active_tab: ToolsTab,
+    clipboard_viewer: super::system_tools::ClipboardViewer,
+    network_monitor: super::system_tools::NetworkMonitor,
     qr_input: String,
     qr_module_px: u32,
     qr_preview_tex: Option<TextureHandle>,
@@ -143,6 +147,8 @@ impl ToolsViewState {
     /// Creates default state for all utility tabs.
     pub fn new() -> Self {
         Self {
+            clipboard_viewer: Default::default(),
+            network_monitor: Default::default(),
             active_tab: ToolsTab::QrCode,
             qr_input: "https://github.com/fmoghaddampoor/RustyShare".to_string(),
             qr_module_px: 8,
@@ -394,6 +400,10 @@ impl ToolsViewState {
                 "Quick DNS Preset Switcher",
                 "Switch adapter DNS between DHCP, Cloudflare 1.1.1.1, Google 8.8.8.8, and Quad9.",
             );
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::ClipboardViewer,
+                "Clipboard Viewer", "Inspect clipboard content", "Read text, files, or images from the clipboard.");
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::NetworkMonitor,
+                "Network Monitor", "Monitor TCP connectivity", "Check connection latency to a host and port.");
             let q_cnt = upload_queue.active_count();
             let q_lbl = if q_cnt > 0 {
                 format!("Upload Queue ({q_cnt})")
@@ -411,6 +421,9 @@ impl ToolsViewState {
             );
         });
         ui.add_space(10.0);
+        if self.active_tab != ToolsTab::NetworkMonitor {
+            self.network_monitor.stop();
+        }
 
         egui::Frame::new()
             .fill(palette.card_bg)
@@ -471,6 +484,8 @@ impl ToolsViewState {
                     ToolsTab::UploadQueue => {
                         event = self.render_upload_queue_tab(ui, palette, upload_queue);
                     }
+                    ToolsTab::ClipboardViewer => self.clipboard_viewer.render(ui),
+                    ToolsTab::NetworkMonitor => self.network_monitor.render(ui),
                 });
             });
 
@@ -1204,6 +1219,10 @@ impl ToolsViewState {
                 ("Glitch slice", ImageEffectLayer::Slice { min_slice_px: 8, max_shift_px: 12 }),
                 ("Checkerboard", ImageEffectLayer::Checkerboard { tile_px: 16, color_a: [235, 235, 235, 255], color_b: [190, 190, 190, 255] }),
                 ("Canvas resize", ImageEffectLayer::CanvasResize { width: 1280, height: 720, anchor: WatermarkCorner::Center, bg: [0; 4] }),
+                ("Replace color", ImageEffectLayer::ReplaceColor { from: [255, 0, 0, 255], to: [0, 120, 255, 255], tolerance: 25 }),
+                ("Vignette", ImageEffectLayer::Vignette { strength: 0.8 }),
+                ("Remove background", ImageEffectLayer::RemoveBackground { tolerance: 30 }),
+                ("Perspective warp", ImageEffectLayer::PerspectiveWarp { corners: [[0.12, 0.0], [0.88, 0.0], [1.0, 1.0], [0.0, 1.0]] }),
             ];
             for (label, layer) in choices {
                 if ui.button(label).clicked() {
@@ -1270,15 +1289,15 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("Export .sxie...").clicked() {
+            if ui.button("Export RustyShare preset…").clicked() {
                 let preset = NamedEffectPreset {
                     name: self.new_preset_name.trim().to_string(),
                     base: settings.image_effect_preset.clone(),
                     layers: settings.effect_layers.clone(),
                 };
                 if let Some(dest) = rfd::FileDialog::new()
-                    .add_filter("ShareX Effect Preset", &["sxie", "json"])
-                    .set_file_name("effect_preset.sxie")
+                    .add_filter("RustyShare Effect Preset", &["json"])
+                    .set_file_name("effect_preset.json")
                     .save_file()
                 {
                     if let Ok(json) = serde_json::to_string_pretty(&preset) {
@@ -1295,14 +1314,19 @@ impl ToolsViewState {
                     .add_filter("ShareX Effect Preset", &["sxie", "json"])
                     .pick_file()
                 {
-                    if let Ok(raw) = std::fs::read_to_string(&src) {
-                        if let Ok(imported) = serde_json::from_str::<NamedEffectPreset>(&raw) {
+                    match crate::tools::sharex_preset::import_effect_preset(&src) {
+                        Ok((imported, skipped)) => {
                             settings.image_effect_preset = imported.base.clone();
                             settings.effect_layers = imported.layers.clone();
                             settings.saved_effect_presets.push(imported);
                             changed = true;
-                            event = Some(ToolsViewEvent::Status("Imported effect preset".to_string()));
+                            event = Some(ToolsViewEvent::Status(if skipped.is_empty() {
+                                "Imported effect preset".to_string()
+                            } else {
+                                format!("Imported supported effects. Skipped {}", skipped.join(", "))
+                            }));
                         }
+                        Err(err) => event = Some(ToolsViewEvent::Status(format!("Could not import effect preset: {err}"))),
                     }
                 }
             }
@@ -2227,6 +2251,20 @@ fn render_advanced_effect_controls(ui: &mut Ui, layer: &mut ImageEffectLayer) ->
             });
     };
     match layer {
+        RemoveBackground { tolerance } => changed |= ui.add(egui::DragValue::new(tolerance).prefix("Background tolerance ")).changed(),
+        PerspectiveWarp { corners } => {
+            for (label, point) in ["Top left", "Top right", "Bottom right", "Bottom left"].into_iter().zip(corners) {
+                ui.label(label);
+                changed |= ui.add(egui::DragValue::new(&mut point[0]).range(0.0..=1.0).speed(0.01).prefix("X ")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut point[1]).range(0.0..=1.0).speed(0.01).prefix("Y ")).changed();
+            }
+        }
+        ReplaceColor { from, to, tolerance } => {
+            changed |= ui.color_edit_button_srgba_unmultiplied(from).changed();
+            changed |= ui.color_edit_button_srgba_unmultiplied(to).changed();
+            changed |= ui.add(egui::DragValue::new(tolerance).prefix("Tolerance ")).changed();
+        }
+        Vignette { strength } => changed |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text("Strength")).changed(),
         Colorize { color, strength } => {
             changed |= ui.color_edit_button_srgba_unmultiplied(color).changed();
             changed |= ui.add(egui::Slider::new(strength, 0.0..=1.0).text("Strength")).changed();

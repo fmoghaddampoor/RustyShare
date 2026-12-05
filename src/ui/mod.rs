@@ -15,6 +15,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod theme;
 pub mod tools_view;
+mod system_tools;
 pub mod win32_dragdrop;
 pub mod win32_window;
 

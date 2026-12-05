@@ -131,6 +131,10 @@ pub enum ImageEffectLayer {
         corner: WatermarkCorner,
         margin: u32,
     },
+    ReplaceColor { from: [u8; 4], to: [u8; 4], tolerance: u8 },
+    Vignette { strength: f32 },
+    RemoveBackground { tolerance: u8 },
+    PerspectiveWarp { corners: [[f32; 2]; 4] },
 }
 
 impl ImageEffectLayer {
@@ -175,6 +179,10 @@ impl ImageEffectLayer {
             ImageEffectLayer::ImageWatermark { scale_pct, corner, .. } => {
                 format!("Logo Watermark ({scale_pct}% {})", corner.label())
             }
+            ImageEffectLayer::ReplaceColor { .. } => "Replace Color".to_string(),
+            ImageEffectLayer::Vignette { .. } => "Vignette".to_string(),
+            ImageEffectLayer::RemoveBackground { .. } => "Remove Background".to_string(),
+            ImageEffectLayer::PerspectiveWarp { .. } => "Perspective Warp".to_string(),
         }
     }
 }
@@ -426,6 +434,36 @@ pub fn auto_crop_image(image: &RgbaImage, tolerance: u8) -> RgbaImage {
 /// Applies a single `ImageEffectLayer` onto `image` returning the processed image.
 pub fn apply_effect_layer(image: &RgbaImage, layer: &ImageEffectLayer) -> RgbaImage {
     match layer {
+        ImageEffectLayer::RemoveBackground { tolerance } => remove_border_background(image, *tolerance),
+        ImageEffectLayer::PerspectiveWarp { corners } => warp_perspective(image, *corners),
+        ImageEffectLayer::ReplaceColor { from, to, tolerance } => {
+            let tolerance = i32::from(*tolerance).pow(2) * 3;
+            RgbaImage::from_fn(image.width(), image.height(), |x, y| {
+                let pixel = image.get_pixel(x, y);
+                let distance: i32 = (0..3).map(|channel| {
+                    (i32::from(pixel[channel]) - i32::from(from[channel])).pow(2)
+                }).sum();
+                if distance <= tolerance {
+                    Rgba([to[0], to[1], to[2], (u16::from(pixel[3]) * u16::from(to[3]) / 255) as u8])
+                } else {
+                    *pixel
+                }
+            })
+        }
+        ImageEffectLayer::Vignette { strength } => {
+            let (width, height) = image.dimensions();
+            RgbaImage::from_fn(width, height, |x, y| {
+                let mut pixel = *image.get_pixel(x, y);
+                let nx = (2.0 * x as f32 + 1.0) / width as f32 - 1.0;
+                let ny = (2.0 * y as f32 + 1.0) / height as f32 - 1.0;
+                let edge = ((nx * nx + ny * ny) * 0.5).clamp(0.0, 1.0);
+                let gain = 1.0 - strength.clamp(0.0, 1.0) * edge;
+                for rgb in &mut pixel.0[..3] {
+                    *rgb = (f32::from(*rgb) * gain).round() as u8;
+                }
+                pixel
+            })
+        }
         ImageEffectLayer::BrightnessContrast { brightness, contrast } => {
             let mut out = imageops::brighten(image, (*brightness).clamp(-100, 100));
             if contrast.abs() > 0.01 {
@@ -813,6 +851,86 @@ pub fn apply_effect_layer(image: &RgbaImage, layer: &ImageEffectLayer) -> RgbaIm
             out
         }
     }
+}
+
+fn remove_border_background(image: &RgbaImage, tolerance: u8) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return image.clone();
+    }
+    let colors = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
+        .map(|(x, y)| *image.get_pixel(x, y));
+    let threshold = i32::from(tolerance).pow(2) * 3;
+    let mut result = image.clone();
+    let mut visited = vec![false; width as usize * height as usize];
+    let mut queue = std::collections::VecDeque::new();
+    let mut visit = |x: u32, y: u32, queue: &mut std::collections::VecDeque<(u32, u32)>| {
+        let index = y as usize * width as usize + x as usize;
+        if visited[index] {
+            return;
+        }
+        visited[index] = true;
+        let pixel = image.get_pixel(x, y);
+        if pixel[3] == 0 || colors.iter().any(|color| {
+            (0..3).map(|channel| (i32::from(pixel[channel]) - i32::from(color[channel])).pow(2)).sum::<i32>() <= threshold
+        }) {
+            queue.push_back((x, y));
+        }
+    };
+    for x in 0..width {
+        visit(x, 0, &mut queue);
+        visit(x, height - 1, &mut queue);
+    }
+    for y in 0..height {
+        visit(0, y, &mut queue);
+        visit(width - 1, y, &mut queue);
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        result.get_pixel_mut(x, y)[3] = 0;
+        if x > 0 { visit(x - 1, y, &mut queue); }
+        if y > 0 { visit(x, y - 1, &mut queue); }
+        if x + 1 < width { visit(x + 1, y, &mut queue); }
+        if y + 1 < height { visit(x, y + 1, &mut queue); }
+    }
+    result
+}
+
+fn warp_perspective(image: &RgbaImage, corners: [[f32; 2]; 4]) -> RgbaImage {
+    let [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = corners.map(|point| point.map(|value| value.clamp(0.0, 1.0)));
+    let dx1 = x1 - x2;
+    let dx2 = x3 - x2;
+    let dy1 = y1 - y2;
+    let dy2 = y3 - y2;
+    let determinant = dx1 * dy2 - dx2 * dy1;
+    if determinant.abs() < 0.0001 || image.width() < 2 || image.height() < 2 {
+        return image.clone();
+    }
+    let dx3 = x0 - x1 + x2 - x3;
+    let dy3 = y0 - y1 + y2 - y3;
+    let g = (dx3 * dy2 - dx2 * dy3) / determinant;
+    let h = (dx1 * dy3 - dx3 * dy1) / determinant;
+    let a = x1 - x0 + g * x1;
+    let b = x3 - x0 + h * x3;
+    let d = y1 - y0 + g * y1;
+    let e = y3 - y0 + h * y3;
+    let max_x = (image.width() - 1) as f32;
+    let max_y = (image.height() - 1) as f32;
+    RgbaImage::from_fn(image.width(), image.height(), |x, y| {
+        let x = x as f32 / max_x;
+        let y = y as f32 / max_y;
+        let m = a - g * x;
+        let n = b - h * x;
+        let p = d - g * y;
+        let q = e - h * y;
+        let divisor = m * q - n * p;
+        let u = ((x - x0) * q - (y - y0) * n) / divisor;
+        let v = (m * (y - y0) - p * (x - x0)) / divisor;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            *image.get_pixel((u * max_x).round() as u32, (v * max_y).round() as u32)
+        } else {
+            Rgba([0; 4])
+        }
+    })
 }
 
 /// Runs the stackable `layers` followed by the `base` preset (when `base.enabled` is true).

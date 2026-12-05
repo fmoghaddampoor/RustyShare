@@ -485,6 +485,79 @@ fn render_override_panel(
         "Enable custom overrides when triggered by this hotkey",
     )
     .changed();
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Choose screenshot folder…").clicked() {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                ov.output_directory = Some(path);
+                changed = true;
+            }
+        }
+        if let Some(path) = &ov.output_directory {
+            ui.label(path.display().to_string());
+            if ui.button("Use default folder").clicked() {
+                ov.output_directory = None;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Image format");
+        egui::ComboBox::from_id_salt((title, "capture image format"))
+            .selected_text(ov.image_format.map_or("Use default", |format| format.label()))
+            .show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut ov.image_format, None, "Use default").changed();
+                use crate::config::ImageFormatSetting::*;
+                for format in [Png, Jpeg { quality: 90 }, WebP, Bmp, Tiff, Gif] {
+                    changed |= ui.selectable_value(&mut ov.image_format, Some(format), format.label()).changed();
+                }
+            });
+        ui.label("Screenshot cursor");
+        egui::ComboBox::from_id_salt((title, "cursor"))
+            .selected_text(match ov.capture_cursor {
+                Some(true) => "Include",
+                Some(false) => "Hide",
+                None => "Use default",
+            })
+            .show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut ov.capture_cursor, None, "Use default").changed();
+                changed |= ui.selectable_value(&mut ov.capture_cursor, Some(true), "Include").changed();
+                changed |= ui.selectable_value(&mut ov.capture_cursor, Some(false), "Hide").changed();
+            });
+        ui.label("Upload destination");
+        egui::ComboBox::from_id_salt((title, "destination"))
+            .selected_text(ov.upload_provider.map_or("Use default", |provider| provider.label()))
+            .show_ui(ui, |ui| {
+                changed |= ui.selectable_value(&mut ov.upload_provider, None, "Use default").changed();
+                for &provider in crate::uploader::UploaderProvider::all() {
+                    changed |= ui.selectable_value(&mut ov.upload_provider, Some(provider), provider.label()).changed();
+                }
+            });
+    });
+    let mut override_after_upload = ov.after_upload.is_some();
+    if ui.checkbox(&mut override_after_upload, "Override after-upload actions").changed() {
+        ov.after_upload = override_after_upload.then(Default::default);
+        changed = true;
+    }
+    if let Some(actions) = &mut ov.after_upload {
+        ui.horizontal_wrapped(|ui| {
+            let mut copy_link = ov.copy_uploaded_url.unwrap_or(true);
+            if ui.checkbox(&mut copy_link, "Copy URL").changed() {
+                ov.copy_uploaded_url = Some(copy_link);
+                changed = true;
+            }
+            changed |= ui.checkbox(&mut actions.open_url_in_browser, "Open URL").changed();
+            changed |= ui.checkbox(&mut actions.show_qr_after_upload, "Show QR code").changed();
+            changed |= ui.checkbox(&mut actions.delete_local_after_upload, "Delete local file").changed();
+            egui::ComboBox::from_id_salt((title, "url format"))
+                .selected_text(actions.copy_url_format.label()).show_ui(ui, |ui| {
+                    for &format in crate::config::UrlCopyFormat::all() {
+                        changed |= ui.selectable_value(&mut actions.copy_url_format, format, format.label()).changed();
+                    }
+                });
+        });
+    } else {
+        ov.copy_uploaded_url = None;
+    }
     ui.horizontal(|ui| {
         let mut copy_img = ov.copy_image_to_clipboard.unwrap_or(true);
         if styled_checkbox(ui, palette, &mut copy_img, "Copy image").changed() {

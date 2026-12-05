@@ -1,6 +1,8 @@
 pub mod image_utils;
 pub mod qr;
 pub mod updater;
+pub(crate) mod ffmpeg_setup;
+pub(crate) mod sharex_preset;
 pub mod utilities;
 
 pub use image_utils::{

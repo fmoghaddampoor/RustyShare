@@ -49,6 +49,7 @@ pub enum IpcRequest {
     UploadFile {
         file_path: PathBuf,
     },
+    UploadFromBrowser { url: String },
     ReloadFromDisk,
 }
 

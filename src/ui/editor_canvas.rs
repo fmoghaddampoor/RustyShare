@@ -367,6 +367,11 @@ impl AnnotationEditorState {
                     }
                 }
             }
+            ToolbarCommand::InsertEmoji(symbol) => {
+                if let Some(image) = crate::editor::rasterizer::render_emoji_stamp(symbol) {
+                    self.insert_overlay_image(image);
+                }
+            }
             ToolbarCommand::Cancel => out_action = EditorAction::Cancel,
         }
 
@@ -1603,6 +1608,7 @@ pub enum ToolbarCommand {
     Ocr,
     Print,
     ImportSticker,
+    InsertEmoji(&'static str),
     Cancel,
 }
 
@@ -2069,6 +2075,18 @@ pub fn render_editor_tools_bar(
                     {
                         cmd = ToolbarCommand::ImportSticker;
                     }
+                    ui.menu_button("Emoji", |ui| {
+                        for (symbol, label) in [
+                            ("😀", "Smile"), ("😂", "Laugh"), ("👍", "Thumbs up"),
+                            ("👎", "Thumbs down"), ("❤", "Heart"), ("🔥", "Fire"),
+                            ("⭐", "Star"), ("🎉", "Party"), ("⚠", "Warning"),
+                        ] {
+                            if ui.button(format!("{symbol} {label}")).clicked() {
+                                cmd = ToolbarCommand::InsertEmoji(symbol);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
                 if *active_tool == AnnotationTool::CutOut {
                     ui.separator();

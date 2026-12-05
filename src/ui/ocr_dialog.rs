@@ -286,7 +286,27 @@ impl OcrDialogState {
                     });
 
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!self.extracted_text.is_empty(), egui::Button::new("Join lines")).clicked() {
+                        self.extracted_text = self.extracted_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    }
+                    if let Some(url) = ocr_service_link(
+                        "https://translate.google.com/?sl=auto&tl=en&text={text}&op=translate",
+                        &self.extracted_text,
+                    ) {
+                        ui.hyperlink_to("Translate", url);
+                    }
+                    if let Some(url) = ocr_service_link(&settings.ocr_service_url, &self.extracted_text) {
+                        ui.hyperlink_to("Open custom service", url);
+                    }
+                    ui.menu_button("OCR service settings", |ui| {
+                        if ui.add(egui::TextEdit::singleline(&mut settings.ocr_service_url)
+                            .hint_text("https://example.com/?q={text}")
+                            .desired_width(270.0)).changed()
+                        {
+                            let _ = settings.save();
+                        }
+                    });
                     if with_usage_tip(
                         ui.add(
                             egui::Button::new(RichText::new("Copy All Text").color(Color32::WHITE))
@@ -323,4 +343,12 @@ impl OcrDialogState {
         }
         toast
     }
+}
+
+fn ocr_service_link(template: &str, extracted_text: &str) -> Option<String> {
+    let template = template.trim();
+    if extracted_text.trim().is_empty() || !template.starts_with("https://") || !template.contains("{text}") {
+        return None;
+    }
+    Some(template.replace("{text}", &crate::uploader::crypto::url_encode(extracted_text)))
 }

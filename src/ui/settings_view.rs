@@ -32,6 +32,8 @@ pub enum SettingsEvent {
     IpcConfigChanged,
     StartOAuth(OAuthProvider),
     CheckUpdates,
+    InstallFfmpeg,
+    RegisterBrowserExtension(String),
     CopyText(String),
     Status(String),
 }
@@ -43,6 +45,7 @@ pub struct SettingsViewState {
     mic_devices: Vec<AudioDeviceInfo>,
     webcam_devices: Vec<WebcamDeviceInfo>,
     devices_loaded: bool,
+    browser_extension_id: String,
 }
 
 impl Default for SettingsViewState {
@@ -60,6 +63,7 @@ impl SettingsViewState {
             mic_devices: Vec::new(),
             webcam_devices: Vec::new(),
             devices_loaded: false,
+            browser_extension_id: String::new(),
         }
     }
 
@@ -774,6 +778,14 @@ impl SettingsViewState {
                             .on_hover_text("Use 0 for automatic overlap, or set a fixed number of pixels between frames.").changed();
                     });
 
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(&mut settings.scroll_preview, "Preview before saving").changed();
+                        changed |= ui.checkbox(&mut settings.scroll_to_start, "Scroll to start first").changed();
+                        changed |= ui.checkbox(&mut settings.scroll_auto_ignore_bottom, "Ignore fixed bottom edge").changed();
+                        changed |= ui.add(egui::DragValue::new(&mut settings.scroll_start_delay_ms)
+                            .range(120..=10_000).prefix("Start delay ms ")).changed();
+                    });
+
                     if let Some(mode) = theme_changed {
                         event = Some(SettingsEvent::ThemeChanged(mode));
                     } else if changed && event.is_none() {
@@ -1064,6 +1076,9 @@ impl SettingsViewState {
                                     .desired_width(150.0),
                             )
                             .changed();
+                        if ui.button("Download FFmpeg…").clicked() {
+                            event = Some(SettingsEvent::InstallFfmpeg);
+                        }
                     });
 
                     ui.add_space(6.0);
@@ -1826,9 +1841,40 @@ impl SettingsViewState {
                                 "Paste https://<account>.blob.core.windows.net/<container>?sv=... SAS URL.",
                             );
                         }
+                        UploaderProvider::Nextcloud => {
+                            changed |= text_row(ui, "Server URL", &mut settings.uploader.nextcloud_url, "Nextcloud HTTPS URL", "https://cloud.example.com");
+                            changed |= text_row(ui, "Username", &mut settings.uploader.nextcloud_username, "Nextcloud username", "Account name");
+                            changed |= secret_row(ui, "App password", &mut settings.uploader.nextcloud_password, "Nextcloud app password", "Create a revocable app password in Nextcloud security settings.");
+                            changed |= text_row(ui, "Folder", &mut settings.uploader.nextcloud_folder, "Existing Nextcloud folder", "Leave blank for the root of your files.");
+                            changed |= ui.checkbox(&mut settings.uploader.nextcloud_public_link, "Create a public read-only link").changed();
+                        }
+                        UploaderProvider::Box => {
+                            changed |= secret_row(ui, "Access token", &mut settings.uploader.box_access_token, "Box access token", "Paste a Box API access token with write access.");
+                            changed |= text_row(ui, "Folder ID", &mut settings.uploader.box_folder_id, "Numeric Box folder ID", "Leave blank for the root folder.");
+                            changed |= ui.checkbox(&mut settings.uploader.box_public_link, "Create a public link").changed();
+                        }
                         UploaderProvider::Chevereto => {
                             changed |= text_row(ui, "Site Base URL:", &mut settings.uploader.chevereto_url, "Chevereto server URL", "e.g. https://img.example.com");
                             changed |= secret_row(ui, "API Key:", &mut settings.uploader.chevereto_api_key, "Chevereto API v1 Key", "Paste your Chevereto X-API-Key.");
+                        }
+                        UploaderProvider::Flickr => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Consumer key", &mut extra.flickr_key, "Flickr OAuth consumer key", "Flickr app key");
+                            changed |= secret_row(ui, "Consumer secret", &mut extra.flickr_secret, "Flickr OAuth consumer secret", "Flickr app secret");
+                            changed |= secret_row(ui, "Access token", &mut extra.flickr_token, "Flickr OAuth access token", "Token authorized to upload images");
+                            changed |= secret_row(ui, "Token secret", &mut extra.flickr_token_secret, "Flickr OAuth token secret", "Secret paired with the access token");
+                            changed |= ui.checkbox(&mut extra.flickr_public, "Make uploaded photos public").changed();
+                        }
+                        UploaderProvider::ImageShack => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= secret_row(ui, "API key", &mut extra.imageshack_key, "ImageShack API key", "ImageShack developer key");
+                            changed |= secret_row(ui, "Auth token", &mut extra.imageshack_token, "ImageShack auth token", "Token for your ImageShack account");
+                            changed |= ui.checkbox(&mut extra.imageshack_public, "Make uploaded images public").changed();
+                        }
+                        UploaderProvider::Mega => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "MEGAclient.exe", &mut extra.mega_client_path, "Path to a signed-in MEGAcmd installation", "C:\\path\\to\\MEGAclient.exe");
+                            changed |= text_row(ui, "Remote folder", &mut extra.mega_folder, "MEGA folder for exported files", "Files are uploaded and exported with public links.");
                         }
                         UploaderProvider::SmtpEmail => {
                             changed |= text_row(ui, "SMTP Host:", &mut settings.uploader.smtp_host, "SMTP hostname", "e.g. smtp.gmail.com");
@@ -2097,6 +2143,28 @@ impl SettingsViewState {
                         event = Some(SettingsEvent::CopyText(snippet_text));
                     }
 
+                    ui.separator();
+                    ui.label("Browser uploads · Chrome and Edge");
+                    ui.label("Load the RustyShare browser folder as an unpacked extension, then enter its ID.");
+                    if ui.button("Open browser extension folder").clicked() {
+                        if let Ok(executable) = std::env::current_exe() {
+                            let folder = executable.with_file_name("browser");
+                            if folder.is_dir() {
+                                crate::ui::win32_window::open_path_in_explorer(&folder);
+                            } else {
+                                event = Some(SettingsEvent::Status("Install RustyShare to get the browser extension folder".into()));
+                            }
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.browser_extension_id).hint_text("Browser extension ID"));
+                        if ui.button("Register browser extension").clicked() {
+                            event = Some(SettingsEvent::RegisterBrowserExtension(self.browser_extension_id.clone()));
+                        }
+                        if !settings.browser_extension_id.is_empty() && ui.button("Disconnect extension").clicked() {
+                            event = Some(SettingsEvent::RegisterBrowserExtension(String::new()));
+                        }
+                    });
                     if ipc_changed && event.is_none() {
                         event = Some(SettingsEvent::IpcConfigChanged);
                     }

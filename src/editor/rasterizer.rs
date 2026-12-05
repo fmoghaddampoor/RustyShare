@@ -1027,6 +1027,15 @@ pub fn draw_text_onto_rgba(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn render_emoji_stamp(symbol: &str) -> Option<RgbaImage> {
+    let windows = std::env::var_os("WINDIR")?;
+    let file = std::path::PathBuf::from(windows).join("Fonts").join("seguiemj.ttf");
+    let font = FontArc::try_from_vec(std::fs::read(file).ok()?).ok()?;
+    let mut image = RgbaImage::new(112, 112);
+    draw_text_using_arc(&mut image, &font, 56.0, 7.0, symbol, [255, 182, 53, 255], 96.0, true);
+    image.pixels().any(|pixel| pixel[3] > 0).then_some(image)
+}
+
 fn draw_text_using_arc(
     img: &mut RgbaImage,
     font: &FontArc,

@@ -5,9 +5,11 @@ use crate::uploader::sxcu::{upload_via_sxcu, SxcuUploader};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::BufRead;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -21,6 +23,11 @@ pub enum UploaderProvider {
     S3Compatible,
     BackblazeB2,
     AzureBlob,
+    Nextcloud,
+    Box,
+    Flickr,
+    ImageShack,
+    Mega,
     Chevereto,
     FtpSftp,
     Dropbox,
@@ -43,6 +50,11 @@ impl UploaderProvider {
             UploaderProvider::S3Compatible,
             UploaderProvider::BackblazeB2,
             UploaderProvider::AzureBlob,
+            UploaderProvider::Nextcloud,
+            UploaderProvider::Box,
+            UploaderProvider::Flickr,
+            UploaderProvider::ImageShack,
+            UploaderProvider::Mega,
             UploaderProvider::Chevereto,
             UploaderProvider::FtpSftp,
             UploaderProvider::Dropbox,
@@ -65,6 +77,11 @@ impl UploaderProvider {
             UploaderProvider::S3Compatible => "Amazon S3 / Cloudflare R2",
             UploaderProvider::BackblazeB2 => "Backblaze B2",
             UploaderProvider::AzureBlob => "Azure Blob Storage (SAS)",
+            UploaderProvider::Nextcloud => "Nextcloud / ownCloud (WebDAV)",
+            UploaderProvider::Box => "Box",
+            UploaderProvider::Flickr => "Flickr",
+            UploaderProvider::ImageShack => "ImageShack",
+            UploaderProvider::Mega => "MEGA (MEGAcmd)",
             UploaderProvider::Chevereto => "Chevereto",
             UploaderProvider::FtpSftp => "FTP / FTPS / SFTP",
             UploaderProvider::Dropbox => "Dropbox",
@@ -146,6 +163,24 @@ pub struct UploaderSettings {
     pub text_provider: Option<UploaderProvider>,
     #[serde(default)]
     pub file_provider: Option<UploaderProvider>,
+    #[serde(default)]
+    pub nextcloud_url: String,
+    #[serde(default)]
+    pub nextcloud_username: String,
+    #[serde(default)]
+    pub nextcloud_password: String,
+    #[serde(default)]
+    pub nextcloud_folder: String,
+    #[serde(default)]
+    pub nextcloud_public_link: bool,
+    #[serde(default)]
+    pub box_access_token: String,
+    #[serde(default)]
+    pub box_folder_id: String,
+    #[serde(default)]
+    pub box_public_link: bool,
+    #[serde(default)]
+    pub extra_destinations: super::extra_destinations::ExtraDestinations,
     #[serde(default)]
     pub oauth_sessions: std::collections::HashMap<crate::uploader::oauth::OAuthProvider, crate::uploader::oauth::OAuthSession>,
     // Imgur
@@ -241,6 +276,15 @@ impl Default for UploaderSettings {
     fn default() -> Self {
         Self {
             oauth_sessions: Default::default(),
+            nextcloud_url: String::new(),
+            nextcloud_username: String::new(),
+            nextcloud_password: String::new(),
+            nextcloud_folder: String::new(),
+            nextcloud_public_link: false,
+            box_access_token: String::new(),
+            box_folder_id: String::new(),
+            box_public_link: false,
+            extra_destinations: Default::default(),
             provider: UploaderProvider::None,
             text_provider: None,
             file_provider: None,
@@ -460,8 +504,12 @@ pub fn upload_file_for_kind(
     if provider == UploaderProvider::None {
         return Err("No uploader destination configured in Settings -> Uploaders & Watch".to_string());
     }
-    let file_bytes = fs::read(file_path)
-        .map_err(|err| format!("Failed to read file for upload ({}): {err}", file_path.display()))?;
+    let file_bytes = if matches!(provider, UploaderProvider::FtpSftp | UploaderProvider::Mega) {
+        Vec::new()
+    } else {
+        fs::read(file_path)
+            .map_err(|err| format!("Failed to read file for upload ({}): {err}", file_path.display()))?
+    };
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -481,6 +529,11 @@ pub fn upload_file_for_kind(
         UploaderProvider::S3Compatible => upload_s3(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::BackblazeB2 => upload_backblaze_b2(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::AzureBlob => upload_azure_blob(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::Nextcloud => upload_nextcloud(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::Box => upload_box(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::Flickr => super::extra_destinations::upload_flickr(&file_name, mime, &file_bytes, &settings.extra_destinations)?,
+        UploaderProvider::ImageShack => super::extra_destinations::upload_imageshack(&file_name, mime, &file_bytes, &settings.extra_destinations)?,
+        UploaderProvider::Mega => super::extra_destinations::upload_mega(file_path, &file_name, &settings.extra_destinations)?,
         UploaderProvider::Chevereto => upload_chevereto(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::FtpSftp => upload_ftp_curl(file_path, &file_name, settings)?,
         UploaderProvider::Dropbox => upload_dropbox(&file_name, &file_bytes, settings)?,
@@ -491,7 +544,7 @@ pub fn upload_file_for_kind(
         UploaderProvider::DiscordWebhook => {
             upload_discord_webhook(&file_name, mime, &file_bytes, settings)?
         }
-        UploaderProvider::SmtpEmail => upload_smtp_email(file_path, &file_name, settings)?,
+        UploaderProvider::SmtpEmail => upload_smtp_email(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::SxcuCustom => {
             let sxcu = settings
                 .sxcu_profiles
@@ -885,7 +938,7 @@ fn upload_ftp_curl(
         remote_path
     );
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "--fail", "-T"])
+    cmd.args(["--fail", "-T"])
         .arg(file_path)
         .arg(&target_url)
         .creation_flags(CREATE_NO_WINDOW);
@@ -895,13 +948,7 @@ fn upload_ftp_curl(
             &format!("{}:{}", settings.ftp_username.trim(), settings.ftp_password),
         ]);
     }
-    let output = cmd
-        .output()
-        .map_err(|err| format!("Failed to invoke curl.exe for FTP/SFTP: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FTP/SFTP upload failed: {}", stderr.trim()));
-    }
+    run_curl_upload(&mut cmd, fs::metadata(file_path).map_err(|err| err.to_string())?.len())?;
     let base = settings.ftp_public_base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         Ok(target_url)
@@ -1361,8 +1408,9 @@ fn upload_chevereto(
 }
 
 fn upload_smtp_email(
-    file_path: &Path,
     file_name: &str,
+    mime: &str,
+    attachment: &[u8],
     settings: &UploaderSettings,
 ) -> Result<String, String> {
     let host = settings.smtp_host.trim();
@@ -1373,41 +1421,83 @@ fn upload_smtp_email(
         return Err("SMTP Email requires Host, Username, Password, and Recipient".to_string());
     }
     let port = if settings.smtp_port == 0 { 587 } else { settings.smtp_port };
-    let script = format!(
-        "$sec = ConvertTo-SecureString '{}' -AsPlainText -Force; \
-         $cred = New-Object System.Management.Automation.PSCredential('{}', $sec); \
-         Send-MailMessage -From '{}' -To '{}' -Subject 'RustyShare: {}' -Body 'Sent from RustyShare.' \
-         -Attachments '{}' -SmtpServer '{}' -Port {} -UseSsl -Credential $cred",
-        user.replace('\'', "''"),
-        user.replace('\'', "''"),
-        user.replace('\'', "''"),
-        to.replace('\'', "''"),
-        file_name.replace('\'', "''"),
-        file_path.to_string_lossy().replace('\'', "''"),
-        host.replace('\'', "''"),
-        port
-    );
-    let _ = pass; // Credential uses password directly in Send-MailMessage below:
-    let script_with_pass = script.replacen(
-        &user.replace('\'', "''"),
-        &pass.replace('\'', "''"),
-        1,
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script_with_pass])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|err| format!("Failed to invoke PowerShell SMTP sender: {err}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "SMTP send failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    if [user, to].iter().any(|value| value.contains(['\r', '\n']) || !value.contains('@'))
+        || host.contains(['\r', '\n', '/', '@'])
+    {
+        return Err("SMTP requires a server hostname and single sender and recipient email addresses".into());
     }
+    let boundary = uuid::Uuid::new_v4().simple().to_string();
+    let path = std::env::temp_dir().join(format!("rustyshare-{boundary}.eml"));
+    let mut message = format!(
+        "From: {user}\r\nTo: {to}\r\nSubject: RustyShare attachment\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nSent from RustyShare.\r\n--{boundary}\r\nContent-Type: {mime}\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+        chrono::Utc::now().to_rfc2822(), url_encode(file_name),
+    );
+    for chunk in attachment.chunks(57) {
+        message.push_str(&base64_encode(chunk));
+        message.push_str("\r\n");
+    }
+    message.push_str(&format!("--{boundary}--\r\n"));
+    let result = (|| {
+        fs::write(&path, message).map_err(|err| format!("Could not stage email attachment: {err}"))?;
+        let scheme = if port == 465 { "smtps" } else { "smtp" };
+        let mut command = Command::new("curl.exe");
+        command.args(["--ssl-reqd", "--url", &format!("{scheme}://{host}:{port}"), "--user", &format!("{user}:{pass}"),
+            "--mail-from", user, "--mail-rcpt", to, "--upload-file"]).arg(&path);
+        run_curl_upload(&mut command, attachment.len() as u64)
+    })();
+    let _ = fs::remove_file(path);
+    result?;
     Ok(format!("mailto:{to}?subject={}", url_encode(file_name)))
 }
 
-fn ensure_http_ok(resp: &crate::uploader::http_client::HttpResponse, label: &str) -> Result<(), String> {
+fn run_curl_upload(command: &mut Command, file_bytes: u64) -> Result<(), String> {
+    let progress = super::http_client::current_upload_transfer();
+    let mut child = command.args(["--progress-bar", "--show-error", "--output", "NUL", "--connect-timeout", "15"])
+        .creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::piped())
+        .spawn().map_err(|err| format!("Could not start curl.exe: {err}"))?;
+    let stderr = child.stderr.take().expect("curl stderr was piped");
+    let reader = std::thread::spawn(move || {
+        let mut messages = String::new();
+        for row in std::io::BufReader::new(stderr).split(b'\r').map_while(Result::ok) {
+            for line in String::from_utf8_lossy(&row).lines().map(str::trim) {
+                if let Some(percent) = line.split_whitespace().last().and_then(|part| part.strip_suffix('%'))
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    if let Some(transfer) = &progress {
+                        let sent = (file_bytes as f64 * percent.clamp(0.0, 100.0) / 100.0) as u64;
+                        transfer.bytes_sent.store(sent, Ordering::Relaxed);
+                    }
+                } else if !line.is_empty() && messages.len() < 2048 {
+                    messages.push_str(line);
+                    messages.push(' ');
+                }
+            }
+        }
+        messages
+    });
+    let status = loop {
+        if upload_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("Upload cancelled by user".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("Could not monitor upload: {err}"));
+            }
+        }
+    };
+    let messages = reader.join().unwrap_or_default();
+    if status.success() { Ok(()) } else { Err(format!("Upload failed ({status}): {}", messages.trim())) }
+}
+
+pub(crate) fn ensure_http_ok(resp: &crate::uploader::http_client::HttpResponse, label: &str) -> Result<(), String> {
     if (200..300).contains(&resp.status) {
         Ok(())
     } else {
@@ -1417,6 +1507,73 @@ fn ensure_http_ok(resp: &crate::uploader::http_client::HttpResponse, label: &str
             resp.body_text().trim()
         ))
     }
+}
+
+fn upload_nextcloud(name: &str, mime: &str, bytes: &[u8], settings: &UploaderSettings) -> Result<String, String> {
+    let base = settings.nextcloud_url.trim().trim_end_matches('/');
+    let username = settings.nextcloud_username.trim();
+    let password = settings.nextcloud_password.trim();
+    if !base.starts_with("https://") || username.is_empty() || password.is_empty() {
+        return Err("Nextcloud requires an HTTPS server URL, username, and app password".into());
+    }
+    let folder = settings.nextcloud_folder.trim().trim_matches('/');
+    let parts = folder.split('/').filter(|part| !part.is_empty()).chain([name]);
+    if parts.clone().any(|part| matches!(part, "." | "..")) {
+        return Err("Nextcloud folder must be relative to your files".into());
+    }
+    let target_path = parts.clone().map(url_encode).collect::<Vec<_>>().join("/");
+    let raw_path = parts.collect::<Vec<_>>().join("/");
+    let target = format!("{base}/remote.php/dav/files/{}/{target_path}", url_encode(username));
+    let auth = format!("Basic {}", crate::uploader::crypto::base64_encode(format!("{username}:{password}").as_bytes()));
+    let headers = [
+        ("Authorization".to_string(), auth.clone()),
+        ("Content-Type".to_string(), mime.to_string()),
+        ("If-None-Match".to_string(), "*".to_string()),
+    ];
+    let uploaded = send_http_request("PUT", &target, &headers, bytes, 90_000)?;
+    ensure_http_ok(&uploaded, "Nextcloud upload")?;
+    if !settings.nextcloud_public_link {
+        return Ok(target);
+    }
+    let headers = [
+        ("Authorization".to_string(), auth),
+        ("OCS-APIRequest".to_string(), "true".to_string()),
+        ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+    ];
+    let form = format!("path={}&shareType=3&permissions=1", url_encode(&format!("/{raw_path}")));
+    let share = send_http_request("POST", &format!("{base}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json"), &headers, form.as_bytes(), 25_000)?;
+    ensure_http_ok(&share, "Nextcloud share link")?;
+    let json: serde_json::Value = serde_json::from_slice(&share.body).map_err(|err| err.to_string())?;
+    json["ocs"]["data"]["url"].as_str().map(str::to_string)
+        .ok_or_else(|| "Nextcloud uploaded the file but did not return a public link".into())
+}
+
+fn upload_box(name: &str, mime: &str, bytes: &[u8], settings: &UploaderSettings) -> Result<String, String> {
+    let token = settings.box_access_token.trim();
+    let folder = settings.box_folder_id.trim();
+    let folder = if folder.is_empty() { "0" } else { folder };
+    if token.is_empty() || !folder.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Box requires an access token and numeric folder ID".into());
+    }
+    let attributes = serde_json::json!({"name": name, "parent": {"id": folder}}).to_string();
+    let (content_type, body) = build_multipart_form("file", name, mime, bytes, &[("attributes", &attributes)]);
+    let auth = format!("Bearer {token}");
+    let headers = [("Authorization".to_string(), auth.clone()), ("Content-Type".to_string(), content_type)];
+    let uploaded = send_http_request("POST", "https://upload.box.com/api/2.0/files/content", &headers, &body, 90_000)?;
+    ensure_http_ok(&uploaded, "Box upload")?;
+    let json: serde_json::Value = serde_json::from_slice(&uploaded.body).map_err(|err| err.to_string())?;
+    let id = json["entries"][0]["id"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or("Box did not return the uploaded file ID")?;
+    if !settings.box_public_link {
+        return Ok(format!("https://app.box.com/file/{id}"));
+    }
+    let share = send_http_request("PUT", &format!("https://api.box.com/2.0/files/{id}?fields=shared_link"), &[
+        ("Authorization".to_string(), auth), ("Content-Type".to_string(), "application/json".to_string()),
+    ], br#"{"shared_link":{"access":"open"}}"#, 25_000)?;
+    ensure_http_ok(&share, "Box share link")?;
+    let json: serde_json::Value = serde_json::from_slice(&share.body).map_err(|err| err.to_string())?;
+    json["shared_link"]["url"].as_str().map(str::to_string)
+        .ok_or_else(|| "Box uploaded the file but did not return a public link".into())
 }
 
 fn guess_mime_type(path: &Path) -> &'static str {
