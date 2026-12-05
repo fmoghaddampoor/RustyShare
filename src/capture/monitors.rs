@@ -17,9 +17,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Screen-space rectangle in virtual desktop pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRect {
+    /// Left coordinate in virtual desktop pixels.
     pub x: i32,
+    /// Top coordinate in virtual desktop pixels.
     pub y: i32,
+    /// Number of horizontal pixels in the rectangle.
     pub width: u32,
+    /// Number of vertical pixels in the rectangle.
     pub height: u32,
 }
 
@@ -50,8 +54,8 @@ impl CaptureRect {
     pub fn from_points(x1: i32, y1: i32, x2: i32, y2: i32) -> Self {
         let left = x1.min(x2);
         let top = y1.min(y2);
-        let width = (x1 - x2).unsigned_abs().max(1);
-        let height = (y1 - y2).unsigned_abs().max(1);
+        let width = x1.abs_diff(x2).max(1);
+        let height = y1.abs_diff(y2).max(1);
         Self {
             x: left,
             y: top,
@@ -62,25 +66,29 @@ impl CaptureRect {
 
     /// Returns true if `(px, py)` lies inside this rectangle.
     pub fn contains_point(self, px: i32, py: i32) -> bool {
-        let right = self.x.saturating_add(self.width as i32);
-        let bottom = self.y.saturating_add(self.height as i32);
-        px >= self.x && px < right && py >= self.y && py < bottom
+        px >= self.x && self.x.abs_diff(px) < self.width
+            && py >= self.y && self.y.abs_diff(py) < self.height
     }
 
     /// Returns the intersection of `self` and `other`, or `None` if disjoint.
     pub fn intersect(self, other: CaptureRect) -> Option<CaptureRect> {
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
-        let r_self = self.x.saturating_add(self.width as i32);
-        let b_self = self.y.saturating_add(self.height as i32);
-        let r_other = other.x.saturating_add(other.width as i32);
-        let b_other = other.y.saturating_add(other.height as i32);
+        let r_self = i64::from(self.x) + i64::from(self.width);
+        let b_self = i64::from(self.y) + i64::from(self.height);
+        let r_other = i64::from(other.x) + i64::from(other.width);
+        let b_other = i64::from(other.y) + i64::from(other.height);
         let x1 = r_self.min(r_other);
         let y1 = b_self.min(b_other);
-        if x1 <= x0 || y1 <= y0 {
+        if x1 <= i64::from(x0) || y1 <= i64::from(y0) {
             return None;
         }
-        Some(CaptureRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+        Some(CaptureRect::new(
+            x0,
+            y0,
+            (x1 - i64::from(x0)) as u32,
+            (y1 - i64::from(y0)) as u32,
+        ))
     }
 }
 

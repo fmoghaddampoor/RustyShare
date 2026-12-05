@@ -1,5 +1,8 @@
+/// Audio playback controls and waveform data.
 pub mod audio_player;
+/// Animated GIF loading, seeking, playback, and trim export.
 pub mod gif_player;
+/// Video decoding, playback, and waveform extraction.
 pub mod video_player;
 
 pub use audio_player::{load_audio_pcm_stereo, AudioPlayer};

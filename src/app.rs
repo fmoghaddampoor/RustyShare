@@ -115,6 +115,15 @@ struct PendingVideoCountdown {
     start_at: Instant,
 }
 
+/// An upload awaiting confirmation, including the destination shown to the user.
+struct PendingUpload {
+    entry_id: String,
+    file_path: PathBuf,
+    copy_url: bool,
+    provider: crate::uploader::UploaderProvider,
+    preferences: UploadPreferences,
+}
+
 struct ViewDumpState {
     out_dir: PathBuf,
     step_idx: usize,
@@ -178,6 +187,8 @@ pub struct RustyShareApp {
     bg_job_tx: Sender<BackgroundJobResult>,
     bg_job_rx: Receiver<BackgroundJobResult>,
     upload_queue: UploadQueueManager,
+    pending_uploads: std::collections::VecDeque<PendingUpload>,
+    upload_results: std::collections::VecDeque<(String, String)>,
     watch_tracker: WatchFolderTracker,
     next_watch_poll_at: Instant,
     exiting: bool,
@@ -343,6 +354,8 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            pending_uploads: Default::default(),
+            upload_results: Default::default(),
             available_update: None,
             update_downloading: false,
             ffmpeg_installing: false,
@@ -502,6 +515,8 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            pending_uploads: Default::default(),
+            upload_results: Default::default(),
             available_update: None,
             update_downloading: false,
             ffmpeg_installing: false,
@@ -731,6 +746,9 @@ impl RustyShareApp {
                             self.tools_view.show_qr_for_text(&res.final_url);
                             self.show_dashboard(ctx, DashboardPage::Tools);
                         }
+                        if preferences.after_upload.show_result {
+                            self.upload_results.push_back((file_name.clone(), res.final_url));
+                        }
                         if let Some(dest_dir) = preferences.move_to_folder {
                             if let Some(ref src_p) = local_path {
                                 if src_p.exists() && std::fs::create_dir_all(&dest_dir).is_ok() {
@@ -873,7 +891,7 @@ impl RustyShareApp {
                     self.set_status(format!("Exported GIF: {}", entry.file_name));
                 }
                 BackgroundJobResult::ExportedGif(Err(err)) => {
-                    self.set_status(format!("MP4 to GIF conversion failed: {err}"));
+                    self.set_status(format!("GIF export failed: {err}"));
                 }
             }
         }
@@ -2487,7 +2505,14 @@ impl eframe::App for RustyShareApp {
             }
             WindowMode::MainDashboard => {
                 self.render_dashboard(ctx);
+                self.render_upload_dialogs(ctx);
             }
+        }
+
+        if self.mode == WindowMode::HiddenInTray
+            && (!self.pending_uploads.is_empty() || !self.upload_results.is_empty())
+        {
+            self.show_dashboard(ctx, self.dashboard_page.clone());
         }
 
         // Render always-on-top floating pinned snips and in-app dashboard toast overlay
@@ -3242,6 +3267,24 @@ impl RustyShareApp {
                                     let res = out_res
                                         .and_then(|out| trim_mp4_clip(&source, &out, start_secs, end_secs));
                                     let _ = tx.send(BackgroundJobResult::TrimmedMp4(res));
+                                });
+                                self.viewer = Some(viewer);
+                            }
+                            Some(MediaViewerEvent::TrimGif {
+                                player,
+                                first_frame,
+                                last_frame,
+                            }) => {
+                                let tx = self.bg_job_tx.clone();
+                                let out_res = self.settings.generate_output_path("gif");
+                                self.set_status("Trimming GIF in background...");
+                                thread::spawn(move || {
+                                    let res = out_res.and_then(|file_path| {
+                                        let (width, height) = player.dimensions();
+                                        let duration_secs = player.export_frames(&file_path, first_frame, last_frame)?;
+                                        Ok(PostProcessResult { file_path, width, height, duration_secs })
+                                    });
+                                    let _ = tx.send(BackgroundJobResult::ExportedGif(res));
                                 });
                                 self.viewer = Some(viewer);
                             }
@@ -4143,6 +4186,52 @@ impl RustyShareApp {
         }
     }
 
+    fn render_upload_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(upload) = self.pending_uploads.front() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let dialog = egui::Modal::new(egui::Id::new("confirm_upload")).show(ctx, |ui| {
+                ui.heading("Confirm upload");
+                ui.label(upload.file_path.display().to_string());
+                ui.label(format!("Destination: {}", upload.provider.label()));
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    confirm = ui.button("Upload").clicked();
+                });
+            });
+            if confirm {
+                if let Some(upload) = self.pending_uploads.pop_front() {
+                    self.queue_upload(upload);
+                }
+            } else if cancel || dialog.should_close() {
+                self.pending_uploads.pop_front();
+                self.set_status("Upload cancelled");
+            }
+        } else if let Some((file_name, url)) = self.upload_results.front().cloned() {
+            let mut close = false;
+            let dialog = egui::Modal::new(egui::Id::new("upload_result")).show(ctx, |ui| {
+                ui.heading("Upload complete");
+                ui.label(file_name);
+                ui.label(&url);
+                ui.horizontal(|ui| {
+                    if ui.button("Copy link").clicked() {
+                        match copy_text_to_clipboard(&url) {
+                            Ok(()) => self.set_status("Copied upload link"),
+                            Err(err) => self.set_status(format!("Could not copy link: {err}")),
+                        }
+                    }
+                    if ui.button("Open link").clicked() {
+                        win32_window::open_url_in_browser(&url);
+                    }
+                    close = ui.button("Done").clicked();
+                });
+            });
+            if close || dialog.should_close() {
+                self.upload_results.pop_front();
+            }
+        }
+    }
+
     fn spawn_upload_job(&mut self, entry_id: String, file_path: PathBuf, copy_url: bool) {
         self.spawn_upload_job_with_options(entry_id, file_path, copy_url, UploadPreferences {
             after_upload: self.settings.after_upload.clone(),
@@ -4162,14 +4251,26 @@ impl RustyShareApp {
         copy_url: bool,
         mut preferences: UploadPreferences,
     ) {
+        let kind = crate::uploader::UploadContentKind::from_path(&file_path);
+        let provider = preferences.provider.unwrap_or_else(|| {
+            crate::uploader::resolve_provider_for_kind(&self.settings.uploader, kind)
+        });
+        preferences.provider = Some(provider);
+        let upload = PendingUpload { entry_id, file_path, copy_url, provider, preferences };
+        if self.settings.confirm_before_upload && provider != crate::uploader::UploaderProvider::None {
+            self.pending_uploads.push_back(upload);
+        } else {
+            self.queue_upload(upload);
+        }
+    }
+
+    fn queue_upload(&mut self, upload: PendingUpload) {
+        let PendingUpload { entry_id, file_path, copy_url, provider, preferences } = upload;
         let mut up_settings = self.settings.uploader.clone();
         let short_settings = self.settings.url_shortener.clone();
         let shortener_api_key = self.settings.shortener_api_key.clone();
         let shortener_endpoint_url = self.settings.shortener_endpoint_url.clone();
         let tx = self.bg_job_tx.clone();
-        let kind = crate::uploader::UploadContentKind::from_path(&file_path);
-        let provider = preferences.provider.unwrap_or_else(|| crate::uploader::resolve_provider_for_kind(&up_settings, kind));
-        preferences.provider = Some(provider);
         up_settings.provider = provider;
         up_settings.text_provider = None;
         up_settings.file_provider = None;
@@ -4405,6 +4506,47 @@ impl RustyShareApp {
             WorkflowActionKind::RecordGifRegion => {
                 self.schedule_or_open_capture_overlay(ctx, CaptureOverlayPurpose::PickGifRegion);
             }
+            WorkflowActionKind::CaptureCustomRegion
+            | WorkflowActionKind::RecordVideoCustomRegion
+            | WorkflowActionKind::RecordGifCustomRegion => {
+                if let Some(rect) = wf.region.intersect(get_virtual_screen_rect()) {
+                    match wf.action {
+                        WorkflowActionKind::CaptureCustomRegion => self.capture_non_interactive(ctx, "region", Some(rect), None),
+                        WorkflowActionKind::RecordVideoCustomRegion => self.begin_video_recording(ctx, rect, None),
+                        _ => self.begin_gif_recording(ctx, rect, None),
+                    }
+                } else {
+                    self.active_hotkey_override = None;
+                    self.set_status("The custom region is outside the desktop");
+                }
+            }
+            WorkflowActionKind::RecordVideoActiveWindow | WorkflowActionKind::RecordGifActiveWindow => {
+                let visible_rect = crate::capture::get_active_window_rect().and_then(|rect| {
+                    rect.intersect(get_virtual_screen_rect()).ok_or_else(|| "The window is outside the desktop".to_owned())
+                });
+                match visible_rect {
+                    Ok(rect) if wf.action == WorkflowActionKind::RecordVideoActiveWindow => {
+                        self.begin_video_recording(ctx, rect, None);
+                    }
+                    Ok(rect) => self.begin_gif_recording(ctx, rect, None),
+                    Err(err) => {
+                        self.active_hotkey_override = None;
+                        self.set_status(format!("Could not record the active window: {err}"));
+                    }
+                }
+            }
+            WorkflowActionKind::RecordVideoLastRegion | WorkflowActionKind::RecordGifLastRegion => {
+                let video = wf.action == WorkflowActionKind::RecordVideoLastRegion;
+                match self.last_capture_region.and_then(|r| r.intersect(get_virtual_screen_rect())) {
+                    Some(rect) if video => self.begin_video_recording(ctx, rect, None),
+                    Some(rect) => self.begin_gif_recording(ctx, rect, None),
+                    None => self.schedule_or_open_capture_overlay(ctx, if video {
+                        CaptureOverlayPurpose::PickVideoRegion
+                    } else {
+                        CaptureOverlayPurpose::PickGifRegion
+                    }),
+                }
+            }
             WorkflowActionKind::RecordAudio => {
                 self.begin_audio_recording(ctx);
             }
@@ -4442,6 +4584,20 @@ impl RustyShareApp {
             WorkflowActionKind::UploadClipboard => {
                 self.active_hotkey_override = None;
                 self.upload_clipboard_content();
+            }
+            WorkflowActionKind::UploadText | WorkflowActionKind::UploadFromUrl => {
+                self.active_hotkey_override = None;
+                if wf.action == WorkflowActionKind::UploadText {
+                    self.upload_text_modal = Some(String::new());
+                } else {
+                    self.upload_url_modal = Some(String::new());
+                }
+                self.show_dashboard(ctx, self.dashboard_page.clone());
+            }
+            WorkflowActionKind::OpenUploadQueue => {
+                self.active_hotkey_override = None;
+                self.tools_view.active_tab = ToolsTab::UploadQueue;
+                self.show_dashboard(ctx, DashboardPage::Tools);
             }
             WorkflowActionKind::OpenLastInEditor => {
                 self.active_hotkey_override = None;

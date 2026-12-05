@@ -4,6 +4,7 @@ use crate::tools::{ImageEffectLayer, ImageEffectPreset, NamedEffectPreset};
 use crate::uploader::{UploaderSettings, UrlShortenerSettings, WatchFolderRule};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -114,6 +115,8 @@ impl UrlCopyFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AfterUploadTasks {
+    /// Display the uploaded link with copy and open actions.
+    pub show_result: bool,
     pub copy_url_format: UrlCopyFormat,
     pub open_url_in_browser: bool,
     pub show_qr_after_upload: bool,
@@ -688,6 +691,9 @@ pub struct AppSettings {
     pub after_capture: AfterCaptureTasks,
     #[serde(default)]
     pub after_upload: AfterUploadTasks,
+    /// Ask for confirmation before queueing an upload to the configured destination.
+    #[serde(default)]
+    pub confirm_before_upload: bool,
     #[serde(default)]
     pub tray_left_click: TrayClickAction,
     #[serde(default = "default_tray_middle_click")]
@@ -766,6 +772,7 @@ impl Default for AppSettings {
             ocr_auto_copy: false,
             after_capture: AfterCaptureTasks::default(),
             after_upload: AfterUploadTasks::default(),
+            confirm_before_upload: false,
             tray_left_click: TrayClickAction::OpenDashboard,
             tray_middle_click: TrayClickAction::CaptureRegion,
             tray_double_click: TrayClickAction::OpenDashboard,
@@ -921,7 +928,9 @@ impl AppSettings {
         let target_dir = if sub_raw.is_empty() {
             self.output_directory.clone()
         } else {
-            let expanded = now.format(sub_raw).to_string();
+            let mut expanded = String::new();
+            write!(&mut expanded, "{}", now.format(sub_raw))
+                .map_err(|_| "Invalid date format in the output subfolder template".to_string())?;
             let mut dir = self.output_directory.clone();
             for part in expanded.split(['/', '\\']) {
                 let clean = sanitize_filename_token_allow_empty(part, 64);
@@ -991,27 +1000,25 @@ pub fn sanitize_filename_token(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Expands ShareX-style custom tokens (`%t`, `%pn`, `%i`, `%width`, `%height`, `%ra`, `%rn`, `%ul`) alongside `chrono` tokens.
+/// Expands ShareX-style and `chrono` tokens, using a timestamp if the date format is invalid.
 pub fn expand_filename_template(
     template: &str,
     now: DateTime<Local>,
     ctx: &FilenameContext,
     counter: u32,
 ) -> String {
-    let title = sanitize_filename_token(ctx.window_title.as_deref().unwrap_or("Desktop"), 48);
-    let proc_name = sanitize_filename_token(ctx.process_name.as_deref().unwrap_or("RustyShare"), 32);
+    static TOKENS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"%%|%width|%height|%pn|%t|%i|%ra|%rn|%ul").unwrap()
+    });
+    let title = sanitize_filename_token(ctx.window_title.as_deref().unwrap_or("Desktop"), 48)
+        .replace('%', "%%");
+    let proc_name = sanitize_filename_token(ctx.process_name.as_deref().unwrap_or("RustyShare"), 32)
+        .replace('%', "%%");
     let width_s = ctx.width.to_string();
     let height_s = ctx.height.to_string();
     let idx_s = format!("{counter:04}");
 
-    let mut out = template
-        .replace("%width", &width_s)
-        .replace("%height", &height_s)
-        .replace("%pn", &proc_name)
-        .replace("%t", &title)
-        .replace("%i", &idx_s);
-
-    if out.contains("%ra") || out.contains("%rn") || out.contains("%ul") {
+    let (ra, rn, ul) = if ["%ra", "%rn", "%ul"].into_iter().any(|token| template.contains(token)) {
         let u = uuid::Uuid::new_v4();
         let hex = u.simple().to_string();
         let ul = &hex[..8];
@@ -1023,10 +1030,26 @@ pub fn expand_filename_template(
             n /= ALNUM.len() as u128;
         }
         let rn = format!("{:06}", (u.as_u128() % 1_000_000) as u32);
-        out = out.replace("%ra", &ra).replace("%rn", &rn).replace("%ul", ul);
-    }
+        (ra, rn, ul.to_owned())
+    } else {
+        Default::default()
+    };
 
-    let formatted = now.format(&out).to_string();
+    let out = TOKENS.replace_all(template, |captures: &regex::Captures<'_>| match &captures[0] {
+        "%width" => width_s.as_str(),
+        "%height" => height_s.as_str(),
+        "%pn" => proc_name.as_str(),
+        "%t" => title.as_str(),
+        "%i" => idx_s.as_str(),
+        "%ra" => ra.as_str(),
+        "%rn" => rn.as_str(),
+        "%ul" => ul.as_str(),
+        _ => "%%",
+    });
+    let mut formatted = String::new();
+    if write!(&mut formatted, "{}", now.format(&out)).is_err() {
+        formatted = format!("RustyShare_{}_{idx_s}", now.format("%Y-%m-%d_%H-%M-%S"));
+    }
     sanitize_filename_token(&formatted, 120)
 }
 

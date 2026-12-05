@@ -30,6 +30,10 @@ pub enum ToolsTab {
     Combiner,
     Splitter,
     Effects,
+    /// Remove a connected background color and export a transparent PNG.
+    BackgroundRemover,
+    /// Layered raster editing and editable project files.
+    PhotoEditor,
     AutoCapture,
     ColorPicker,
     HashCheck,
@@ -69,6 +73,8 @@ pub enum ToolsViewEvent {
 /// UI state for ShareX Section 2 utilities (QR Code, Combiner, Splitter/Thumbnails, Effects, Auto Capture).
 pub struct ToolsViewState {
     pub active_tab: ToolsTab,
+    background_remover: super::background_remover::BackgroundRemover,
+    photo_editor: super::photo_editor::PhotoEditor,
     clipboard_viewer: super::system_tools::ClipboardViewer,
     network_monitor: super::system_tools::NetworkMonitor,
     qr_input: String,
@@ -150,6 +156,8 @@ impl ToolsViewState {
             clipboard_viewer: Default::default(),
             network_monitor: Default::default(),
             active_tab: ToolsTab::QrCode,
+            background_remover: Default::default(),
+            photo_editor: Default::default(),
             qr_input: "https://github.com/fmoghaddampoor/RustyShare".to_string(),
             qr_module_px: 8,
             qr_preview_tex: None,
@@ -319,6 +327,12 @@ impl ToolsViewState {
                 "Auto Capture (Timelapse)",
                 "Repeatedly capture a screen region or full monitor on a timed interval.",
             );
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::BackgroundRemover,
+                "Background Remover", "Remove an image background",
+                "Sample a connected background color and export a transparent PNG.");
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::PhotoEditor,
+                "Photo Editor", "Edit images in layers",
+                "Arrange image layers, apply masks, and save a project or export a PNG.");
             tab_btn(
                 ui,
                 palette,
@@ -445,6 +459,8 @@ impl ToolsViewState {
                     ToolsTab::Effects => {
                         event = self.render_effects_tab(ui, palette, settings);
                     }
+                    ToolsTab::BackgroundRemover => self.background_remover.render(ui),
+                    ToolsTab::PhotoEditor => self.photo_editor.render(ui),
                     ToolsTab::AutoCapture => {
                         event = self.render_auto_capture_tab(
                             ui,

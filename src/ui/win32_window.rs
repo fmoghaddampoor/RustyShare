@@ -619,10 +619,16 @@ pub fn install_ocr_language_pack_elevated(tag: &str) {
     }
 }
 
-/// Opens an HTTP/HTTPS URL in the user's default web browser.
+/// Opens a web or email link using the corresponding Windows default app.
 pub fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    let Some((scheme, destination)) = trimmed.split_once(':') else { return };
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    let email = scheme.eq_ignore_ascii_case("mailto");
+    if trimmed.chars().any(char::is_control)
+        || !(web && destination.strip_prefix("//").is_some_and(|host| !host.is_empty())
+            || email && !destination.is_empty())
+    {
         return;
     }
     let op = HSTRING::from("open");

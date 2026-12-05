@@ -1,7 +1,12 @@
+/// Text and image clipboard access.
 pub mod clipboard;
+/// Desktop Duplication capture and frame acquisition.
 pub mod dxgi;
+/// Monitor, cursor, and window geometry in virtual desktop pixels.
 pub mod monitors;
+/// Windows screen capture and image file output.
 pub mod screen;
+/// Scrolling capture, frame alignment, and stitching.
 pub mod scrolling;
 
 pub use clipboard::{

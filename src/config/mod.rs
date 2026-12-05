@@ -1,5 +1,8 @@
+/// Serializable bindings, workflow actions, and key conversion.
 pub mod hotkeys;
+/// Localized app labels.
 pub mod i18n;
+/// Persistent settings, defaults, and output naming.
 pub mod settings;
 
 pub use hotkeys::{

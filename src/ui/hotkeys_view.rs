@@ -437,6 +437,18 @@ impl HotkeysViewState {
                             remove_wf_id = Some(wf.id.clone());
                         }
                     });
+                    if matches!(wf.action, WorkflowActionKind::CaptureCustomRegion
+                        | WorkflowActionKind::RecordVideoCustomRegion
+                        | WorkflowActionKind::RecordGifCustomRegion)
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Desktop pixels");
+                            changed |= ui.add(egui::DragValue::new(&mut wf.region.x).prefix("X ")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut wf.region.y).prefix("Y ")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut wf.region.width).prefix("Width ").range(1..=u32::MAX)).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut wf.region.height).prefix("Height ").range(1..=u32::MAX)).changed();
+                        });
+                    }
                     if self.editing_workflow_override_id.as_deref() == Some(wf.id.as_str()) {
                         ui.add_space(6.0);
                         let mut close = false;

@@ -32,6 +32,15 @@ pub enum MediaViewerEvent {
         start_secs: f64,
         end_secs: f64,
     },
+    /// Save a selected range of the currently decoded GIF.
+    TrimGif {
+        /// Shared decoded GIF frames for the background export.
+        player: GifPlayer,
+        /// First zero-based frame to include.
+        first_frame: usize,
+        /// Last zero-based frame to include.
+        last_frame: usize,
+    },
     ConvertVideoToGif {
         source: PathBuf,
         start_secs: f64,
@@ -53,6 +62,7 @@ enum LoadedMedia {
         player: GifPlayer,
         texture: TextureHandle,
         last_frame_idx: usize,
+        trim_range: Option<(usize, usize)>,
     },
     Video {
         player: VideoPlayer,
@@ -101,6 +111,7 @@ impl MediaViewerState {
                         player,
                         texture: tex,
                         last_frame_idx: idx,
+                        trim_range: None,
                     }
                 }
                 Err(err) => LoadedMedia::LoadError(format!("Failed to open GIF: {err}")),
@@ -558,6 +569,7 @@ impl MediaViewerState {
                 player,
                 texture,
                 last_frame_idx,
+                trim_range,
             } => {
                 let dt = ctx.input(|i| i.unstable_dt) as f64;
                 if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
@@ -572,7 +584,7 @@ impl MediaViewerState {
                 }
 
                 // Video/GIF canvas
-                let ctrl_h = 54.0;
+                let ctrl_h = if trim_range.is_some() { 112.0 } else { 60.0 };
                 let canvas_h = (ui.available_height() - ctrl_h).max(160.0);
                 let avail = Vec2::new(ui.available_width(), canvas_h);
                 let tex_size = texture.size_vec2();
@@ -673,7 +685,29 @@ impl MediaViewerState {
                                     player.speed = spd;
                                 }
                             }
+                            if ui.button("Trim GIF").clicked() {
+                                *trim_range = if trim_range.is_some() {
+                                    None
+                                } else {
+                                    Some((1, player.frame_count()))
+                                };
+                            }
                         });
+                        if let Some((first, last)) = trim_range {
+                            ui.horizontal(|ui| {
+                                ui.label("First frame");
+                                ui.add(egui::DragValue::new(first).range(1..=*last));
+                                ui.label("Last frame");
+                                ui.add(egui::DragValue::new(last).range(*first..=player.frame_count()));
+                                if ui.button("Save trimmed GIF").clicked() {
+                                    event = Some(MediaViewerEvent::TrimGif {
+                                        player: player.clone(),
+                                        first_frame: *first - 1,
+                                        last_frame: *last - 1,
+                                    });
+                                }
+                            });
+                        }
                     });
             }
             LoadedMedia::Video {

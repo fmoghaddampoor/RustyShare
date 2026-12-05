@@ -16,6 +16,8 @@ pub enum OAuthProvider {
     Dropbox,
     OneDrive,
     GoogleDrive,
+    /// Google OAuth with the Cloud Storage object write scope.
+    GoogleCloudStorage,
 }
 
 impl OAuthProvider {
@@ -25,6 +27,7 @@ impl OAuthProvider {
             UploaderProvider::Dropbox => Some(Self::Dropbox),
             UploaderProvider::OneDrive => Some(Self::OneDrive),
             UploaderProvider::GoogleDrive => Some(Self::GoogleDrive),
+            UploaderProvider::GoogleCloudStorage => Some(Self::GoogleCloudStorage),
             _ => None,
         }
     }
@@ -36,6 +39,7 @@ impl OAuthProvider {
             OAuthProvider::Dropbox => "Dropbox",
             OAuthProvider::OneDrive => "Microsoft OneDrive",
             OAuthProvider::GoogleDrive => "Google Drive",
+            OAuthProvider::GoogleCloudStorage => "Google Cloud Storage",
         }
     }
 }
@@ -126,6 +130,9 @@ pub fn build_authorize_url(
         ),
         OAuthProvider::GoogleDrive => format!(
             "https://accounts.google.com/o/oauth2/v2/auth?client_id={cid}&redirect_uri={redir}&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file&access_type=offline&prompt=consent&state={st}"
+        ),
+        OAuthProvider::GoogleCloudStorage => format!(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={cid}&redirect_uri={redir}&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdevstorage.read_write&access_type=offline&prompt=consent&state={st}"
         ),
     }
 }
@@ -285,7 +292,7 @@ fn request_token(
         OAuthProvider::Imgur => "https://api.imgur.com/oauth2/token",
         OAuthProvider::Dropbox => "https://api.dropboxapi.com/oauth2/token",
         OAuthProvider::OneDrive => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        OAuthProvider::GoogleDrive => "https://oauth2.googleapis.com/token",
+        OAuthProvider::GoogleDrive | OAuthProvider::GoogleCloudStorage => "https://oauth2.googleapis.com/token",
     };
     form.push_str(&format!("&client_id={}", url_encode(client_id.trim())));
     if !client_secret.trim().is_empty() {

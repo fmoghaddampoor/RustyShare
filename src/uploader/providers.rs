@@ -33,6 +33,10 @@ pub enum UploaderProvider {
     Dropbox,
     OneDrive,
     GoogleDrive,
+    /// Upload to a Google Cloud Storage bucket using a Storage access token.
+    GoogleCloudStorage,
+    /// Upload a photo or video to an Immich server.
+    Immich,
     GitHubGist,
     Pastebin,
     DiscordWebhook,
@@ -60,6 +64,8 @@ impl UploaderProvider {
             UploaderProvider::Dropbox,
             UploaderProvider::OneDrive,
             UploaderProvider::GoogleDrive,
+            UploaderProvider::GoogleCloudStorage,
+            UploaderProvider::Immich,
             UploaderProvider::GitHubGist,
             UploaderProvider::Pastebin,
             UploaderProvider::DiscordWebhook,
@@ -87,6 +93,8 @@ impl UploaderProvider {
             UploaderProvider::Dropbox => "Dropbox",
             UploaderProvider::OneDrive => "Microsoft OneDrive",
             UploaderProvider::GoogleDrive => "Google Drive",
+            UploaderProvider::GoogleCloudStorage => "Google Cloud Storage",
+            UploaderProvider::Immich => "Immich",
             UploaderProvider::GitHubGist => "GitHub Gist",
             UploaderProvider::Pastebin => "Pastebin",
             UploaderProvider::DiscordWebhook => "Discord Webhook",
@@ -268,6 +276,7 @@ impl UploaderSettings {
             Dropbox => &mut self.dropbox_access_token,
             OneDrive => &mut self.onedrive_access_token,
             GoogleDrive => &mut self.gdrive_access_token,
+            GoogleCloudStorage => &mut self.extra_destinations.gcs_access_token,
         }
     }
 }
@@ -539,6 +548,12 @@ pub fn upload_file_for_kind(
         UploaderProvider::Dropbox => upload_dropbox(&file_name, &file_bytes, settings)?,
         UploaderProvider::OneDrive => upload_onedrive(&file_name, mime, &file_bytes, settings)?,
         UploaderProvider::GoogleDrive => upload_google_drive(&file_name, mime, &file_bytes, settings)?,
+        UploaderProvider::GoogleCloudStorage => super::extra_destinations::upload_google_cloud_storage(
+            &file_name, mime, &file_bytes, &settings.extra_destinations,
+        )?,
+        UploaderProvider::Immich => super::extra_destinations::upload_immich(
+            &file_name, mime, &file_bytes, &settings.extra_destinations,
+        )?,
         UploaderProvider::GitHubGist => upload_github_gist(&file_name, &file_bytes, settings)?,
         UploaderProvider::Pastebin => upload_pastebin(&file_name, &file_bytes, settings)?,
         UploaderProvider::DiscordWebhook => {

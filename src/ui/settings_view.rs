@@ -1433,6 +1433,12 @@ impl SettingsViewState {
                         )
                         .changed();
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= styled_checkbox(ui, palette, &mut settings.confirm_before_upload,
+                            "Confirm before uploading").changed();
+                        changed |= styled_checkbox(ui, palette, &mut settings.after_upload.show_result,
+                            "Show upload result").changed();
+                    });
 
                     ui.add_space(6.0);
                     match settings.uploader.provider {
@@ -1631,6 +1637,26 @@ impl SettingsViewState {
                             if ui.button("Sign In with Google Drive OAuth (Browser)...").clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::GoogleDrive));
                             }
+                        }
+                        UploaderProvider::GoogleCloudStorage => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Bucket", &mut extra.gcs_bucket,
+                                "Google Cloud Storage bucket", "Enter the bucket name.");
+                            changed |= text_row(ui, "Object prefix", &mut extra.gcs_prefix,
+                                "Optional object path prefix", "For example, captures/desktop.");
+                            changed |= secret_row(ui, "Access token", &mut extra.gcs_access_token,
+                                "Google Cloud Storage OAuth token", "Use a token with the devstorage.read_write scope.");
+                            if ui.button("Sign in to Google Cloud Storage").clicked() {
+                                event = Some(SettingsEvent::StartOAuth(OAuthProvider::GoogleCloudStorage));
+                            }
+                        }
+                        UploaderProvider::Immich => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Server URL", &mut extra.immich_url,
+                                "Immich web app URL", "For example, https://photos.example.com.");
+                            changed |= secret_row(ui, "API key", &mut extra.immich_api_key,
+                                "Immich API key", "Allow asset upload and, for public links, shared-link creation.");
+                            changed |= ui.checkbox(&mut extra.immich_public_link, "Create a public link").changed();
                         }
                         UploaderProvider::GitHubGist => {
                             changed |= secret_row(

@@ -1,4 +1,6 @@
+/// Editable annotations, selections, and transformations.
 pub mod model;
+/// Drawing text and annotations into raster images.
 pub mod rasterizer;
 
 pub use model::{

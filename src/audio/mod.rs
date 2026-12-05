@@ -1,7 +1,12 @@
+/// Windows audio endpoint enumeration and default-device selection.
 pub mod devices;
+/// PCM mixing, gain adjustment, and audio level measurement.
 pub mod mixer;
+/// Audio output for the media viewers.
 pub mod playback;
+/// Built-in and user-supplied capture and upload sounds.
 pub mod sounds;
+/// Desktop loopback and microphone capture through WASAPI.
 pub mod wasapi_capture;
 
 pub use devices::{

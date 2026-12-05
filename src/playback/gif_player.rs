@@ -1,8 +1,9 @@
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, RgbaImage};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Single decoded frame of an animated GIF with its display duration in seconds.
 #[derive(Debug, Clone)]
@@ -12,8 +13,9 @@ pub struct GifFrameData {
 }
 
 /// Built-in animated GIF decoder and frame-accurate replayer.
+#[derive(Clone)]
 pub struct GifPlayer {
-    frames: Vec<GifFrameData>,
+    frames: Arc<[GifFrameData]>,
     cumulative_secs: Vec<f64>,
     total_duration_secs: f64,
     current_index: usize,
@@ -61,7 +63,7 @@ impl GifPlayer {
         }
 
         Ok(Self {
-            frames,
+            frames: frames.into(),
             cumulative_secs,
             total_duration_secs: running.max(0.02),
             current_index: 0,
@@ -138,6 +140,40 @@ impl GifPlayer {
         self.frames.len()
     }
 
+    /// Exports an inclusive frame range using the composited frames and their playback delays.
+    pub fn export_frames(&self, path: &Path, first: usize, last: usize) -> Result<f64, String> {
+        let frames = self
+            .frames
+            .get(first..=last)
+            .filter(|frames| !frames.is_empty())
+            .ok_or_else(|| "Invalid GIF frame range".to_string())?;
+        let (width, height) = self.dimensions();
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|err| format!("Could not create {}: {err}", path.display()))?;
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            let mut encoder = gif::Encoder::new(&mut writer, width as u16, height as u16, &[])?;
+            encoder.set_repeat(gif::Repeat::Infinite)?;
+            for source in frames {
+                let mut pixels = source.image.as_raw().clone();
+                let mut frame =
+                    gif::Frame::from_rgba_speed(width as u16, height as u16, &mut pixels, 10);
+                frame.delay = (source.delay_secs * 100.0).round() as u16;
+                frame.dispose = gif::DisposalMethod::Background;
+                encoder.write_frame(&frame)?;
+            }
+            encoder.into_inner()?.flush()?;
+            Ok::<_, gif::EncodingError>(frames.iter().map(|frame| frame.delay_secs).sum())
+        })();
+        result.map_err(|err| {
+            let _ = std::fs::remove_file(path);
+            format!("Could not write {}: {err}", path.display())
+        })
+    }
+
     /// Returns approximate elapsed playback time in seconds.
     pub fn elapsed_secs(&self) -> f64 {
         self.cumulative_secs
@@ -156,5 +192,45 @@ impl GifPlayer {
     pub fn dimensions(&self) -> (u32, u32) {
         let img = self.current_frame();
         (img.width(), img.height())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Delay, Frame, Rgba};
+
+    #[test]
+    fn trim_keeps_frame_order_delays_and_transparency() {
+        let input = std::env::temp_dir().join(format!("{}.gif", uuid::Uuid::new_v4()));
+        let output = std::env::temp_dir().join(format!("{}.gif", uuid::Uuid::new_v4()));
+        let make_frame = |red, delay| {
+            let mut pixels = RgbaImage::from_pixel(2, 1, Rgba([red, 0, 0, 255]));
+            pixels.put_pixel(1, 0, Rgba([0, 0, 0, 0]));
+            Frame::from_parts(pixels, 0, 0, Delay::from_numer_denom_ms(delay, 1))
+        };
+        let mut encoder = image::codecs::gif::GifEncoder::new(File::create(&input).unwrap());
+        encoder
+            .encode_frames([
+                make_frame(25, 40),
+                make_frame(100, 80),
+                make_frame(200, 120),
+            ])
+            .unwrap();
+        drop(encoder);
+
+        let player = GifPlayer::load(&input).unwrap();
+        assert_eq!(player.export_frames(&output, 1, 2), Ok(0.2));
+        assert!(player.export_frames(&output, 0, 0).is_err());
+        let mut trimmed = GifPlayer::load(&output).unwrap();
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+
+        assert_eq!(trimmed.frame_count(), 2);
+        assert_eq!(trimmed.total_duration_secs(), 0.2);
+        assert_eq!(trimmed.current_frame().get_pixel(0, 0).0, [100, 0, 0, 255]);
+        trimmed.seek_frame(1);
+        assert_eq!(trimmed.current_frame().get_pixel(0, 0).0, [200, 0, 0, 255]);
+        assert_eq!(trimmed.current_frame().get_pixel(1, 0).0[3], 0);
     }
 }

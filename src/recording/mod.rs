@@ -1,8 +1,14 @@
+/// Audio-only recording and WAV or M4A export.
 pub mod audio_only;
+/// Screen capture and encoding for animated GIF recordings.
 pub mod gif_recorder;
+/// Input, webcam, and live drawing overlays for recordings.
 pub mod overlays;
+/// Video trimming, conversion, and contact-sheet export.
 pub mod postprocess;
+/// Video capture and Media Foundation or FFmpeg encoding.
 pub mod video_mp4;
+/// Windows camera enumeration and frame capture.
 pub mod webcam;
 
 use crate::audio::AudioControlCmd;

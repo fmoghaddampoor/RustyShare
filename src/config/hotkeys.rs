@@ -203,6 +203,8 @@ pub enum WorkflowActionKind {
     CaptureFullscreen,
     CaptureMonitor,
     CaptureActiveWindow,
+    /// Capture a rectangle configured in the workflow.
+    CaptureCustomRegion,
     ScrollingCapture,
     ScreenRuler,
     ScanQrRegion,
@@ -211,13 +213,31 @@ pub enum WorkflowActionKind {
     PinRegion,
     RecordVideoRegion,
     RecordVideoFullscreen,
+    /// Start video recording at the visible bounds of the foreground window.
+    RecordVideoActiveWindow,
+    /// Start video recording at the previous selection or prompt for a region.
+    RecordVideoLastRegion,
+    /// Record video from a rectangle configured in the workflow.
+    RecordVideoCustomRegion,
     RecordGifRegion,
+    /// Start GIF recording at the visible bounds of the foreground window.
+    RecordGifActiveWindow,
+    /// Start GIF recording at the previous selection or prompt for a region.
+    RecordGifLastRegion,
+    /// Record GIF frames from a rectangle configured in the workflow.
+    RecordGifCustomRegion,
     RecordAudio,
     StopRecording,
     TogglePauseRecording,
     ToggleAutoCapture,
     UploadClipboard,
     UploadFile,
+    /// Open the new text upload dialog.
+    UploadText,
+    /// Open the dialog for downloading and uploading a URL.
+    UploadFromUrl,
+    /// Show transfer progress, results, and cancellation controls.
+    OpenUploadQueue,
     OpenLastInEditor,
 }
 
@@ -231,6 +251,7 @@ impl WorkflowActionKind {
             WorkflowActionKind::CaptureFullscreen,
             WorkflowActionKind::CaptureMonitor,
             WorkflowActionKind::CaptureActiveWindow,
+            WorkflowActionKind::CaptureCustomRegion,
             WorkflowActionKind::ScrollingCapture,
             WorkflowActionKind::ScreenRuler,
             WorkflowActionKind::ScanQrRegion,
@@ -239,13 +260,22 @@ impl WorkflowActionKind {
             WorkflowActionKind::PinRegion,
             WorkflowActionKind::RecordVideoRegion,
             WorkflowActionKind::RecordVideoFullscreen,
+            WorkflowActionKind::RecordVideoActiveWindow,
+            WorkflowActionKind::RecordVideoLastRegion,
+            WorkflowActionKind::RecordVideoCustomRegion,
             WorkflowActionKind::RecordGifRegion,
+            WorkflowActionKind::RecordGifActiveWindow,
+            WorkflowActionKind::RecordGifLastRegion,
+            WorkflowActionKind::RecordGifCustomRegion,
             WorkflowActionKind::RecordAudio,
             WorkflowActionKind::StopRecording,
             WorkflowActionKind::TogglePauseRecording,
             WorkflowActionKind::ToggleAutoCapture,
             WorkflowActionKind::UploadClipboard,
             WorkflowActionKind::UploadFile,
+            WorkflowActionKind::UploadText,
+            WorkflowActionKind::UploadFromUrl,
+            WorkflowActionKind::OpenUploadQueue,
             WorkflowActionKind::OpenLastInEditor,
         ]
     }
@@ -259,6 +289,7 @@ impl WorkflowActionKind {
             WorkflowActionKind::CaptureFullscreen => "Capture Fullscreen",
             WorkflowActionKind::CaptureMonitor => "Capture Target Monitor",
             WorkflowActionKind::CaptureActiveWindow => "Capture Active Window",
+            WorkflowActionKind::CaptureCustomRegion => "Capture Custom Region",
             WorkflowActionKind::ScrollingCapture => "Scrolling Capture",
             WorkflowActionKind::ScreenRuler => "Screen Ruler",
             WorkflowActionKind::ScanQrRegion => "Scan QR Code (Region)",
@@ -267,13 +298,22 @@ impl WorkflowActionKind {
             WorkflowActionKind::PinRegion => "Pin Region to Screen",
             WorkflowActionKind::RecordVideoRegion => "Record Video (Region)",
             WorkflowActionKind::RecordVideoFullscreen => "Record Video (Fullscreen)",
+            WorkflowActionKind::RecordVideoActiveWindow => "Record Video (Active Window)",
+            WorkflowActionKind::RecordVideoLastRegion => "Record Video (Last Region)",
+            WorkflowActionKind::RecordVideoCustomRegion => "Record Video (Custom Region)",
             WorkflowActionKind::RecordGifRegion => "Record GIF (Region)",
+            WorkflowActionKind::RecordGifActiveWindow => "Record GIF (Active Window)",
+            WorkflowActionKind::RecordGifLastRegion => "Record GIF (Last Region)",
+            WorkflowActionKind::RecordGifCustomRegion => "Record GIF (Custom Region)",
             WorkflowActionKind::RecordAudio => "Record Audio Only",
             WorkflowActionKind::StopRecording => "Stop Active Recording",
             WorkflowActionKind::TogglePauseRecording => "Pause / Resume Recording",
             WorkflowActionKind::ToggleAutoCapture => "Toggle Auto Capture",
             WorkflowActionKind::UploadClipboard => "Upload Clipboard",
             WorkflowActionKind::UploadFile => "Upload File...",
+            WorkflowActionKind::UploadText => "Upload Text...",
+            WorkflowActionKind::UploadFromUrl => "Upload From URL...",
+            WorkflowActionKind::OpenUploadQueue => "Open Upload Queue",
             WorkflowActionKind::OpenLastInEditor => "Open Last Capture in Editor",
         }
     }
@@ -288,6 +328,8 @@ pub struct CustomWorkflow {
     pub action: WorkflowActionKind,
     pub binding: HotkeyBinding,
     pub task_override: HotkeyTaskOverride,
+    /// Preset rectangle in virtual desktop pixels, including negative monitor origins.
+    pub region: crate::capture::CaptureRect,
 }
 
 impl Default for CustomWorkflow {
@@ -298,6 +340,7 @@ impl Default for CustomWorkflow {
             action: WorkflowActionKind::CaptureRegion,
             binding: HotkeyBinding::disabled(),
             task_override: HotkeyTaskOverride::default(),
+            region: crate::capture::CaptureRect::new(0, 0, 1280, 720),
         }
     }
 }

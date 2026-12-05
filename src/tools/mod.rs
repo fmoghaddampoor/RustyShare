@@ -1,8 +1,12 @@
+/// Image processing, composition, and effect stacks.
 pub mod image_utils;
+/// QR code generation and recognition.
 pub mod qr;
+/// GitHub release discovery and MSI installation.
 pub mod updater;
 pub(crate) mod ffmpeg_setup;
 pub(crate) mod sharex_preset;
+/// File hashing, folder indexing, network, and desktop utilities.
 pub mod utilities;
 
 pub use image_utils::{

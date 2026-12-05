@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
+/// Service settings for optional upload destinations. Missing values default on load.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExtraDestinations {
@@ -19,12 +20,100 @@ pub struct ExtraDestinations {
     pub imageshack_public: bool,
     pub mega_client_path: String,
     pub mega_folder: String,
+    /// Google Cloud Storage bucket name, without a URL or scheme.
+    pub gcs_bucket: String,
+    /// OAuth access token with permission to create objects in the bucket.
+    pub gcs_access_token: String,
+    /// Optional path prefix for objects written to the bucket.
+    pub gcs_prefix: String,
+    /// Base URL of the Immich web app.
+    pub immich_url: String,
+    /// Immich API key with asset upload permission.
+    pub immich_api_key: String,
+    /// Request a public link for the uploaded asset.
+    pub immich_public_link: bool,
 }
 
 impl std::fmt::Debug for ExtraDestinations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExtraDestinations").finish_non_exhaustive()
     }
+}
+
+/// Creates a Cloud Storage object without overwriting an existing generation.
+pub(crate) fn upload_google_cloud_storage(
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    settings: &ExtraDestinations,
+) -> Result<String, String> {
+    let bucket = settings.gcs_bucket.trim();
+    let token = settings.gcs_access_token.trim();
+    if bucket.is_empty() || token.is_empty() || !bucket.bytes().all(|b| b.is_ascii_lowercase()
+        || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Google Cloud Storage requires a bucket name and a Storage access token".into());
+    }
+    let prefix = settings.gcs_prefix.trim().trim_matches('/');
+    let object = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+    let encoded = url_encode(&object);
+    let endpoint = format!("https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&ifGenerationMatch=0&name={encoded}");
+    let headers = [
+        ("Authorization".into(), format!("Bearer {token}")),
+        ("Content-Type".into(), mime.into()),
+    ];
+    let response = send_http_request("POST", &endpoint, &headers, bytes, 90_000)?;
+    ensure_http_ok(&response, "Google Cloud Storage upload")?;
+    Ok(format!("https://storage.googleapis.com/{bucket}/{encoded}"))
+}
+
+/// Sends an asset to Immich and optionally creates a public share for it.
+pub(crate) fn upload_immich(
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    settings: &ExtraDestinations,
+) -> Result<String, String> {
+    let configured_url = settings.immich_url.trim().trim_end_matches('/');
+    let base = configured_url.strip_suffix("/api/assets")
+        .or_else(|| configured_url.strip_suffix("/api")).unwrap_or(configured_url);
+    let key = settings.immich_api_key.trim();
+    if !(base.starts_with("https://") || base.starts_with("http://"))
+        || key.is_empty() || base.contains(['?', '#'])
+    {
+        return Err("Immich requires a web app URL and an API key".into());
+    }
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let asset = uuid::Uuid::new_v4().to_string();
+    let (content_type, body) = build_multipart_form("assetData", name, mime, bytes, &[
+        ("deviceAssetId", &asset),
+        ("deviceId", "RustyShare"),
+        ("fileCreatedAt", &timestamp),
+        ("fileModifiedAt", &timestamp),
+        ("filename", name),
+    ]);
+    let headers = [
+        ("x-api-key".into(), key.into()),
+        ("Content-Type".into(), content_type),
+    ];
+    let uploaded = send_http_request("POST", &format!("{base}/api/assets"), &headers, &body, 90_000)?;
+    ensure_http_ok(&uploaded, "Immich upload")?;
+    let response: serde_json::Value = serde_json::from_slice(&uploaded.body).map_err(|err| err.to_string())?;
+    let id = response["id"].as_str().filter(|value| !value.is_empty()).ok_or("Immich did not return an asset ID")?;
+    if !settings.immich_public_link {
+        return Ok(format!("{base}/photos/{}", url_encode(id)));
+    }
+    let request = serde_json::json!({"type": "INDIVIDUAL", "assetIds": [id], "allowUpload": false,
+        "allowDownload": true, "showMetadata": false}).to_string();
+    let headers = [
+        ("x-api-key".into(), key.into()),
+        ("Content-Type".into(), "application/json".into()),
+    ];
+    let shared = send_http_request("POST", &format!("{base}/api/shared-links"), &headers, request.as_bytes(), 25_000)?;
+    ensure_http_ok(&shared, "Immich share link")?;
+    let response: serde_json::Value = serde_json::from_slice(&shared.body).map_err(|err| err.to_string())?;
+    let share = response["key"].as_str().filter(|value| !value.is_empty()).ok_or("Immich did not return a share key")?;
+    Ok(format!("{base}/share/{}", url_encode(share)))
 }
 
 pub(crate) fn upload_imageshack(
