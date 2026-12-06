@@ -37,10 +37,11 @@ pub(super) fn make_msi(stage: &Path, browser: &Path, binaries: &Path, output: &P
         component_code: uuid!("B4DCE66E-90E0-4B8A-9A9A-0D34B486F5CB"),
         executable: &executable,
         icon: &icon,
-    }, &msi, Compression::MsZip, &PackageOptions {
+    }, &msi, Compression::Smallest, &PackageOptions {
         files: &files,
         prepare: Some(PrepareAction { library: &library, entry: "PrepareRustyShareInstall" }),
         logging: Some(&library),
+        embedded_ui: Some(&library),
         launch: true,
         replace_same_version: true,
     })?;

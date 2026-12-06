@@ -1,5 +1,6 @@
 pub mod windows;
 mod legacy;
+mod wizard;
 
 use std::{ffi::OsString, io, path::PathBuf};
 use windows_sys::Win32::Foundation::{
@@ -47,12 +48,7 @@ pub extern "system" fn PrepareRustyShareInstall(session: MSIHANDLE) -> u32 {
 fn prepare_install(session: MSIHANDLE) -> io::Result<bool> {
     let target = session_string(session, "INSTALLFOLDER", MsiGetTargetPathW)?;
     let previous = session_string(session, "PREVIOUSINSTALLFOLDER", MsiGetPropertyW)?;
-    let legacy = legacy::directory().unwrap_or_default().into_os_string();
-    let paths: Vec<_> = [target, previous, legacy]
-        .into_iter()
-        .filter(|directory| !directory.is_empty())
-        .flat_map(|directory| BINARIES.map(|name| PathBuf::from(&directory).join(name)))
-        .collect();
+    let paths = installation_images(PathBuf::from(target), PathBuf::from(previous));
     if windows::installed_processes(&paths)?.is_empty() {
         return Ok(true);
     }
@@ -89,6 +85,14 @@ fn prepare_install(session: MSIHANDLE) -> io::Result<bool> {
             _ => return Ok(false),
         }
     }
+}
+
+/// Returns the RustyShare process paths that can lock a new or previous installation.
+fn installation_images(target: PathBuf, previous: PathBuf) -> Vec<PathBuf> {
+    [target, previous, legacy::directory().unwrap_or_default()].into_iter()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .flat_map(|folder| BINARIES.map(|name| folder.join(name)))
+        .collect()
 }
 
 fn session_string(

@@ -50,8 +50,14 @@ The local MSI uses the current version and is saved under `target/local-installe
 Interactive and silent installer sessions each leave a timestamped log in
 `%LOCALAPPDATA%\RustyShare\Installer\Logs`.
 
+Open the MSI to see the branded Welcome page. Select Next, then use Browse or
+edit the install folder before installing or upgrading. Setup reports the
+Windows Installer progress and shows the result on the Finish page. To move
+an installation using the very same MSI, uninstall it before running Setup again.
+
 The Rust publisher uses RustyMsi to package both RustyShare executables, browser integration,
 subject-removal runtime and model, and their notices in one per-user x64 MSI. It verifies
+the size of the MS-ZIP and LZX cabinets and keeps the smaller one. It verifies
 SHA-256 checksums for downloaded assets, installs the package silently, verifies the replacement
 app is running, and commits and pushes versioned releases. The MSI keeps RustyShare's existing
 upgrade identity and remembers the install folder and shortcut preferences.

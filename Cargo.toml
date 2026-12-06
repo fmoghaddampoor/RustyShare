@@ -1,6 +1,6 @@
 [package]
 name = "rustyshare"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2021"
 description = "ShareX-inspired desktop capture, live annotation, video/audio & GIF recorder, OCR, history replayer, and MCP server in Rust"
 
