@@ -243,18 +243,30 @@ pub fn apply_theme_with_custom(
 
 /// Attaches a structured hover tooltip showing what a control does and how to use it.
 pub fn with_usage_tip(resp: Response, summary: &str, usage: &str) -> Response {
-    resp.on_hover_ui(|ui| {
+    if summary.is_empty() && usage.is_empty() {
+        return resp;
+    }
+    let show_help = |ui: &mut Ui| {
         ui.set_max_width(320.0);
-        ui.label(egui::RichText::new(summary).strong());
+        if !summary.is_empty() {
+            ui.label(egui::RichText::new(summary).color(ui.visuals().text_color()));
+        }
         if !usage.is_empty() {
-            ui.add_space(2.0);
+            if !summary.is_empty() {
+                ui.add_space(2.0);
+            }
             ui.label(
                 egui::RichText::new(format!("Usage: {usage}"))
                     .size(11.5)
                     .weak(),
             );
         }
-    })
+    };
+    if resp.enabled() {
+        resp.on_hover_ui(show_help)
+    } else {
+        resp.on_disabled_hover_ui(show_help)
+    }
 }
 
 /// Renders a crisp modern rounded accent-filled checkbox matching Windows 11 styling.

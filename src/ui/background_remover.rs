@@ -1,5 +1,6 @@
 //! Background removal with a sampled color or an ONNX subject mask.
 
+use crate::ui::theme::with_usage_tip;
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use egui::{ColorImage, Sense, TextureHandle, TextureOptions, Ui};
 use image::RgbaImage;
@@ -46,7 +47,12 @@ impl BackgroundRemover {
     pub(crate) fn render(&mut self, ui: &mut Ui) {
         self.collect_inference(ui.ctx());
         ui.horizontal(|ui| {
-            if ui.button("Open image").clicked() {
+            if with_usage_tip(
+                ui.button("Open image"),
+                "Open an image for background removal",
+                "Choose an image, then sample its background or isolate the subject.",
+            )
+            .clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                     match image::open(path) {
                         Ok(image) => {
@@ -67,11 +73,14 @@ impl BackgroundRemover {
             {
                 self.update_preview(ui.ctx());
             }
-            if ui
-                .add_enabled(
+            if with_usage_tip(
+                ui.add_enabled(
                     self.sample.is_some() || self.model_applied,
                     egui::Button::new("Reset"),
-                )
+                ),
+                "Restore the original image",
+                "Click to clear the current removal result and start over.",
+            )
                 .clicked()
             {
                 self.sample = None;
@@ -83,7 +92,12 @@ impl BackgroundRemover {
                 .as_ref()
                 .filter(|_| self.sample.is_some() || self.model_applied)
             {
-                if ui.button("Save PNG").clicked() {
+                if with_usage_tip(
+                    ui.button("Save PNG"),
+                    "Save the result with transparency",
+                    "Choose where to write the processed PNG.",
+                )
+                .clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PNG image", &["png"])
                         .set_file_name("background-removed.png")
@@ -128,11 +142,11 @@ impl BackgroundRemover {
     fn render_model_controls(&mut self, ui: &mut Ui) {
         ui.add_enabled_ui(self.inference.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Select ONNX Runtime…")
-                    .on_hover_text(
-                        "Choose onnxruntime.dll from a trusted ONNX Runtime installation.",
-                    )
+                if with_usage_tip(
+                    ui.button("Select ONNX Runtime…"),
+                    "Choose the runtime that runs the subject model",
+                    "Select onnxruntime.dll from a trusted ONNX Runtime installation.",
+                )
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
@@ -142,7 +156,12 @@ impl BackgroundRemover {
                         self.runtime = Some(path);
                     }
                 }
-                if ui.button("Select model…").clicked() {
+                if with_usage_tip(
+                    ui.button("Select model…"),
+                    "Choose a subject segmentation model",
+                    "Select a compatible ONNX file, then click Isolate subject.",
+                )
+                .clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Segmentation model", &["onnx"])
                         .pick_file()
@@ -155,8 +174,11 @@ impl BackgroundRemover {
                 }
                 let ready =
                     self.original.is_some() && self.runtime.is_some() && self.model.is_some();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Isolate subject"))
+                if with_usage_tip(
+                    ui.add_enabled(ready, egui::Button::new("Isolate subject")),
+                    "Remove the background using the selected model",
+                    "Open an image, then click to generate a subject mask.",
+                )
                     .clicked()
                 {
                     if let (Some(original), Some(runtime), Some(model)) =

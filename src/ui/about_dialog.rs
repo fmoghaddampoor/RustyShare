@@ -1,9 +1,11 @@
 use crate::capture::copy_text_to_clipboard;
+use crate::config::settings::WindowLayout;
 use crate::logging::current_session_log_path;
 use crate::tools::check_github_latest_release;
 use crate::ui::icons::paint_rustyshare_emblem;
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use crate::ui::win32_window;
+use crate::ui::window_layout::{remember_dialog, show_dialog};
 use egui::{Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 
 /// Renders a crisp 3-line diagonal resize grip in the bottom-right corner of an in-app dialog.
@@ -48,19 +50,12 @@ pub fn apply_dialog_drag_cursor(ctx: &egui::Context, win_rect: egui::Rect) {
     }
 }
 
-/// Computes a centered default position inside `bounds` for a dialog of `size`.
-pub fn centered_pos_in_bounds(bounds: egui::Rect, size: Vec2) -> Pos2 {
-    Pos2::new(
-        (bounds.center().x - size.x * 0.5).max(bounds.min.x + 8.0),
-        (bounds.center().y - size.y * 0.5).max(bounds.min.y + 8.0),
-    )
-}
-
 /// Renders the clean RustyShare About dialog (movable & resizable inside the app window).
 pub fn render_about_dialog(
     ctx: &egui::Context,
     palette: &AppPalette,
     open: &mut bool,
+    layout: &mut WindowLayout,
 ) -> Option<&'static str> {
     if !*open {
         return None;
@@ -72,27 +67,22 @@ pub fn render_about_dialog(
 
     let mut toast: Option<&'static str> = None;
     let mut is_open = *open;
-    let app_bounds = ctx.screen_rect();
-    let default_size = Vec2::new(560.0, 340.0);
-    let default_pos = centered_pos_in_bounds(app_bounds, default_size);
-
-    let win_resp = egui::Window::new("RustyShare - About")
+    let window = egui::Window::new("RustyShare - About")
         .open(&mut is_open)
         .collapsible(false)
         .movable(true)
         .resizable(true)
-        .default_pos(default_pos)
-        .default_size(default_size)
         .min_size(Vec2::new(420.0, 290.0))
-        .constrain_to(app_bounds)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.card_border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(20)),
-        )
-        .show(ctx, |ui| {
+        );
+    let (win_resp, placement) = show_dialog(
+        ctx, "about", layout.dialogs.get("about").copied(), window, Vec2::new(560.0, 340.0),
+        |ui| {
             ui.vertical_centered(|ui| {
                 let (logo_rect, _) =
                     ui.allocate_exact_size(Vec2::new(88.0, 88.0), egui::Sense::hover());
@@ -237,6 +227,7 @@ pub fn render_about_dialog(
 
             paint_bottom_right_resize_grip(ui, palette);
         });
+    remember_dialog(layout, "about", placement);
 
     if let Some(ref resp) = win_resp {
         apply_dialog_drag_cursor(ctx, resp.response.rect);

@@ -44,3 +44,9 @@ pub fn read_text_from_clipboard() -> Result<String, String> {
         .get_text()
         .map_err(|err| format!("No text on clipboard: {err}"))
 }
+/// Copies a saved file as a native file item for pasting in Explorer.
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set().file_list(&[path]))
+        .map_err(|err| format!("Could not copy file to clipboard: {err}"))
+}

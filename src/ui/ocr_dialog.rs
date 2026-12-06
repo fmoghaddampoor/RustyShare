@@ -2,8 +2,9 @@ use crate::capture::copy_text_to_clipboard;
 use crate::config::AppSettings;
 use crate::ocr::{list_supported_ocr_languages, recognize_rgba_image, OcrLanguageInfo};
 use crate::ui::about_dialog::{
-    apply_dialog_drag_cursor, centered_pos_in_bounds, paint_bottom_right_resize_grip,
+    apply_dialog_drag_cursor, paint_bottom_right_resize_grip,
 };
+use crate::ui::window_layout::{remember_dialog, show_dialog};
 use crate::ui::theme::{with_usage_tip, AppPalette};
 use crate::ui::win32_window;
 use egui::{Color32, CornerRadius, RichText, Stroke, Vec2};
@@ -120,27 +121,22 @@ impl OcrDialogState {
         let mut close_clicked = false;
         let mut re_run = false;
 
-        let app_bounds = ctx.screen_rect();
-        let default_size = Vec2::new(620.0, 420.0);
-        let default_pos = centered_pos_in_bounds(app_bounds, default_size);
-
-        let win_resp = egui::Window::new("RustyShare - OCR Text Recognition")
+        let window = egui::Window::new("RustyShare - OCR Text Recognition")
             .open(&mut is_open)
             .collapsible(false)
             .movable(true)
             .resizable(true)
-            .default_pos(default_pos)
-            .default_size(default_size)
             .min_size(Vec2::new(420.0, 300.0))
-            .constrain_to(app_bounds)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(16)),
-            )
-            .show(ctx, |ui| {
+            );
+        let (win_resp, placement) = show_dialog(
+            ctx, "ocr", settings.window_layout.dialogs.get("ocr").copied(), window, Vec2::new(620.0, 420.0),
+            |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().interact_size.y = 26.0;
                     ui.label(
@@ -299,7 +295,7 @@ impl OcrDialogState {
                     if let Some(url) = ocr_service_link(&settings.ocr_service_url, &self.extracted_text) {
                         ui.hyperlink_to("Open custom service", url);
                     }
-                    ui.menu_button("OCR service settings", |ui| {
+                    let service_settings = ui.menu_button("OCR service settings", |ui| {
                         if ui.add(egui::TextEdit::singleline(&mut settings.ocr_service_url)
                             .hint_text("https://example.com/?q={text}")
                             .desired_width(270.0)).changed()
@@ -307,6 +303,11 @@ impl OcrDialogState {
                             let _ = settings.save();
                         }
                     });
+                    with_usage_tip(
+                        service_settings.response,
+                        "Set a web service for recognized text",
+                        "Enter a URL template with {text} where the recognized text should go.",
+                    );
                     if with_usage_tip(
                         ui.add(
                             egui::Button::new(RichText::new("Copy All Text").color(Color32::WHITE))
@@ -333,6 +334,7 @@ impl OcrDialogState {
 
                 paint_bottom_right_resize_grip(ui, palette);
             });
+        remember_dialog(&mut settings.window_layout, "ocr", placement);
 
         if let Some(ref resp) = win_resp {
             apply_dialog_drag_cursor(ctx, resp.response.rect);

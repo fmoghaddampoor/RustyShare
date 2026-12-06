@@ -305,7 +305,7 @@ impl PinnedSnipManager {
                                 guard.show_border = !guard.show_border;
                                 ui.close_menu();
                             }
-                            ui.menu_button("Opacity", |ui| {
+                            let opacity = ui.menu_button("Opacity", |ui| {
                                 for (label, val) in
                                     [("100%", 1.0_f32), ("85%", 0.85), ("70%", 0.70), ("50%", 0.50)]
                                 {
@@ -321,6 +321,11 @@ impl PinnedSnipManager {
                                     }
                                 }
                             });
+                            with_usage_tip(
+                                opacity.response,
+                                "Adjust the transparency of the pinned image",
+                                "Open the menu and choose an opacity level.",
+                            );
                             ui.separator();
                             if with_usage_tip(
                                 ui.button("Close Pin (Esc)"),

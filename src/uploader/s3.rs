@@ -30,6 +30,8 @@ pub(crate) struct ObjectPage {
 pub(crate) struct Object {
     pub key: String,
     pub size: u64,
+    #[serde(default)]
+    pub last_modified: String,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +92,92 @@ impl<'a> Bucket<'a> {
         Ok(())
     }
 
+    pub fn rename(&self, source: &str, target: &str) -> Result<(), String> {
+        if source == target {
+            return Ok(());
+        }
+        self.copy_object(source, target)?;
+        self.delete(source)
+            .map_err(|err| format!("New object was copied, but the original remains: {err}"))
+    }
+
+    pub fn rename_folder(&self, source: &str, target: &str) -> Result<(), String> {
+        if source == target {
+            return Ok(());
+        }
+        let destination = self.list(target, None)?;
+        if !destination.files.is_empty() || !destination.folders.is_empty() {
+            return Err("A folder with that name already exists".into());
+        }
+        let mut keys = Vec::new();
+        let mut next: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let prefix = url_encode(source);
+            let mut query = format!("list-type=2&prefix={prefix}");
+            if let Some(token) = &next {
+                query = format!("continuation-token={}&{query}", url_encode(token));
+            }
+            let response = self.request("GET", None, &query, None, &[])?;
+            let page: ObjectPage =
+                quick_xml::de::from_str(&response.body_text()).map_err(|err| err.to_string())?;
+            keys.extend(page.files.into_iter().map(|file| file.key));
+            let Some(token) = page.next_continuation_token else {
+                break;
+            };
+            if !seen.insert(token.clone()) {
+                return Err("The server repeated its continuation token".into());
+            }
+            next = Some(token);
+        }
+        if keys.is_empty() {
+            return Err("The original folder is empty or unavailable".into());
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let relative = key
+                .strip_prefix(source)
+                .ok_or("Server returned an object outside the selected folder")?;
+            self.copy_object(key, &format!("{target}{relative}")).map_err(|err| {
+                format!("Originals retained. {index} object(s) were copied before rename stopped: {err}")
+            })?;
+        }
+        for (index, key) in keys.iter().enumerate() {
+            self.delete(key).map_err(|err| {
+                format!("All objects were copied. Cleanup stopped after {index} removals: {err}")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn copy_object(&self, source: &str, target: &str) -> Result<(), String> {
+        let existing = self.send("HEAD", Some(target), "", None, &[], None)?;
+        match existing.status {
+            404 => {}
+            200..=299 => return Err("An object with that name already exists".into()),
+            _ => {
+                return Err(format!(
+                    "Could not check the new object name (HTTP {})",
+                    existing.status
+                ))
+            }
+        }
+        let bucket = url_encode(self.settings.s3_bucket.trim().trim_matches('/'));
+        let source = format!("/{bucket}/{}", encode_key(source));
+        let response = self.send("PUT", Some(target), "", None, &[], Some(&source))?;
+        ensure_http_ok(&response, "S3 copy")?;
+        #[derive(Deserialize)]
+        struct CopyResult {
+            #[serde(rename = "ETag")]
+            etag: String,
+        }
+        let result: CopyResult = quick_xml::de::from_str(&response.body_text())
+            .map_err(|_| format!("S3 copy failed: {}", response.body_text()))?;
+        if result.etag.is_empty() {
+            return Err("S3 did not confirm the copied object".into());
+        }
+        Ok(())
+    }
+
     /// Writes a single object and returns the configured public URL, if any.
     pub fn put(&self, key: &str, mime: &str, data: &[u8]) -> Result<String, String> {
         self.request("PUT", Some(key), "", Some(mime), data)?;
@@ -126,6 +214,20 @@ impl<'a> Bucket<'a> {
         mime: Option<&str>,
         payload: &[u8],
     ) -> Result<super::http_client::HttpResponse, String> {
+        let response = self.send(method, key, query, mime, payload, None)?;
+        ensure_http_ok(&response, "S3 / R2")?;
+        Ok(response)
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        query: &str,
+        mime: Option<&str>,
+        payload: &[u8],
+        copy_source: Option<&str>,
+    ) -> Result<super::http_client::HttpResponse, String> {
         let path = self.path(key);
         let mut url = format!("{}{}", self.endpoint.origin().ascii_serialization(), path);
         if !query.is_empty() {
@@ -146,6 +248,7 @@ impl<'a> Bucket<'a> {
             query,
             host,
             payload,
+            copy_source,
         };
         let (auth, date, hash) = sign_s3_v4(
             canonical,
@@ -160,9 +263,8 @@ impl<'a> Bucket<'a> {
             ("x-amz-content-sha256".into(), hash),
         ];
         headers.extend(mime.map(|mime| ("Content-Type".into(), mime.into())));
-        let response = send_http_request(method, &url, &headers, payload, 60_000)?;
-        ensure_http_ok(&response, "S3 / R2")?;
-        Ok(response)
+        headers.extend(copy_source.map(|source| ("x-amz-copy-source".into(), source.into())));
+        send_http_request(method, &url, &headers, payload, 60_000)
     }
 }
 
@@ -183,11 +285,13 @@ mod tests {
         let endpoint = format!("http://{}/s3", server.local_addr().unwrap());
         let listing = br#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Contents><Key>folder &amp; one/file a.png</Key><Size>5</Size></Contents><CommonPrefixes><Prefix>folder &amp; one/sub/</Prefix></CommonPrefixes><NextContinuationToken>abc+de/</NextContinuationToken></ListBucketResult>"#;
         let thread = std::thread::spawn(move || {
-            for (request, response) in [
-                ("GET /s3/bucket?continuation-token=before%2B%2F&delimiter=%2F&list-type=2&prefix=folder%20%26%20one%2F HTTP/1.1", &listing[..]),
-                ("GET /s3/bucket/folder%20%26%20one/file%20a.png HTTP/1.1", &b"image"[..]),
-                ("PUT /s3/bucket/new%20file.png HTTP/1.1", &[][..]),
-                ("DELETE /s3/bucket/folder%20%26%20one/file%20a.png HTTP/1.1", &[][..]),
+            for (request, status, response) in [
+                ("GET /s3/bucket?continuation-token=before%2B%2F&delimiter=%2F&list-type=2&prefix=folder%20%26%20one%2F HTTP/1.1", "200 OK", &listing[..]),
+                ("GET /s3/bucket/folder%20%26%20one/file%20a.png HTTP/1.1", "200 OK", &b"image"[..]),
+                ("PUT /s3/bucket/new%20file.png HTTP/1.1", "200 OK", &[][..]),
+                ("HEAD /s3/bucket/renamed%20file.png HTTP/1.1", "404 Not Found", &[][..]),
+                ("PUT /s3/bucket/renamed%20file.png HTTP/1.1", "200 OK", &b"<CopyObjectResult><ETag>test-etag</ETag></CopyObjectResult>"[..]),
+                ("DELETE /s3/bucket/folder%20%26%20one/file%20a.png HTTP/1.1", "200 OK", &[][..]),
             ] {
                 let (mut stream, _) = server.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -202,12 +306,16 @@ mod tests {
                     headers.push_str(&line);
                 }
                 assert!(headers.contains("AWS4-HMAC-SHA256 Credential=test/"));
-                if request.starts_with("PUT ") {
+                if request.starts_with("PUT /s3/bucket/new") {
                     let mut body = [0; 5];
                     reader.read_exact(&mut body).unwrap();
                     assert_eq!(&body, b"image");
                 }
-                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", response.len()).unwrap();
+                if request.starts_with("PUT /s3/bucket/renamed") {
+                    assert!(headers.to_ascii_lowercase().contains("x-amz-copy-source: /bucket/folder%20%26%20one/file%20a.png"));
+                    assert!(headers.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-date"));
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", response.len()).unwrap();
                 stream.write_all(response).unwrap();
             }
         });
@@ -228,7 +336,9 @@ mod tests {
             .put("new file.png", "image/png", b"image")
             .unwrap()
             .ends_with("/new%20file.png"));
-        bucket.delete(&page.files[0].key).unwrap();
+        bucket
+            .rename(&page.files[0].key, "renamed file.png")
+            .unwrap();
         thread.join().unwrap();
     }
 }

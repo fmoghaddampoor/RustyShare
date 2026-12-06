@@ -2,11 +2,12 @@ use crate::audio::{sounds, AudioControlCmd, AUDIO_SAMPLE_RATE};
 use crate::capture::{
     capture_active_window, capture_monitor, capture_primary_monitor, capture_rect,
     capture_scrolling_region_with_options, capture_virtual_screen, copy_image_to_clipboard,
-    copy_text_to_clipboard, draw_cursor_onto_rgba, enumerate_monitors, enumerate_visible_windows,
+    copy_file_to_clipboard, copy_text_to_clipboard, draw_cursor_onto_rgba, enumerate_monitors, enumerate_visible_windows,
     generate_thumbnail, get_cursor_screen_pos, get_foreground_window_meta, get_primary_monitor_rect,
     get_virtual_screen_rect, read_image_from_clipboard, read_text_from_clipboard, save_image_to_file,
     save_image_with_options, CaptureRect, ScrollingCaptureUpdate, ScrollingOptions,
 };
+use crate::config::settings::{DashboardPlacement, WindowLayout};
 use crate::config::{
     AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting, ThemeMode,
     TrayClickAction, WorkflowActionKind,
@@ -49,6 +50,7 @@ use crate::ui::sidebar::{render_sidebar, DashboardPage, SidebarEvent};
 use crate::ui::tools_view::{ToolsTab, ToolsViewEvent, ToolsViewState};
 use crate::ui::win32_dragdrop;
 use crate::ui::win32_window;
+use crate::ui::window_layout::{remember_dialog, show_dialog};
 use crate::ui::{apply_theme_with_custom, configure_fonts, AppPalette};
 use crate::ui::theme::with_usage_tip;
 use crate::uploader::{
@@ -93,6 +95,7 @@ enum BackgroundJobResult {
     UpdateChecked(Result<UpdateCheckInfo, String>),
     UpdateDownloaded(Result<PathBuf, String>),
     FfmpegInstalled(Result<PathBuf, String>),
+    FolderArchived(Result<PathBuf, String>),
     TrimmedMp4(Result<PostProcessResult, String>),
     ExportedGif(Result<PostProcessResult, String>),
     ShortenedClipboardUrl(Result<String, String>),
@@ -194,8 +197,10 @@ pub struct RustyShareApp {
     next_watch_poll_at: Instant,
     exiting: bool,
     initial_hide_applied: bool,
-    initial_maximize_applied: bool,
+    initial_dashboard_placement_applied: bool,
     is_dashboard_maximized: bool,
+    saved_window_layout: WindowLayout,
+    next_window_layout_save: Instant,
     overlay_opened_from_dashboard: bool,
     upload_text_modal: Option<String>,
     upload_url_modal: Option<String>,
@@ -209,6 +214,8 @@ impl RustyShareApp {
     /// Initializes the full RustyShare GUI + tray application state.
     pub fn new(cc: &eframe::CreationContext<'_>, start_minimized_override: bool) -> Self {
         let mut settings = AppSettings::load();
+        let saved_window_layout = settings.window_layout.clone();
+        let is_dashboard_maximized = saved_window_layout.dashboard.is_none_or(|d| d.maximized);
         if start_minimized_override {
             settings.start_minimized_to_tray = true;
         }
@@ -388,8 +395,10 @@ impl RustyShareApp {
             next_watch_poll_at: Instant::now() + Duration::from_secs(2),
             exiting: false,
             initial_hide_applied: false,
-            initial_maximize_applied: false,
-            is_dashboard_maximized: true,
+            initial_dashboard_placement_applied: false,
+            is_dashboard_maximized,
+            saved_window_layout,
+            next_window_layout_save: Instant::now(),
             overlay_opened_from_dashboard: false,
             upload_text_modal: None,
             upload_url_modal: None,
@@ -549,8 +558,10 @@ impl RustyShareApp {
             next_watch_poll_at: Instant::now() + Duration::from_secs(60),
             exiting: false,
             initial_hide_applied: true,
-            initial_maximize_applied: true,
+            initial_dashboard_placement_applied: true,
             is_dashboard_maximized: false,
+            saved_window_layout: WindowLayout::default(),
+            next_window_layout_save: Instant::now(),
             overlay_opened_from_dashboard: false,
             upload_text_modal: None,
             upload_url_modal: None,
@@ -898,6 +909,12 @@ impl RustyShareApp {
                     match result.and_then(|url| copy_text_to_clipboard(&url)) {
                         Ok(()) => self.set_status("Copied shortened URL"),
                         Err(err) => self.set_status(format!("Could not shorten clipboard URL: {err}")),
+                    }
+                }
+                BackgroundJobResult::FolderArchived(result) => {
+                    match result.and_then(|path| self.ingest_external_file(&path, true)) {
+                        Ok(entry) => self.set_status(format!("Queued {}", entry.file_name)),
+                        Err(err) => self.set_status(format!("Folder upload failed: {err}")),
                     }
                 }
             }
@@ -1366,18 +1383,84 @@ impl RustyShareApp {
         }));
         if let Some(hwnd) = self.hwnd {
             win32_window::set_exclude_from_capture(hwnd, false);
-            if self.is_dashboard_maximized {
+        }
+        self.restore_dashboard_placement();
+        ctx.request_repaint();
+    }
+
+    fn restore_dashboard_placement(&mut self) {
+        if let Some(hwnd) = self.hwnd {
+            if let Some(placement) = self.settings.window_layout.dashboard {
+                win32_window::place_dashboard(
+                    hwnd,
+                    placement.bounds,
+                    self.is_dashboard_maximized,
+                    self.settings.always_on_top,
+                );
+            } else if self.is_dashboard_maximized {
                 win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
             } else {
                 win32_window::restore_centered_window(hwnd, 1200, 780, self.settings.always_on_top);
             }
         }
-        ctx.request_repaint();
+        self.initial_dashboard_placement_applied = true;
+    }
+
+    fn remember_dashboard_placement(&mut self) {
+        if self.mode != WindowMode::MainDashboard || self.dump_views.is_some() {
+            return;
+        }
+        let Some(bounds) = self.hwnd.and_then(win32_window::dashboard_bounds) else {
+            return;
+        };
+        let previous = self.settings.window_layout.dashboard;
+        self.settings.window_layout.dashboard = Some(DashboardPlacement {
+            bounds,
+            restored_bounds: if self.is_dashboard_maximized {
+                previous.and_then(|placement| placement.restored_bounds)
+            } else {
+                Some(bounds)
+            },
+            maximized: self.is_dashboard_maximized,
+        });
+    }
+
+    fn set_dashboard_maximized(&mut self, maximized: bool) {
+        self.remember_dashboard_placement();
+        self.is_dashboard_maximized = maximized;
+        if let Some(hwnd) = self.hwnd {
+            if maximized {
+                win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
+            } else if let Some(bounds) = self.settings.window_layout.dashboard.and_then(|p| p.restored_bounds) {
+                win32_window::place_dashboard(hwnd, bounds, false, self.settings.always_on_top);
+            } else {
+                win32_window::restore_centered_window(hwnd, 1200, 780, self.settings.always_on_top);
+            }
+        }
+        self.remember_dashboard_placement();
+    }
+
+    fn save_window_layout(&mut self, ctx: &egui::Context, force: bool) {
+        if self.dump_views.is_some() || self.settings.window_layout == self.saved_window_layout {
+            return;
+        }
+        let now = Instant::now();
+        if !force && now < self.next_window_layout_save {
+            ctx.request_repaint_after(self.next_window_layout_save - now);
+            return;
+        }
+        self.next_window_layout_save = now + Duration::from_millis(650);
+        match self.settings.save() {
+            Ok(()) => self.saved_window_layout.clone_from(&self.settings.window_layout),
+            Err(err) => log::warn!("Could not save window placement: {err}"),
+        }
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         log::info!("hide_to_tray (prev_mode={:?})", self.mode);
         set_crash_breadcrumb("hide_to_tray");
+        self.remember_dashboard_placement();
+        self.save_window_layout(ctx, true);
         self.mode = WindowMode::HiddenInTray;
         self.is_hidden_in_tray.store(true, Ordering::Relaxed);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1402,6 +1485,7 @@ impl RustyShareApp {
     }
 
     fn open_capture_overlay(&mut self, ctx: &egui::Context, purpose: CaptureOverlayPurpose) {
+        self.remember_dashboard_placement();
         let keep_rustyshare_visible = self.settings.capture_rustyshare_window
             && !matches!(
                 purpose,
@@ -1585,6 +1669,14 @@ impl RustyShareApp {
                 Ok(payloads) => self.tools_view.set_decoded_qr(payloads),
                 Err(err) => self.tools_view.set_decoded_qr_error(err),
             }
+        }
+        if self.settings.after_capture.open_in_photo_editor {
+            self.tools_view.edit_capture(image.clone(), entry.file_name.clone());
+            self.show_dashboard(ctx, DashboardPage::Tools);
+            if self.settings.show_capture_toast {
+                self.capture_toast.show_capture(entry, &image);
+            }
+            return;
         }
         if open_in_editor {
             self.open_image_file_in_editor(ctx, &entry.file_path);
@@ -1848,7 +1940,11 @@ impl RustyShareApp {
             self.settings.optimize_png,
             self.settings.auto_jpeg_threshold_kb,
         )?;
-        if self.settings.after_capture.copy_file_path_to_clipboard {
+        if self.settings.after_capture.copy_file_to_clipboard {
+            if let Err(err) = copy_file_to_clipboard(&output_path) {
+                self.set_status(err);
+            }
+        } else if self.settings.after_capture.copy_file_path_to_clipboard {
             let _ = copy_text_to_clipboard(&output_path.to_string_lossy());
         } else if self.settings.after_capture.copy_folder_path_to_clipboard {
             if let Some(folder) = output_path.parent() {
@@ -2217,6 +2313,8 @@ impl RustyShareApp {
     fn exit_application(&mut self, ctx: &egui::Context) {
         set_crash_breadcrumb("exit_application");
         log::info!("Exiting RustyShare cleanly");
+        self.remember_dashboard_placement();
+        self.save_window_layout(ctx, true);
         self.exiting = true;
         self.recording_border = None;
         self.pending_video_countdown = None;
@@ -2269,12 +2367,10 @@ impl eframe::App for RustyShareApp {
             self.initial_hide_applied = true;
             self.hide_to_tray(ctx);
         }
-        if !self.initial_maximize_applied && self.mode == WindowMode::MainDashboard {
-            self.initial_maximize_applied = true;
-            if let Some(hwnd) = self.hwnd {
-                win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
-            }
+        if !self.initial_dashboard_placement_applied && self.mode == WindowMode::MainDashboard {
+            self.restore_dashboard_placement();
         }
+        self.remember_dashboard_placement();
 
         // Minimize to tray when user clicks Minimize (-) or Close (X) unless explicitly exiting
         if self.mode == WindowMode::MainDashboard
@@ -2570,6 +2666,7 @@ impl eframe::App for RustyShareApp {
         if self.dump_views.is_some() {
             self.step_view_dump(ctx);
         }
+        self.save_window_layout(ctx, false);
     }
 }
 
@@ -2858,7 +2955,7 @@ impl RustyShareApp {
                             (
                                 SidebarIcon::WindowRestore,
                                 "Restore Dashboard Size",
-                                "Shrinks window back to 1200×780 centered dimensions.",
+                                "Return to the previous dashboard size and position.",
                             )
                         } else {
                             (
@@ -2876,22 +2973,7 @@ impl RustyShareApp {
                             max_summary,
                             max_usage,
                         ) {
-                            self.is_dashboard_maximized = !self.is_dashboard_maximized;
-                            if let Some(hwnd) = self.hwnd {
-                                if self.is_dashboard_maximized {
-                                    win32_window::maximize_to_work_area(
-                                        hwnd,
-                                        self.settings.always_on_top,
-                                    );
-                                } else {
-                                    win32_window::restore_centered_window(
-                                        hwnd,
-                                        1200,
-                                        780,
-                                        self.settings.always_on_top,
-                                    );
-                                }
-                            }
+                            self.set_dashboard_maximized(!self.is_dashboard_maximized);
                         }
 
                         if titlebar_icon_button(
@@ -2945,12 +3027,12 @@ impl RustyShareApp {
                             ThemeMode::Dark => (
                                 SidebarIcon::ThemeSun,
                                 "Switch to Light Mode",
-                                "Immediately switches dashboard, editor, and overlays to ShareX Light palette.",
+                                "Click to apply the light theme to the dashboard, editor, and overlays.",
                             ),
                             ThemeMode::Light => (
                                 SidebarIcon::ThemeMoon,
                                 "Switch to Dark Mode",
-                                "Immediately switches dashboard, editor, and overlays to ShareX Dark palette.",
+                                "Click to apply the dark theme to the dashboard, editor, and overlays.",
                             ),
                         };
                         if titlebar_icon_button(
@@ -2982,30 +3064,10 @@ impl RustyShareApp {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
                 if drag_resp.double_clicked() {
-                    self.is_dashboard_maximized = !self.is_dashboard_maximized;
-                    if let Some(hwnd) = self.hwnd {
-                        if self.is_dashboard_maximized {
-                            win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
-                        } else {
-                            win32_window::restore_centered_window(
-                                hwnd,
-                                1200,
-                                780,
-                                self.settings.always_on_top,
-                            );
-                        }
-                    }
+                    self.set_dashboard_maximized(!self.is_dashboard_maximized);
                 } else if drag_resp.drag_started() {
                     if self.is_dashboard_maximized {
-                        self.is_dashboard_maximized = false;
-                        if let Some(hwnd) = self.hwnd {
-                            win32_window::restore_centered_window(
-                                hwnd,
-                                1200,
-                                780,
-                                self.settings.always_on_top,
-                            );
-                        }
+                        self.set_dashboard_maximized(false);
                     }
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -3090,6 +3152,9 @@ impl RustyShareApp {
                         }
                         SidebarEvent::UploadFile => {
                             self.prompt_and_upload_file();
+                        }
+                        SidebarEvent::UploadFolder => {
+                            self.prompt_and_upload_folder(ctx);
                         }
                         SidebarEvent::UploadClipboard => {
                             self.upload_clipboard_content();
@@ -3713,13 +3778,17 @@ impl RustyShareApp {
             let mut keep_open = true;
             let mut submit = false;
             let mut cancel_clicked = false;
-            egui::Window::new("Upload Text / Snippet")
+            let window = egui::Window::new("Upload Text / Snippet")
                 .collapsible(false)
                 .resizable(true)
-                .default_size([480.0, 260.0])
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .open(&mut keep_open)
-                .show(ctx, |ui| {
+                .open(&mut keep_open);
+            let (_, placement) = show_dialog(
+                ctx,
+                "upload_text",
+                self.settings.window_layout.dialogs.get("upload_text").copied(),
+                window,
+                egui::vec2(480.0, 260.0),
+                |ui| {
                     ui.label(
                         RichText::new(
                             "Paste text to save as .txt and upload to your configured destination:",
@@ -3738,14 +3807,26 @@ impl RustyShareApp {
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Upload Text").clicked() {
+                        if with_usage_tip(
+                            ui.button("Upload Text"),
+                            "Send the entered text to the configured destination",
+                            "Enter or paste text, then click to start the upload.",
+                        )
+                        .clicked() {
                             submit = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if with_usage_tip(
+                            ui.button("Cancel"),
+                            "Dismiss this dialog",
+                            "Close it without starting the requested action.",
+                        )
+                        .clicked() {
                             cancel_clicked = true;
                         }
                     });
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "upload_text", placement);
             if submit {
                 if buf.trim().is_empty() {
                     self.set_status("Enter text before uploading");
@@ -3762,13 +3843,17 @@ impl RustyShareApp {
             let mut keep_open = true;
             let mut submit = false;
             let mut cancel_clicked = false;
-            egui::Window::new("Upload From URL")
+            let window = egui::Window::new("Upload From URL")
                 .collapsible(false)
                 .resizable(false)
-                .default_size([460.0, 120.0])
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .open(&mut keep_open)
-                .show(ctx, |ui| {
+                .open(&mut keep_open);
+            let (_, placement) = show_dialog(
+                ctx,
+                "upload_url",
+                self.settings.window_layout.dialogs.get("upload_url").copied(),
+                window,
+                egui::vec2(460.0, 120.0),
+                |ui| {
                     ui.label(
                         RichText::new("Enter an HTTP/HTTPS file or image URL to download and upload:")
                             .color(palette.text_secondary),
@@ -3781,14 +3866,26 @@ impl RustyShareApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Download & Upload").clicked() {
+                        if with_usage_tip(
+                            ui.button("Download & Upload"),
+                            "Fetch a file from a URL and upload a copy",
+                            "Paste the source URL, then click to send the file to your configured destination.",
+                        )
+                        .clicked() {
                             submit = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if with_usage_tip(
+                            ui.button("Cancel"),
+                            "Dismiss this dialog",
+                            "Close it without starting the requested action.",
+                        )
+                        .clicked() {
                             cancel_clicked = true;
                         }
                     });
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "upload_url", placement);
             if submit {
                 if url_buf.trim().is_empty() {
                     self.set_status("Enter a URL first");
@@ -3805,13 +3902,17 @@ impl RustyShareApp {
             let mut keep_open = true;
             let mut launch = false;
             let mut cancel_clicked = false;
-            egui::Window::new(format!("{} OAuth Browser Sign-In", provider.label()))
+            let window = egui::Window::new(format!("{} OAuth Browser Sign-In", provider.label()))
                 .collapsible(false)
                 .resizable(false)
-                .default_size([440.0, 170.0])
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .open(&mut keep_open)
-                .show(ctx, |ui| {
+                .open(&mut keep_open);
+            let (_, placement) = show_dialog(
+                ctx,
+                "oauth",
+                self.settings.window_layout.dialogs.get("oauth").copied(),
+                window,
+                egui::vec2(440.0, 170.0),
+                |ui| {
                     ui.label(
                         RichText::new("Redirect URI: http://127.0.0.1:48271/callback")
                             .monospace()
@@ -3832,14 +3933,26 @@ impl RustyShareApp {
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Open Browser & Listen").clicked() {
+                        if with_usage_tip(
+                            ui.button("Open Browser & Listen"),
+                            "Start browser sign-in",
+                            "Complete authorization in the browser while RustyShare waits for the sign-in result.",
+                        )
+                        .clicked() {
                             launch = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if with_usage_tip(
+                            ui.button("Cancel"),
+                            "Dismiss this dialog",
+                            "Close it without starting the requested action.",
+                        )
+                        .clicked() {
                             cancel_clicked = true;
                         }
                     });
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "oauth", placement);
             if launch {
                 if client_id.trim().is_empty() {
                     self.set_status("Enter an OAuth Client ID");
@@ -3855,12 +3968,17 @@ impl RustyShareApp {
         if let Some((entry, image)) = self.after_capture_menu.take() {
             let mut keep_open = true;
             let mut close_clicked = false;
-            egui::Window::new("After-Capture Quick Actions")
+            let window = egui::Window::new("After-Capture Quick Actions")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .open(&mut keep_open)
-                .show(ctx, |ui| {
+                .open(&mut keep_open);
+            let (_, placement) = show_dialog(
+                ctx,
+                "after_capture",
+                self.settings.window_layout.dialogs.get("after_capture").copied(),
+                window,
+                egui::vec2(390.0, 210.0),
+                |ui| {
                     ui.label(
                         RichText::new(format!(
                             "{} ({} x {})",
@@ -3871,16 +3989,31 @@ impl RustyShareApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Copy Image").clicked() {
+                        if with_usage_tip(
+                            ui.button("Copy Image"),
+                            "Copy the capture to the clipboard",
+                            "Paste the image into another app with Ctrl+V.",
+                        )
+                        .clicked() {
                             let _ = copy_image_to_clipboard(&image);
                             self.set_status("Copied image to clipboard");
                             close_clicked = true;
                         }
-                        if ui.button("Open in Editor").clicked() {
+                        if with_usage_tip(
+                            ui.button("Open in Editor"),
+                            "Open the capture for annotation",
+                            "Click to edit, mark up, or crop the capture.",
+                        )
+                        .clicked() {
                             self.open_image_file_in_editor(ctx, &entry.file_path);
                             close_clicked = true;
                         }
-                        if ui.button("Upload Now").clicked() {
+                        if with_usage_tip(
+                            ui.button("Upload Now"),
+                            "Send the capture to your configured destination",
+                            "Click to add this capture to the upload queue.",
+                        )
+                        .clicked() {
                             self.spawn_upload_job(
                                 entry.id.clone(),
                                 entry.file_path.clone(),
@@ -3888,12 +4021,22 @@ impl RustyShareApp {
                             );
                             close_clicked = true;
                         }
-                        if ui.button("Pin to Screen").clicked() {
+                        if with_usage_tip(
+                            ui.button("Pin to Screen"),
+                            "Keep the capture visible above other windows",
+                            "Click to open a movable pinned copy of the image.",
+                        )
+                        .clicked() {
                             self.pinned_snips.pin_image(image.clone(), entry.file_name.clone());
                             self.set_status("Pinned screenshot to screen");
                             close_clicked = true;
                         }
-                        if ui.button("OCR Text").clicked() {
+                        if with_usage_tip(
+                            ui.button("OCR Text"),
+                            "Recognize text in the capture",
+                            "Click to read and copy the detected text.",
+                        )
+                        .clicked() {
                             self.ocr_dialog.run_on_image_with_prefs(
                                 entry.file_name.clone(),
                                 image.clone(),
@@ -3902,19 +4045,36 @@ impl RustyShareApp {
                             );
                             close_clicked = true;
                         }
-                        if ui.button("Print").clicked() {
+                        if with_usage_tip(
+                            ui.button("Print"),
+                            "Print the captured image",
+                            "Open the Windows print workflow to select a printer.",
+                        )
+                        .clicked() {
                             win32_window::print_image_file(&entry.file_path);
                             close_clicked = true;
                         }
-                        if ui.button("Reveal in Explorer").clicked() {
+                        if with_usage_tip(
+                            ui.button("Reveal in Explorer"),
+                            "Find the capture on disk",
+                            "Open File Explorer at the saved file.",
+                        )
+                        .clicked() {
                             win32_window::reveal_file_in_explorer(&entry.file_path);
                             close_clicked = true;
                         }
-                        if ui.button("Close").clicked() {
+                        if with_usage_tip(
+                            ui.button("Close"),
+                            "Dismiss the capture actions",
+                            "Close this menu to return to the dashboard.",
+                        )
+                        .clicked() {
                             close_clicked = true;
                         }
                     });
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "after_capture", placement);
             if keep_open && !close_clicked {
                 self.after_capture_menu = Some((entry, image));
             }
@@ -3923,22 +4083,38 @@ impl RustyShareApp {
         if let Some(info) = self.available_update.clone() {
             let mut open = true;
             let mut install = false;
-            egui::Window::new("RustyShare update")
+            let window = egui::Window::new("RustyShare update")
                 .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
+                .collapsible(false);
+            let (_, placement) = show_dialog(
+                ctx,
+                "update",
+                self.settings.window_layout.dialogs.get("update").copied(),
+                window,
+                egui::vec2(470.0, 220.0),
+                |ui| {
                     ui.label(format!("RustyShare v{} is available", info.latest_version));
                     if !info.notes_summary.is_empty() {
                         ui.label(&info.notes_summary);
                     }
                     ui.hyperlink_to("View release on GitHub", &info.release_url);
                     if self.downloaded_update.is_some() {
-                        install = ui.button("Quit RustyShare and run installer").clicked();
+                        install = with_usage_tip(
+                            ui.button("Quit RustyShare and run installer"),
+                            "Apply the downloaded update",
+                            "Click to close RustyShare and launch setup.",
+                        )
+                        .clicked();
                     } else if self.update_downloading {
                         ui.spinner();
                         ui.label("Downloading installer…");
                         ctx.request_repaint_after(Duration::from_millis(150));
-                    } else if info.installer_sha256.is_some() && ui.button("Download installer").clicked() {
+                    } else if info.installer_sha256.is_some() && with_usage_tip(
+                        ui.button("Download installer"),
+                        "Download the available update",
+                        "Click to download and verify the installer before running it.",
+                    )
+                    .clicked() {
                         self.update_downloading = true;
                         let tx = self.bg_job_tx.clone();
                         thread::spawn(move || {
@@ -3946,7 +4122,9 @@ impl RustyShareApp {
                             let _ = tx.send(BackgroundJobResult::UpdateDownloaded(result));
                         });
                     }
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "update", placement);
             if install {
                 if let Some(path) = &self.downloaded_update {
                     match crate::tools::updater::launch_installer(path) {
@@ -3964,21 +4142,38 @@ impl RustyShareApp {
             let mut open = true;
             let mut save = false;
             let mut discard = false;
-            egui::Window::new("Scrolling Capture Preview")
+            let window = egui::Window::new("Scrolling Capture Preview")
                 .open(&mut open)
-                .collapsible(false)
-                .default_width(660.0)
-                .show(ctx, |ui| {
+                .collapsible(false);
+            let (_, placement) = show_dialog(
+                ctx,
+                "scrolling_preview",
+                self.settings.window_layout.dialogs.get("scrolling_preview").copied(),
+                window,
+                egui::vec2(660.0, 440.0),
+                |ui| {
                     ui.horizontal(|ui| {
-                        save = ui.button("Finish Capture").clicked();
-                        discard = ui.button("Discard").clicked();
+                        save = with_usage_tip(
+                            ui.button("Finish Capture"),
+                            "Save the scrolling capture",
+                            "Click after capturing the sections you want to stitch together.",
+                        )
+                        .clicked();
+                        discard = with_usage_tip(
+                            ui.button("Discard"),
+                            "Discard the scrolling capture",
+                            "Click to close the preview without saving the result.",
+                        )
+                        .clicked();
                         ui.label(format!("{} × {} px", image.width(), image.height()));
                     });
                     egui::ScrollArea::both().max_height(ctx.screen_rect().height() * 0.65).show(ui, |ui| {
                         let scale = (ui.available_width() / preview.size_vec2().x).min(1.0);
                         ui.image((preview.id(), preview.size_vec2() * scale));
                     });
-                });
+                },
+            );
+            remember_dialog(&mut self.settings.window_layout, "scrolling_preview", placement);
             if save {
                 self.save_scrolling_capture(ctx, image);
             } else if open && !discard {
@@ -3988,7 +4183,7 @@ impl RustyShareApp {
             }
         }
 
-        if let Some(toast) = render_about_dialog(ctx, &palette, &mut self.show_about_dialog) {
+        if let Some(toast) = render_about_dialog(ctx, &palette, &mut self.show_about_dialog, &mut self.settings.window_layout) {
             self.set_status(toast);
         }
         if let Some(toast) = self.ocr_dialog.render(ctx, &palette, &mut self.settings) {
@@ -4229,8 +4424,18 @@ impl RustyShareApp {
                 ui.label(upload.file_path.display().to_string());
                 ui.label(format!("Destination: {}", upload.provider.label()));
                 ui.horizontal(|ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    confirm = ui.button("Upload").clicked();
+                    cancel = with_usage_tip(
+                        ui.button("Cancel"),
+                        "Dismiss this dialog",
+                        "Close it without starting the requested action.",
+                    )
+                    .clicked();
+                    confirm = with_usage_tip(
+                        ui.button("Upload"),
+                        "Confirm this upload",
+                        "Review the file and destination first, then click to send it.",
+                    )
+                    .clicked();
                 });
             });
             if confirm {
@@ -4248,16 +4453,31 @@ impl RustyShareApp {
                 ui.label(file_name);
                 ui.label(&url);
                 ui.horizontal(|ui| {
-                    if ui.button("Copy link").clicked() {
+                    if with_usage_tip(
+                        ui.button("Copy link"),
+                        "Copy the uploaded file's URL",
+                        "Paste the link into another app to share it.",
+                    )
+                    .clicked() {
                         match copy_text_to_clipboard(&url) {
                             Ok(()) => self.set_status("Copied upload link"),
                             Err(err) => self.set_status(format!("Could not copy link: {err}")),
                         }
                     }
-                    if ui.button("Open link").clicked() {
+                    if with_usage_tip(
+                        ui.button("Open link"),
+                        "Open the uploaded URL in your browser",
+                        "Click to check or view the uploaded result.",
+                    )
+                    .clicked() {
                         win32_window::open_url_in_browser(&url);
                     }
-                    close = ui.button("Done").clicked();
+                    close = with_usage_tip(
+                        ui.button("Done"),
+                        "Close the upload result",
+                        "Copy or open the link first if you need it.",
+                    )
+                    .clicked();
                 });
             });
             if close || dialog.should_close() {
@@ -4766,6 +4986,37 @@ impl RustyShareApp {
                 Err(err) => self.set_status(format!("Upload failed: {err}")),
             }
         }
+    }
+
+    fn prompt_and_upload_folder(&mut self, ctx: &egui::Context) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else { return };
+        let Ok(output) = self.settings.generate_output_path("zip") else {
+            self.set_status("Could not create an output path for the folder archive");
+            return;
+        };
+        let tx = self.bg_job_tx.clone();
+        let ctx = ctx.clone();
+        self.set_status("Preparing folder archive…");
+        thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+
+            let archive_name = format!(".rustyshare-{}.zip", uuid::Uuid::new_v4());
+            let temporary = output.with_file_name(&archive_name);
+            let result = (|| {
+                let archived = std::process::Command::new("tar.exe")
+                    .args(["-a", "-cf"]).arg(&temporary).arg("--exclude").arg(&archive_name)
+                    .args(["-C"]).arg(&folder).args(["--", "."])
+                    .creation_flags(0x08000000).output().map_err(|err| err.to_string())?;
+                if !archived.status.success() {
+                    return Err(String::from_utf8_lossy(&archived.stderr).trim().to_owned());
+                }
+                std::fs::rename(&temporary, &output).map_err(|err| err.to_string())?;
+                Ok(output)
+            })();
+            let _ = std::fs::remove_file(&temporary);
+            let _ = tx.send(BackgroundJobResult::FolderArchived(result));
+            ctx.request_repaint();
+        });
     }
 
     fn upload_clipboard_content(&mut self) {

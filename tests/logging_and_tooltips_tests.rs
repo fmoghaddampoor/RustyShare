@@ -19,25 +19,99 @@ fn crash_breadcrumb_updates_atomically() {
 }
 
 #[test]
-fn theme_configures_snappy_tooltip_delay_and_with_usage_tip_renders() {
+fn dark_mode_icon_has_a_filled_crescent_and_open_cutout_at_titlebar_size() {
+    use rustyshare::ui::icons::{paint_sidebar_icon, SidebarIcon};
+
     let ctx = egui::Context::default();
-    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+    let rect = egui::Rect::from_min_size(egui::pos2(32.0, 32.0), egui::vec2(16.0, 16.0));
+    let output = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            paint_sidebar_icon(ui.painter(), rect, SidebarIcon::ThemeMoon, egui::Color32::BLACK);
+        });
+    });
+    let moon = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Mesh(mesh) => Some(mesh),
+        _ => None,
+    }).expect("the moon uses a filled mesh");
+    let filled = |x, y| {
+        let point = rect.min + egui::vec2(x, y);
+        moon.indices.chunks_exact(3).any(|triangle| {
+            let vertex = |i: usize| moon.vertices[triangle[i] as usize].pos;
+            let side = |a, b| {
+                let edge = vertex(b) - vertex(a);
+                let offset = point - vertex(a);
+                edge.x * offset.y - edge.y * offset.x
+            };
+            let sides = [side(0, 1), side(1, 2), side(2, 0)];
+            sides.iter().all(|side| *side > 0.0) || sides.iter().all(|side| *side < 0.0)
+        })
+    };
+    assert!(filled(4.2, 9.8));
+    assert!(filled(9.1, 12.9));
+    assert!(!filled(11.0, 5.0));
+}
+
+#[test]
+fn theme_configures_snappy_tooltip_delay_and_with_usage_tip_renders() {
+    for (mode, enabled) in [
+        (ThemeMode::Dark, true),
+        (ThemeMode::Light, true),
+        (ThemeMode::Dark, false),
+        (ThemeMode::Light, false),
+    ] {
+        let ctx = egui::Context::default();
         let palette = apply_theme(&ctx, mode);
         assert!(
             ctx.style().interaction.tooltip_delay <= 0.3,
             "tooltip_delay should be <= 0.3s for snappy hover feedback"
         );
-        let mut clicked = false;
-        let _ = ctx.run(RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let resp = ui.button("Sample Action");
-                if with_usage_tip(resp, "Sample tooltip title", "Click to test.").clicked() {
-                    clicked = true;
-                }
-            });
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
         });
-        assert!(!clicked);
-        assert_eq!(palette.mode, mode);
+        let position = std::cell::Cell::new(egui::Pos2::ZERO);
+        let draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add_enabled(enabled, egui::Button::new("Sample Action"));
+                position.set(resp.rect.center());
+                assert!(!with_usage_tip(resp, "Sample tooltip title", "Click to test.").clicked());
+            });
+        };
+        let _ = ctx.run(RawInput::default(), &draw);
+        let mut shown = None;
+        for frame in 0..3 {
+            let output = ctx.run(
+                RawInput {
+                    time: Some(1.0 + f64::from(frame) / 60.0),
+                    events: vec![egui::Event::PointerMoved(position.get())],
+                    ..RawInput::default()
+                },
+                &draw,
+            );
+            let find = |label| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == label => Some(shape),
+                    _ => None,
+                })
+            };
+            if let (Some(title), Some(usage)) =
+                (find("Sample tooltip title"), find("Usage: Click to test."))
+            {
+                let color = title.galley.job.sections[0].format.color;
+                let color = title.override_text_color.unwrap_or_else(|| {
+                    if color == egui::Color32::PLACEHOLDER {
+                        title.fallback_color
+                    } else {
+                        color
+                    }
+                });
+                shown = Some((color, title.pos.y, usage.pos.y));
+                break;
+            }
+        }
+        let (color, title_y, usage_y) = shown.expect("hover displays both tooltip lines");
+        assert_eq!(color, palette.text_primary);
+        assert!(title_y < usage_y);
     }
 }
 

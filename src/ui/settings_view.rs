@@ -482,7 +482,12 @@ impl SettingsViewState {
                             "Check GitHub Releases for updates automatically on startup",
                         )
                         .changed();
-                        if ui.button("Check Updates Now").clicked() {
+                        if with_usage_tip(
+                            ui.button("Check Updates Now"),
+                            "Check for a newer RustyShare release",
+                            "Click to contact GitHub and see whether an update is available.",
+                        )
+                        .clicked() {
                             event = Some(SettingsEvent::CheckUpdates);
                         }
                     });
@@ -518,7 +523,12 @@ impl SettingsViewState {
                                 }
                             }
                         }
-                        if ui.button("Export Settings...").clicked() {
+                        if with_usage_tip(
+                            ui.button("Export Settings..."),
+                            "Save a settings backup",
+                            "Choose where to write your configuration as a JSON file.",
+                        )
+                        .clicked() {
                             if let Some(dest) = rfd::FileDialog::new()
                                 .add_filter("JSON", &["json"])
                                 .set_file_name("rustyshare_settings_backup.json")
@@ -535,7 +545,12 @@ impl SettingsViewState {
                                 }
                             }
                         }
-                        if ui.button("Import Settings...").clicked() {
+                        if with_usage_tip(
+                            ui.button("Import Settings..."),
+                            "Restore a settings backup",
+                            "Choose a RustyShare settings JSON file to load its configuration.",
+                        )
+                        .clicked() {
                             if let Some(src) = rfd::FileDialog::new()
                                 .add_filter("JSON", &["json"])
                                 .pick_file()
@@ -602,6 +617,16 @@ impl SettingsViewState {
                         "Check to copy the Windows path on disk instead of image pixels after saving.",
                     )
                     .changed();
+                    changed |= with_usage_tip(
+                        styled_checkbox(ui, palette, &mut settings.after_capture.copy_file_to_clipboard, "Copy saved file to clipboard"),
+                        "Copy the actual capture file",
+                        "Enable Save image to file, then paste the saved file into Explorer or a file attachment field.",
+                    ).changed();
+                    changed |= with_usage_tip(
+                        styled_checkbox(ui, palette, &mut settings.after_capture.open_in_photo_editor, "Open in layered photo editor"),
+                        "Send new captures to the Photo Editor",
+                        "Enable this to add each captured image to the layered editor automatically.",
+                    ).changed();
                     changed |= with_usage_tip(
                         styled_checkbox(
                             ui,
@@ -724,13 +749,23 @@ impl SettingsViewState {
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| "(Built-in Tone)".to_string());
                             ui.label(RichText::new(cur).monospace().color(palette.text_secondary));
-                            if ui.small_button("Browse...").clicked() {
+                            if with_usage_tip(
+                                ui.small_button("Browse..."),
+                                "Choose a replacement sound",
+                                "Select a WAV file to use for this notification.",
+                            )
+                            .clicked() {
                                 if let Some(p) = rfd::FileDialog::new().add_filter("WAV Audio", &["wav"]).pick_file() {
                                     *slot = Some(p);
                                     changed = true;
                                 }
                             }
-                            if slot.is_some() && ui.small_button("Reset").clicked() {
+                            if slot.is_some() && with_usage_tip(
+                                ui.small_button("Reset"),
+                                "Restore the built-in notification sound",
+                                "Click to clear the custom sound file for this event.",
+                            )
+                            .clicked() {
                                 *slot = None;
                                 changed = true;
                             }
@@ -1084,7 +1119,12 @@ impl SettingsViewState {
                                     .desired_width(150.0),
                             )
                             .changed();
-                        if ui.button("Download FFmpeg…").clicked() {
+                        if with_usage_tip(
+                            ui.button("Download FFmpeg…"),
+                            "Install the optional FFmpeg tools",
+                            "Click to download and verify FFmpeg for recording and conversion.",
+                        )
+                        .clicked() {
                             event = Some(SettingsEvent::InstallFfmpeg);
                         }
                     });
@@ -1471,7 +1511,12 @@ impl SettingsViewState {
                                 "Imgur OAuth Bearer Token",
                                 "Optional OAuth access token to upload images into your personal Imgur account.",
                             );
-                            if ui.button("Sign In with Imgur OAuth (Browser)...").clicked() {
+                            if with_usage_tip(
+                                ui.button("Sign In with Imgur OAuth (Browser)..."),
+                                "Connect an Imgur account",
+                                "Complete sign-in in your browser, then return to RustyShare.",
+                            )
+                            .clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::Imgur));
                             }
                         }
@@ -1538,6 +1583,10 @@ impl SettingsViewState {
                                         &format!("Use {} protocol", proto.scheme()),
                                         "Click to select FTP, FTPS (TLS), or SFTP (SSH).",
                                     ) {
+                                        let default_port = |protocol| if protocol == FtpProtocol::Sftp { 22 } else { 21 };
+                                        if settings.uploader.ftp_port == default_port(settings.uploader.ftp_protocol) {
+                                            settings.uploader.ftp_port = default_port(proto);
+                                        }
                                         settings.uploader.ftp_protocol = proto;
                                         changed = true;
                                     }
@@ -1549,7 +1598,7 @@ impl SettingsViewState {
                                             .range(1..=65535),
                                     ),
                                     "Remote server TCP port",
-                                    "Drag or type server port (21 for FTP/FTPS, 22 for SFTP).",
+                                    "Use 21 for FTP or explicit FTPS, 990 for implicit FTPS, or 22 for SFTP unless your server uses another port.",
                                 )
                                 .changed();
                             });
@@ -1574,6 +1623,9 @@ impl SettingsViewState {
                                 "Server login password",
                                 "Enter password (masked on screen).",
                             );
+                            if settings.uploader.ftp_protocol == FtpProtocol::Sftp {
+                                ui.label("SFTP checks the server’s RSA host key in your Windows OpenSSH known_hosts file.");
+                            }
                             changed |= text_row(
                                 ui,
                                 "Remote Directory:",
@@ -1604,7 +1656,12 @@ impl SettingsViewState {
                                 "Dropbox folder path",
                                 "Enter destination path such as /RustyShare inside Dropbox.",
                             );
-                            if ui.button("Sign In with Dropbox OAuth (Browser)...").clicked() {
+                            if with_usage_tip(
+                                ui.button("Sign In with Dropbox OAuth (Browser)..."),
+                                "Connect a Dropbox account",
+                                "Complete sign-in in your browser to authorize uploads.",
+                            )
+                            .clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::Dropbox));
                             }
                         }
@@ -1623,7 +1680,12 @@ impl SettingsViewState {
                                 "OneDrive target folder path",
                                 "Enter destination folder relative to your OneDrive root.",
                             );
-                            if ui.button("Sign In with OneDrive OAuth (Browser)...").clicked() {
+                            if with_usage_tip(
+                                ui.button("Sign In with OneDrive OAuth (Browser)..."),
+                                "Connect a OneDrive account",
+                                "Complete sign-in in your browser to authorize uploads.",
+                            )
+                            .clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::OneDrive));
                             }
                         }
@@ -1642,7 +1704,12 @@ impl SettingsViewState {
                                 "Google Drive folder ID",
                                 "Optional parent folder ID from the Drive URL (leave blank for Drive root).",
                             );
-                            if ui.button("Sign In with Google Drive OAuth (Browser)...").clicked() {
+                            if with_usage_tip(
+                                ui.button("Sign In with Google Drive OAuth (Browser)..."),
+                                "Connect a Google Drive account",
+                                "Complete sign-in in your browser to authorize uploads.",
+                            )
+                            .clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::GoogleDrive));
                             }
                         }
@@ -1654,7 +1721,12 @@ impl SettingsViewState {
                                 "Optional object path prefix", "For example, captures/desktop.");
                             changed |= secret_row(ui, "Access token", &mut extra.gcs_access_token,
                                 "Google Cloud Storage OAuth token", "Use a token with the devstorage.read_write scope.");
-                            if ui.button("Sign in to Google Cloud Storage").clicked() {
+                            if with_usage_tip(
+                                ui.button("Sign in to Google Cloud Storage"),
+                                "Authorize Cloud Storage uploads",
+                                "Complete Google sign-in in your browser before uploading to the configured bucket.",
+                            )
+                            .clicked() {
                                 event = Some(SettingsEvent::StartOAuth(OAuthProvider::GoogleCloudStorage));
                             }
                         }
@@ -1716,6 +1788,27 @@ impl SettingsViewState {
                                 "PrivateBin expiration policy", "Use a server value such as 1hour, 1day or 1week. Blank uses 1week.");
                             changed |= ui.checkbox(&mut extra.privatebin_burn, "Burn after reading").changed();
                         }
+                        UploaderProvider::Seafile => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Server URL", &mut extra.seafile_server, "Seafile server", "Enter the HTTPS address of your server.");
+                            changed |= secret_row(ui, "API token", &mut extra.seafile_token, "Seafile authentication", "Enter a token with access to the library and share-link creation.");
+                            changed |= text_row(ui, "Library ID", &mut extra.seafile_library, "Destination library", "Enter the ID of the library to upload into.");
+                            changed |= text_row(ui, "Folder", &mut extra.seafile_folder, "Folder within the library", "Enter an existing folder path or leave blank for the library root.");
+                        }
+                        UploaderProvider::Streamable => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Email", &mut extra.streamable_email, "Streamable account", "Enter the account email for authenticated video uploads.");
+                            changed |= secret_row(ui, "Password", &mut extra.streamable_password, "Streamable authentication", "Enter the account password, or leave both account fields blank if anonymous uploads are available.");
+                        }
+                        UploaderProvider::Plik => {
+                            let extra = &mut settings.uploader.extra_destinations;
+                            changed |= text_row(ui, "Server URL", &mut extra.plik_server, "Plik server", "Enter the HTTPS address of the Plik server.");
+                            changed |= secret_row(ui, "Upload token", &mut extra.plik_token, "Optional Plik authentication", "Provide a token if your server requires one.");
+                            changed |= with_usage_tip(ui.add(egui::DragValue::new(&mut extra.plik_ttl_seconds).suffix(" s")),
+                                "Upload expiration", "Enter a lifetime in seconds, or use zero for the server default.").changed();
+                            changed |= with_usage_tip(ui.checkbox(&mut extra.plik_one_shot, "Single download"),
+                                "Expire the link after its first download", "Enable single-download sharing on servers that allow it.").changed();
+                        }
                         UploaderProvider::MediaFire => {
                             let extra = &mut settings.uploader.extra_destinations;
                             changed |= text_row(ui, "Email", &mut extra.mediafire_email,
@@ -1740,7 +1833,12 @@ impl SettingsViewState {
                         }
                         UploaderProvider::SxcuCustom => {
                             ui.horizontal(|ui| {
-                                if ui.button("Import .sxcu File...").clicked() {
+                                if with_usage_tip(
+                                    ui.button("Import .sxcu File..."),
+                                    "Load a ShareX custom uploader",
+                                    "Choose an .sxcu file to add its upload configuration.",
+                                )
+                                .clicked() {
                                     if let Some(p) = rfd::FileDialog::new()
                                         .add_filter("ShareX Custom Uploader", &["sxcu", "json"])
                                         .pick_file()
@@ -1768,7 +1866,12 @@ impl SettingsViewState {
                                     .find(|p| p.name == settings.uploader.active_sxcu_name)
                                     .or_else(|| settings.uploader.sxcu_profiles.first())
                                 {
-                                    if ui.button("Export Active .sxcu...").clicked() {
+                                    if with_usage_tip(
+                                        ui.button("Export Active .sxcu..."),
+                                        "Save the selected custom uploader",
+                                        "Choose a location for the ShareX-compatible .sxcu file.",
+                                    )
+                                    .clicked() {
                                         if let Some(dest) = rfd::FileDialog::new()
                                             .add_filter("ShareX Custom Uploader", &["sxcu"])
                                             .set_file_name(format!("{}.sxcu", cur.name))
@@ -2099,13 +2202,23 @@ impl SettingsViewState {
                                         .desired_width(90.0),
                                 )
                                 .changed();
-                            if ui.small_button("Move To...").clicked() {
+                            if with_usage_tip(
+                                ui.small_button("Move To..."),
+                                "Choose a destination for uploaded files",
+                                "Select the folder this rule moves files to after a successful upload.",
+                            )
+                            .clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     rule.move_to_folder = Some(dir);
                                     changed = true;
                                 }
                             }
-                            if rule.move_to_folder.is_some() && ui.small_button("Clr Move").clicked() {
+                            if rule.move_to_folder.is_some() && with_usage_tip(
+                                ui.small_button("Clr Move"),
+                                "Clear the post-upload move folder",
+                                "Click to keep files in the watched folder after uploading.",
+                            )
+                            .clicked() {
                                 rule.move_to_folder = None;
                                 changed = true;
                             }
@@ -2207,7 +2320,12 @@ impl SettingsViewState {
                     ui.separator();
                     ui.label("Browser uploads · Chrome and Edge");
                     ui.label("Load the RustyShare browser folder as an unpacked extension, then enter its ID.");
-                    if ui.button("Open browser extension folder").clicked() {
+                    if with_usage_tip(
+                        ui.button("Open browser extension folder"),
+                        "Find the bundled browser extension",
+                        "Open the folder to select it when loading an unpacked extension.",
+                    )
+                    .clicked() {
                         if let Ok(executable) = std::env::current_exe() {
                             let folder = executable.with_file_name("browser");
                             if folder.is_dir() {
@@ -2219,10 +2337,20 @@ impl SettingsViewState {
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.browser_extension_id).hint_text("Browser extension ID"));
-                        if ui.button("Register browser extension").clicked() {
+                        if with_usage_tip(
+                            ui.button("Register browser extension"),
+                            "Connect the extension to RustyShare",
+                            "Enter the installed extension ID, then register the local browser connection.",
+                        )
+                        .clicked() {
                             event = Some(SettingsEvent::RegisterBrowserExtension(self.browser_extension_id.clone()));
                         }
-                        if !settings.browser_extension_id.is_empty() && ui.button("Disconnect extension").clicked() {
+                        if !settings.browser_extension_id.is_empty() && with_usage_tip(
+                            ui.button("Disconnect extension"),
+                            "Remove the local browser connection",
+                            "Click to unregister the extension from RustyShare.",
+                        )
+                        .clicked() {
                             event = Some(SettingsEvent::RegisterBrowserExtension(String::new()));
                         }
                     });

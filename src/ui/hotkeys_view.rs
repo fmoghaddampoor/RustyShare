@@ -425,7 +425,12 @@ impl HotkeysViewState {
                                 }
                             }
                         }
-                        if ui.button("Task").clicked() {
+                        if with_usage_tip(
+                            ui.button("Task"),
+                            "Set what this workflow does",
+                            "Open the task settings to edit its output, capture area, or other options.",
+                        )
+                        .clicked() {
                             self.editing_workflow_override_id =
                                 if self.editing_workflow_override_id.as_deref() == Some(wf.id.as_str()) {
                                     None
@@ -433,7 +438,11 @@ impl HotkeysViewState {
                                     Some(wf.id.clone())
                                 };
                         }
-                        if ui.button(RichText::new("Delete").color(palette.danger)).clicked() {
+                        if with_usage_tip(
+                            ui.button(RichText::new("Delete").color(palette.danger)),
+                            "Remove this custom workflow and its shortcut",
+                            "Click beside the workflow you want to delete.",
+                        ).clicked() {
                             remove_wf_id = Some(wf.id.clone());
                         }
                     });
@@ -485,7 +494,12 @@ fn render_override_panel(
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong().color(palette.text_primary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Close").clicked() {
+            if with_usage_tip(
+                ui.button("Close"),
+                "Close the workflow task settings",
+                "Return to the hotkey list to continue editing workflows.",
+            )
+            .clicked() {
                 *close_clicked = true;
             }
         });
@@ -498,7 +512,12 @@ fn render_override_panel(
     )
     .changed();
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Choose screenshot folder…").clicked() {
+        if with_usage_tip(
+            ui.button("Choose screenshot folder…"),
+            "Set a folder for this workflow",
+            "Choose where screenshots from this workflow will be saved.",
+        )
+        .clicked() {
             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                 ov.output_directory = Some(path);
                 changed = true;
@@ -506,7 +525,12 @@ fn render_override_panel(
         }
         if let Some(path) = &ov.output_directory {
             ui.label(path.display().to_string());
-            if ui.button("Use default folder").clicked() {
+            if with_usage_tip(
+                ui.button("Use default folder"),
+                "Use the standard screenshot folder",
+                "Clear the folder override so the workflow follows application settings.",
+            )
+            .clicked() {
                 ov.output_directory = None;
                 changed = true;
             }

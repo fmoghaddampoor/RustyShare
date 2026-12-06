@@ -30,6 +30,7 @@ pub enum SidebarEvent {
     OcrRegion,
     ColorPicker,
     UploadFile,
+    UploadFolder,
     UploadClipboard,
     UploadText,
     UploadFromUrl,
@@ -336,6 +337,13 @@ pub fn render_sidebar(
         "Pick an image, document, or archive to upload via your configured File/Image destination.",
     ) {
         event = Some(SidebarEvent::UploadFile);
+    }
+    if sidebar_button(
+        ui, palette, SidebarIcon::Folder, "Upload Folder…", false,
+        "Share an entire folder as a ZIP archive",
+        "Choose a folder to package and send to your file destination.",
+    ) {
+        event = Some(SidebarEvent::UploadFolder);
     }
     if sidebar_button(
         ui,

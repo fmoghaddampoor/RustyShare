@@ -42,6 +42,16 @@ pub struct ExtraDestinations {
     pub mediafire_api_key: String,
     /// Destination path inside the MediaFire account.
     pub mediafire_path: String,
+    pub seafile_server: String,
+    pub seafile_token: String,
+    pub seafile_library: String,
+    pub seafile_folder: String,
+    pub streamable_email: String,
+    pub streamable_password: String,
+    pub plik_server: String,
+    pub plik_token: String,
+    pub plik_ttl_seconds: u32,
+    pub plik_one_shot: bool,
     /// HTTPS address of a PrivateBin installation.
     pub privatebin_url: String,
     /// Username for optional HTTP Basic authentication on the PrivateBin server.

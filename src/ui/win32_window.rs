@@ -1,3 +1,4 @@
+use crate::capture::CaptureRect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
@@ -8,7 +9,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{
@@ -50,7 +51,7 @@ extern "system" {
     fn ILFree(pidl: *const std::ffi::c_void);
 }
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongW, GetWindowRect, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    FindWindowW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
     HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE,
@@ -305,6 +306,119 @@ pub fn maximize_to_work_area(raw_hwnd: isize, always_on_top: bool) {
             SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         );
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Reads visible dashboard bounds in physical pixels, including on monitors left of the primary.
+pub(crate) fn dashboard_bounds(raw_hwnd: isize) -> Option<CaptureRect> {
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let width = u32::try_from(rect.right - rect.left).ok()?;
+        let height = u32::try_from(rect.bottom - rect.top).ok()?;
+        (width > 0 && height > 0).then_some(CaptureRect::new(rect.left, rect.top, width, height))
+    }
+}
+
+/// Restores dashboard geometry independently of the capture window's current monitor.
+pub(crate) fn place_dashboard(
+    raw_hwnd: isize,
+    bounds: CaptureRect,
+    maximized: bool,
+    always_on_top: bool,
+) {
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let width = bounds.width.min(i32::MAX as u32) as i32;
+        let height = bounds.height.min(i32::MAX as u32) as i32;
+        let saved = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(width),
+            bottom: bounds.y.saturating_add(height),
+        };
+        let monitor = if maximized {
+            MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(
+                POINT { x: saved.left, y: saved.top },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            monitor_work_area(hwnd)
+        };
+        let position = if maximized {
+            work
+        } else {
+            fit_dashboard_bounds(saved, work, crate::capture::get_virtual_screen_rect())
+        };
+        let z_order = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        ensure_taskbar_style(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd, z_order, position.left, position.top,
+            position.right - position.left, position.bottom - position.top,
+            SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn fit_dashboard_bounds(saved: RECT, work: RECT, desktop: CaptureRect) -> RECT {
+    let w = saved.right.saturating_sub(saved.left);
+    let h = saved.bottom.saturating_sub(saved.top);
+    let desktop_right = i64::from(desktop.x) + i64::from(desktop.width);
+    let desktop_bottom = i64::from(desktop.y) + i64::from(desktop.height);
+    if w > 0 && h > 0 && saved.left >= work.left && saved.top >= work.top
+        && saved.left.saturating_add(64) <= work.right && saved.top.saturating_add(32) <= work.bottom
+        && i64::from(saved.right) <= desktop_right && i64::from(saved.bottom) <= desktop_bottom
+    {
+        return saved;
+    }
+    let w = w.clamp(800.min(work.right - work.left), work.right - work.left);
+    let h = h.clamp(520.min(work.bottom - work.top), work.bottom - work.top);
+    let left = saved.left.clamp(work.left, work.right - w);
+    let top = saved.top.clamp(work.top, work.bottom - h);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+#[cfg(test)]
+mod dashboard_placement_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_exact_dashboard_bounds_on_a_secondary_monitor() {
+        let saved = RECT { left: -1480, top: 100, right: -470, bottom: 720 };
+        let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let desktop = CaptureRect::new(-1920, 0, 3840, 1080);
+        let rect = fit_dashboard_bounds(saved, work, desktop);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-1480, 100, -470, 720));
+    }
+
+    #[test]
+    fn keeps_a_dashboard_that_spans_connected_monitors() {
+        let saved = RECT { left: -420, top: 100, right: 780, bottom: 720 };
+        let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let desktop = CaptureRect::new(-1920, 0, 3840, 1080);
+        let rect = fit_dashboard_bounds(saved, work, desktop);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-420, 100, 780, 720));
+    }
+
+    #[test]
+    fn moves_dashboard_back_into_view_when_the_saved_monitor_is_gone() {
+        let saved = RECT { left: -1480, top: 100, right: -470, bottom: 720 };
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let desktop = CaptureRect::new(0, 0, 1920, 1080);
+        let rect = fit_dashboard_bounds(saved, work, desktop);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (0, 100, 1010, 720));
     }
 }
 

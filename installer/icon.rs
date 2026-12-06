@@ -26,7 +26,7 @@ pub fn write_app_icon(path: &Path) -> io::Result<()> {
             images.extend_from_slice(&value.to_le_bytes());
         }
         for row in rgba.chunks_exact(size as usize * 4).rev() {
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 images.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
         }

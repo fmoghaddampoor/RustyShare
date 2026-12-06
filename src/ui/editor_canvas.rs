@@ -570,10 +570,18 @@ impl AnnotationEditorState {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Undo / Redo History:").strong().color(palette.text_primary));
-                        if ui.add_enabled(self.document.can_undo(), egui::Button::new("Undo")).clicked() && self.document.undo() {
+                        if with_usage_tip(
+                            ui.add_enabled(self.document.can_undo(), egui::Button::new("Undo")),
+                            "Reverse the last editor change",
+                            "Click after making a change to return to the previous state.",
+                        ).clicked() && self.document.undo() {
                             self.refresh_texture(ctx);
                         }
-                        if ui.add_enabled(self.document.can_redo(), egui::Button::new("Redo")).clicked() && self.document.redo() {
+                        if with_usage_tip(
+                            ui.add_enabled(self.document.can_redo(), egui::Button::new("Redo")),
+                            "Reapply the last undone change",
+                            "Click after using Undo to restore that change.",
+                        ).clicked() && self.document.redo() {
                             self.refresh_texture(ctx);
                         }
                         ui.label(
@@ -777,10 +785,18 @@ impl AnnotationEditorState {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new("Selected:").strong().color(palette.accent));
-                            if ui.small_button("Front").clicked() {
+                            if with_usage_tip(
+                                ui.small_button("Front"),
+                                "Bring the annotation in front of the others",
+                                "Select an annotation, then click to move it to the top.",
+                            ).clicked() {
                                 self.document.bring_selected_to_front();
                             }
-                            if ui.small_button("Back").clicked() {
+                            if with_usage_tip(
+                                ui.small_button("Back"),
+                                "Send the annotation behind the others",
+                                "Select an annotation, then click to move it to the bottom.",
+                            ).clicked() {
                                 self.document.send_selected_to_back();
                             }
                             let mut ann_clone = self.document.annotations[sel_idx].clone();
@@ -2052,18 +2068,27 @@ pub fn render_editor_tools_bar(
                     {
                         cmd = ToolbarCommand::ImportSticker;
                     }
-                    ui.menu_button("Emoji", |ui| {
+                    let emoji = ui.menu_button("Emoji", |ui| {
                         for (symbol, label) in [
                             ("😀", "Smile"), ("😂", "Laugh"), ("👍", "Thumbs up"),
                             ("👎", "Thumbs down"), ("❤", "Heart"), ("🔥", "Fire"),
                             ("⭐", "Star"), ("🎉", "Party"), ("⚠", "Warning"),
                         ] {
-                            if ui.button(format!("{symbol} {label}")).clicked() {
+                            if with_usage_tip(
+                                ui.button(format!("{symbol} {label}")),
+                                "Add this emoji as a stamp",
+                                "Select an emoji, then position the stamp on the image.",
+                            ).clicked() {
                                 cmd = ToolbarCommand::InsertEmoji(symbol);
                                 ui.close_menu();
                             }
                         }
                     });
+                    with_usage_tip(
+                        emoji.response,
+                        "Choose an emoji stamp",
+                        "Open the menu and pick a stamp to place on the image.",
+                    );
                 }
                 if *active_tool == AnnotationTool::CutOut {
                     ui.separator();

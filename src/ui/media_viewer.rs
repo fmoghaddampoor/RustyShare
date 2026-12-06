@@ -685,7 +685,12 @@ impl MediaViewerState {
                                     player.speed = spd;
                                 }
                             }
-                            if ui.button("Trim GIF").clicked() {
+                            if with_usage_tip(
+                                ui.button("Trim GIF"),
+                                "Select a frame range to keep",
+                                "Open the trim controls and set the first and last frames.",
+                            )
+                            .clicked() {
                                 *trim_range = if trim_range.is_some() {
                                     None
                                 } else {
@@ -699,7 +704,12 @@ impl MediaViewerState {
                                 ui.add(egui::DragValue::new(first).range(1..=*last));
                                 ui.label("Last frame");
                                 ui.add(egui::DragValue::new(last).range(*first..=player.frame_count()));
-                                if ui.button("Save trimmed GIF").clicked() {
+                                if with_usage_tip(
+                                    ui.button("Save trimmed GIF"),
+                                    "Export the selected GIF frames",
+                                    "Set the range first, then save the result as a new History item.",
+                                )
+                                .clicked() {
                                     event = Some(MediaViewerEvent::TrimGif {
                                         player: player.clone(),
                                         first_frame: *first - 1,

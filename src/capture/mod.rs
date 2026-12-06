@@ -10,6 +10,7 @@ pub mod screen;
 pub mod scrolling;
 
 pub use clipboard::{
+    copy_file_to_clipboard,
     copy_image_to_clipboard, copy_text_to_clipboard, read_image_from_clipboard,
     read_text_from_clipboard,
 };

@@ -180,7 +180,7 @@ pub fn sign_s3_v4_put(
     amz_date: &str,
 ) -> (String, String, String) {
     sign_s3_v4(
-        S3CanonicalRequest { method: "PUT", uri: canonical_uri, query: "", host, payload },
+        S3CanonicalRequest { method: "PUT", uri: canonical_uri, query: "", host, payload, copy_source: None },
         region, access_key, secret_key, amz_date,
     )
 }
@@ -192,18 +192,23 @@ pub(crate) struct S3CanonicalRequest<'a> {
     pub query: &'a str,
     pub host: &'a str,
     pub payload: &'a [u8],
+    pub copy_source: Option<&'a str>,
 }
 
 pub(crate) fn sign_s3_v4(
     request: S3CanonicalRequest<'_>, region: &str, access_key: &str, secret_key: &str, amz_date: &str,
 ) -> (String, String, String) {
-    let S3CanonicalRequest { method, uri, query, host, payload } = request;
+    let S3CanonicalRequest { method, uri, query, host, payload, copy_source } = request;
     let date_stamp = amz_date.get(..8).unwrap_or("19700101");
     let payload_hash = sha256_hex(payload);
-    let canonical_headers = format!(
-        "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let mut canonical_headers = format!("host:{host}\nx-amz-content-sha256:{payload_hash}\n");
+    let mut signed_headers = String::from("host;x-amz-content-sha256");
+    if let Some(source) = copy_source {
+        canonical_headers.push_str(&format!("x-amz-copy-source:{source}\n"));
+        signed_headers.push_str(";x-amz-copy-source");
+    }
+    canonical_headers.push_str(&format!("x-amz-date:{amz_date}\n"));
+    signed_headers.push_str(";x-amz-date");
     let canonical_request = format!(
         "{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );

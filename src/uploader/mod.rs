@@ -13,6 +13,7 @@ pub mod providers;
 /// Upload job state, progress, cancellation, and retry metadata.
 pub mod queue;
 pub(crate) mod s3;
+pub(crate) mod sftp;
 /// ShareX custom uploader profiles and response templates.
 pub mod sxcu;
 /// Stable file detection and processing rules for watched folders.
@@ -32,3 +33,4 @@ pub use providers::{
 pub use queue::{UploadQueueManager, UploadTaskEntry, UploadTaskStatus};
 pub use sxcu::{evaluate_sxcu_expression, parse_sxcu_json, serialize_sxcu_json, SxcuUploader};
 pub use watch_folder::{matches_glob_patterns, WatchFolderHit, WatchFolderRule, WatchFolderTracker};
+mod additional_providers;

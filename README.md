@@ -8,12 +8,17 @@ RustyShare is a Windows desktop app for screenshot capture, annotation, recordin
 - **History** stores captures and recordings. Open a GIF, choose **Trim GIF**, then choose the inclusive first and last frames. The trimmed GIF appears in History as a new file.
 - **Hotkeys → Custom Workflows** lets you bind video or GIF recording to the active window, the last selected region, or a custom rectangle. Custom-region capture and recording use virtual desktop coordinates, which can be negative on secondary monitors.
 - **Tools → Background Remover** isolates the subject using the bundled U2NETP model and ONNX Runtime. Open an image, choose **Isolate subject**, then save a transparent PNG. Click a background color to use connected-color removal, or select another compatible ONNX segmentation model.
-- **Tools → Photo Editor** opens, stacks, positions, and adjusts image layers. Drag out a rectangular or elliptical selection to limit the **Soften brush** or **Clone stamp**. Right-click to sample the clone source. Import a same-size grayscale mask, save an editable `.rsphoto` project, or export a flattened PNG.
-- **Tools → Remote Storage** browses FTP, SFTP, and S3/R2. The S3 browser uses the endpoint, bucket, and credentials from **Uploaders & Watch**. It supports viewing folders, paging through files, uploading, downloading, and deleting objects.
+- **Tools → Photo Editor** supports rectangle, ellipse, lasso, and magic wand selections for retouching. Layers can share group visibility, use a grayscale mask or layer styles, and be adjusted with editable brightness, contrast, and saturation layers. Save an editable `.rsphoto` project or export a flattened PNG.
+- **Tools → Media Utilities** compares two images side by side or with a wipe, exports ICO files, adds gradient backgrounds and rounded corners, and creates GIFs from ordered still images. It can inspect image metadata and save a stripped copy. Install FFmpeg and FFprobe for media container metadata. Optional image analysis sends a resized image to the configured HTTPS vision provider when you choose **Analyze**.
+- **Tools → Mouse Highlighter** draws a click-through ring around the live pointer and changes its color while a mouse button is held.
+- **Tools → Remote Storage** browses FTP, FTPS, SFTP, and S3/R2 using the connection from **Uploaders & Watch**. Search and sort listings, rename files and folders, or download files. In S3/R2, **Load Entire Folder** includes all pages in search and sorting, and folder renames copy objects before removing the old keys.
+- **SFTP** uses the configured username and password. Verify the server's RSA host key with its administrator and add it to your Windows OpenSSH `known_hosts` file before connecting.
 - **Settings → Uploaders & Watch** configures independent image, text, and file destinations, URL shortening, and watch folders. **Confirm before uploading** shows the file and destination. **Show upload result** opens the resulting link with copy and open actions.
 - **Google Cloud Storage** accepts an OAuth sign-in or a Storage access token. The bucket's permissions determine access to the returned object URL. **Immich** takes a server URL and an API key and can create public links when enabled.
 - **PrivateBin** encrypts text locally and can add a paste password, expiration, or burn-after-reading setting. Use an ASCII paste password with older PrivateBin versions. **MediaFire** requires an account, developer application ID, and API key.
-- **After Capture** settings can pin the screenshot, scan it for QR codes, reveal the saved file in Explorer, or copy its folder path. Custom workflows can stop uploads, shorten clipboard links, and open History, the Photo Editor, or Background Remover.
+- **Seafile** uploads to a library and creates a download link. **Streamable** accepts video files. **Plik** supports an optional upload token, expiration, and one-time downloads.
+- **Upload Folder** creates a ZIP and queues it through the configured file destination.
+- **After Capture** can copy the saved screenshot as an Explorer file, or open it as a new layer in the Photo Editor. It can also pin the screenshot, scan it for QR codes, reveal the saved file in Explorer, or copy its folder path. Custom workflows can stop uploads, shorten clipboard links, and open History, the Photo Editor, or Background Remover.
 
 ## Build and inspect the code
 
@@ -31,7 +36,25 @@ Use `cargo rustdoc --lib --locked -- -W missing_docs` to locate public API items
 
 ## Publish an installer
 
-The Rust publisher builds and stages the application, browser integration, subject-removal runtime and model, and desktop and Start menu shortcuts in one Windows Installer package. It verifies SHA-256 checksums for downloaded assets, uses WiX, installs the package silently, verifies the replacement app is running, and commits and pushes the release.
+Check out [RustyMsi](https://github.com/fmoghaddampoor/RustyMsi) next to this repository
+(`C:\Development\RustyMsi` when RustyShare is in `C:\Development\RustyShare`).
+The publisher uses the sibling Rust crate to author the MSI.
+
+The following command builds and installs the current checkout.
+
+```powershell
+cargo run --locked --manifest-path tools/publisher/Cargo.toml -- --local
+```
+
+The local MSI uses the current version and is saved under `target/local-installer/`. The command verifies the installed binaries and checks that RustyShare is running.
+Interactive and silent installer sessions each leave a timestamped log in
+`%LOCALAPPDATA%\RustyShare\Installer\Logs`.
+
+The Rust publisher uses RustyMsi to package both RustyShare executables, browser integration,
+subject-removal runtime and model, and their notices in one per-user x64 MSI. It verifies
+SHA-256 checksums for downloaded assets, installs the package silently, verifies the replacement
+app is running, and commits and pushes versioned releases. The MSI keeps RustyShare's existing
+upgrade identity and remembers the install folder and shortcut preferences.
 
 Use `msiexec /i "RustyShare-x64.msi" /qn /norestart` for unattended installation. Setup closes any running installed RustyShare or MCP process and opens RustyShare when installation succeeds. In interactive setup, you can give setup permission to close the processes, close them yourself and retry, or cancel.
 

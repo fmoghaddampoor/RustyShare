@@ -335,16 +335,32 @@ impl HistoryGridState {
                 .color(palette.text_secondary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Import JSON").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Import JSON"),
+                    "Import history metadata",
+                    "Choose a RustyShare history JSON file to bring its entries into History.",
+                ).clicked() {
                     event = Some(HistoryGridEvent::ImportHistoryJson);
                 }
-                if ui.small_button("Export JSON").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Export JSON"),
+                    "Export history metadata",
+                    "Save a JSON backup that you can import into RustyShare later.",
+                ).clicked() {
                     event = Some(HistoryGridEvent::ExportHistoryJson);
                 }
-                if ui.small_button("Export HTML").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Export HTML"),
+                    "Export a browsable history report",
+                    "Choose where to save the HTML file, then open it in a browser.",
+                ).clicked() {
                     event = Some(HistoryGridEvent::ExportHistoryHtml);
                 }
-                if ui.small_button("Export CSV").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Export CSV"),
+                    "Export history as a spreadsheet-ready file",
+                    "Choose where to save the CSV, then open it in a spreadsheet app.",
+                ).clicked() {
                     event = Some(HistoryGridEvent::ExportHistoryCsv);
                 }
             });
@@ -1299,9 +1315,13 @@ fn render_card(
                     }
                 }
                 if entry.media_kind == MediaKind::Image {
-                    ui.menu_button("Reverse Image Search", |ui| {
+                    let search = ui.menu_button("Reverse Image Search", |ui| {
                         for &eng in ReverseSearchEngine::all() {
-                            if ui.button(eng.label()).clicked() {
+                            if with_usage_tip(
+                                ui.button(eng.label()),
+                                "Search for matching or similar images",
+                                "Choose a provider to open its search page for this capture.",
+                            ).clicked() {
                                 event = Some(HistoryGridEvent::ReverseImageSearch {
                                     id: entry.id.clone(),
                                     engine: eng,
@@ -1310,6 +1330,11 @@ fn render_card(
                             }
                         }
                     });
+                    with_usage_tip(
+                        search.response,
+                        "Find matching or similar images online",
+                        "Open the menu and choose a reverse image search provider.",
+                    );
                 }
                 if with_usage_tip(
                     ui.button("Open Containing Folder"),

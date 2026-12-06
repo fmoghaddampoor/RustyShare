@@ -8,26 +8,44 @@ pub(super) enum PhotoTool {
     #[default]
     Rectangle,
     Ellipse,
+    Lasso,
+    Wand,
     Soften,
     Clone,
 }
 
 impl PhotoTool {
     pub fn is_selection(self) -> bool {
-        matches!(self, Self::Rectangle | Self::Ellipse)
+        matches!(
+            self,
+            Self::Rectangle | Self::Ellipse | Self::Lasso | Self::Wand
+        )
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Selection {
     pub bounds: Rect,
     pub ellipse: bool,
+    pub detail: Option<SelectionDetail>,
+}
+
+pub(super) enum SelectionDetail {
+    Polygon(Vec<Pos2>),
+    Pixels(image::GrayImage),
 }
 
 impl Selection {
-    pub fn contains(self, point: Pos2) -> bool {
+    pub fn contains(&self, point: Pos2) -> bool {
         if !self.bounds.contains(point) {
             return false;
+        }
+        if let Some(detail) = &self.detail {
+            return match detail {
+                SelectionDetail::Polygon(points) => polygon_contains(points, point),
+                SelectionDetail::Pixels(mask) => mask
+                    .get_pixel_checked(point.x as u32, point.y as u32)
+                    .is_some_and(|value| value[0] == 255),
+            };
         }
         if !self.ellipse {
             return true;
@@ -36,12 +54,77 @@ impl Selection {
         let offset = point - self.bounds.center();
         (offset.x / radii.x).powi(2) + (offset.y / radii.y).powi(2) <= 1.0
     }
+
+    pub fn lasso(points: &[Pos2]) -> Option<Self> {
+        let bounds = points.iter().fold(Rect::NOTHING, |mut rect, point| {
+            rect.extend_with(*point);
+            rect
+        });
+        (points.len() >= 3 && bounds.is_positive()).then(|| Self {
+            bounds,
+            ellipse: false,
+            detail: Some(SelectionDetail::Polygon(points.to_vec())),
+        })
+    }
+
+    pub fn wand(image: &RgbaImage, point: Pos2, tolerance: u8) -> Option<Self> {
+        let start = (point.x as u32, point.y as u32);
+        let color = image.get_pixel_checked(start.0, start.1)?;
+        let mut mask = image::GrayImage::new(image.width(), image.height());
+        let mut queue = std::collections::VecDeque::from([start]);
+        mask.put_pixel(start.0, start.1, image::Luma([255]));
+        let mut bounds = Rect::NOTHING;
+        while let Some((x, y)) = queue.pop_front() {
+            bounds.extend_with(egui::pos2(x as f32, y as f32));
+            bounds.extend_with(egui::pos2((x + 1) as f32, (y + 1) as f32));
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                let Some(value) = mask.get_pixel_mut_checked(nx, ny) else {
+                    continue;
+                };
+                if value[0] != 0 {
+                    continue;
+                }
+                let matches = image
+                    .get_pixel(nx, ny)
+                    .0
+                    .iter()
+                    .zip(color.0)
+                    .all(|(a, b)| a.abs_diff(b) <= tolerance);
+                value[0] = if matches { 255 } else { 1 };
+                if matches {
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+        Some(Self {
+            bounds,
+            ellipse: false,
+            detail: Some(SelectionDetail::Pixels(mask)),
+        })
+    }
+}
+
+fn polygon_contains(points: &[Pos2], point: Pos2) -> bool {
+    let mut inside = false;
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y)
+        {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 pub(super) struct Stroke<'a> {
     pub original: &'a RgbaImage,
     pub layer_origin: Pos2,
-    pub selection: Option<Selection>,
+    pub selection: Option<&'a Selection>,
     pub radius: f32,
     pub clone_offset: Option<egui::Vec2>,
 }
@@ -119,17 +202,42 @@ mod tests {
     use image::Rgba;
 
     #[test]
+    fn wand_selects_only_connected_pixels_within_tolerance() {
+        let mut image = RgbaImage::from_pixel(4, 1, Rgba([20, 20, 20, 255]));
+        image.put_pixel(1, 0, Rgba([23, 20, 20, 255]));
+        image.put_pixel(2, 0, Rgba([27, 20, 20, 255]));
+        let selection = Selection::wand(&image, egui::pos2(0.5, 0.5), 4).unwrap();
+        assert!(selection.contains(egui::pos2(1.5, 0.5)));
+        assert!(!selection.contains(egui::pos2(2.5, 0.5)));
+        assert!(!selection.contains(egui::pos2(3.5, 0.5)));
+    }
+
+    #[test]
+    fn lasso_excludes_pixels_outside_the_polygon() {
+        let selection = Selection::lasso(&[
+            egui::pos2(0.0, 0.0),
+            egui::pos2(4.0, 0.0),
+            egui::pos2(0.0, 4.0),
+        ])
+        .unwrap();
+        assert!(selection.contains(egui::pos2(1.0, 1.0)));
+        assert!(!selection.contains(egui::pos2(3.0, 3.0)));
+    }
+
+    #[test]
     fn clone_respects_canvas_selection_and_layer_offset() {
         let mut image = RgbaImage::from_pixel(5, 5, Rgba([0, 0, 0, 255]));
         image.put_pixel(0, 0, Rgba([200, 0, 0, 255]));
         let original = image.clone();
+        let selection = Selection {
+            bounds: Rect::from_min_max(egui::pos2(12.0, 22.0), egui::pos2(13.0, 23.0)),
+            ellipse: false,
+            detail: None,
+        };
         let stroke = Stroke {
             original: &original,
             layer_origin: egui::pos2(10.0, 20.0),
-            selection: Some(Selection {
-                bounds: Rect::from_min_max(egui::pos2(12.0, 22.0), egui::pos2(13.0, 23.0)),
-                ellipse: false,
-            }),
+            selection: Some(&selection),
             radius: 3.0,
             clone_offset: Some(egui::vec2(-2.0, -2.0)),
         };

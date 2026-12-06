@@ -1,11 +1,9 @@
-#[path = "../../../installer/art.rs"]
-mod installer_art;
 #[path = "../../../installer/icon.rs"]
 mod installer_icon;
 
+mod package;
 use rustyshare_installer_action::{windows, BINARIES, INSTALL_KEY};
 use std::error::Error;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -19,9 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const KEEP: usize = 5;
-const WIX_SHA256: &str = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31";
-const WIX_URL: &str =
-    "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip";
 const SUBJECT_VERSION: Version = Version(0, 2, 11);
 const ONNX_PACKAGE_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.4/microsoft.ml.onnxruntime.1.24.4.nupkg";
 const ONNX_PACKAGE_SHA256: &str =
@@ -123,38 +118,56 @@ impl Version {
 
 fn main() -> Result<()> {
     let root = canonical(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
-    let mut output = root.join("publish");
-    let mut wix = std::env::var_os("RUSTYSHARE_WIX_DIR").map(PathBuf::from);
+    let mut output = None;
     let mut skip_build = false;
-    let mut bump = "patch".to_string();
+    let mut local = false;
+    let mut bump = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--skip-build") => skip_build = true,
+            Some("--local") => local = true,
             Some("--bump") => {
-                bump = args
-                    .next()
-                    .ok_or("Missing bump value")?
-                    .into_string()
-                    .map_err(|_| "Invalid bump value")?
-            }
-            Some("--wix-dir") => {
-                wix = Some(PathBuf::from(args.next().ok_or("Missing WiX directory")?))
+                bump = Some(
+                    args.next()
+                        .ok_or("Missing bump value")?
+                        .into_string()
+                        .map_err(|_| "Invalid bump value")?,
+                );
             }
             Some("--publish-root") => {
-                output = PathBuf::from(args.next().ok_or("Missing publish directory")?)
+                output = Some(PathBuf::from(
+                    args.next().ok_or("Missing publish directory")?,
+                ))
             }
             Some("--help" | "-h") => {
-                println!("cargo run --manifest-path tools/publisher/Cargo.toml -- [--bump patch|minor|major|none] [--skip-build] [--publish-root PATH] [--wix-dir PATH]");
+                println!("cargo run --manifest-path tools/publisher/Cargo.toml -- [--local] [--bump patch|minor|major|none] [--skip-build] [--publish-root PATH]");
                 return Ok(());
             }
             _ => return Err(format!("Unknown option {}", arg.to_string_lossy()).into()),
         }
     }
+    let bump = bump
+        .as_deref()
+        .unwrap_or(if local { "none" } else { "patch" });
+    if local && bump != "none" {
+        return Err("--local builds the current version and requires --bump none".into());
+    }
     if skip_build && bump != "none" {
         return Err("--skip-build requires --bump none".into());
     }
-    let branch = git_text(&root, &["symbolic-ref", "--short", "HEAD"])?;
+    let branch = if local {
+        None
+    } else {
+        Some(git_text(&root, &["symbolic-ref", "--short", "HEAD"])?)
+    };
+    let output = output.unwrap_or_else(|| {
+        root.join(if local {
+            "target/local-installer"
+        } else {
+            "publish"
+        })
+    });
     fs::create_dir_all(&output)?;
     let output = canonical(&output)?;
     if output == root {
@@ -162,10 +175,6 @@ fn main() -> Result<()> {
             "Publish root must be a dedicated subdirectory or external output folder".into(),
         );
     }
-    let wix = match wix {
-        Some(dir) => canonical(&dir)?,
-        None => wix_tools(&root)?,
-    };
     let release = root.join("target/release");
     let manifest_path = root.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)?;
@@ -177,7 +186,7 @@ fn main() -> Result<()> {
         .trim_start_matches("version = \"")
         .trim_end_matches('"')
         .parse()?;
-    let mut version = current.bump(&bump)?;
+    let mut version = current.bump(bump)?;
     if bump != "none" {
         while output.join(version.to_string()).exists()
             || output.join(format!("RustyShare_v{version}")).exists()
@@ -193,12 +202,14 @@ fn main() -> Result<()> {
         println!("Bumped RustyShare from v{current} to v{version}.");
     }
     if !skip_build {
-        run(
-            Command::new("cargo")
-                .args(["build", "--release"])
-                .current_dir(&root),
-            "Cargo release build",
-        )?;
+        let mut cargo = Command::new("cargo");
+        cargo
+            .args(["build", "--release", "--bins", "-j", "1"])
+            .current_dir(&root);
+        if current == version {
+            cargo.arg("--locked");
+        }
+        run(&mut cargo, "Cargo release build")?;
     }
     let built = Version::from(windows::product_version(&release.join(BINARIES[0]))?);
     if built != version {
@@ -208,7 +219,6 @@ fn main() -> Result<()> {
     let stage = root.join("target/installer-tools").join(unique("publish"));
     fs::create_dir_all(&stage)?;
     installer_icon::write_app_icon(&stage.join("RustyShare.ico"))?;
-    installer_art::write_bitmaps(&stage)?;
     stage_asset_notices(&root, &stage)?;
     let browser = stage.join("browser");
     fs::create_dir(&browser)?;
@@ -220,7 +230,13 @@ fn main() -> Result<()> {
     if version >= SUBJECT_VERSION {
         stage_subject_assets(&root.join("target/installer-tools"), &stage.join("subject"))?;
     }
-    let package = make_msi(&root, &wix, &stage, &browser, &release, &output, version)?;
+    let package = package::make_msi(&stage, &browser, &release, &output, version)?;
+    if local {
+        install(&package, &stage, &release, version)?;
+        remove_stage(&stage)?;
+        println!("Local installer {}", package.display());
+        return Ok(());
+    }
     let folders = release_folders(&output)?;
     let mut kept: Vec<Version> = folders.iter().map(|folder| folder.version).collect();
     kept.sort_unstable();
@@ -241,9 +257,9 @@ fn main() -> Result<()> {
         let legacy = output.join(format!("RustyShare_v{previous}"));
         verify_legacy(&legacy, previous)?;
         println!("Converting retained RustyShare v{previous} to MSI.");
-        make_msi(&root, &wix, &stage, &browser, &legacy, &output, previous)?;
+        package::make_msi(&stage, &browser, &legacy, &output, previous)?;
     }
-    install(&package, &stage, version)?;
+    install(&package, &stage, &release, version)?;
     for folder in release_folders(&output)? {
         if folder.legacy || !kept.contains(&folder.version) {
             remove_release(&output, &folder.path)?;
@@ -257,11 +273,7 @@ fn main() -> Result<()> {
             fs::remove_dir(legacy_pointer)?;
         }
     }
-    ensure_child(
-        &canonical(stage.parent().ok_or("Invalid staging parent")?)?,
-        &stage,
-    )?;
-    fs::remove_dir_all(&stage)?;
+    remove_stage(&stage)?;
     println!("Published {}", package.display());
     println!(
         "Retained releases: {}",
@@ -270,7 +282,18 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    commit_and_push(&root, &output, &branch, version)?;
+    if let Some(branch) = branch {
+        commit_and_push(&root, &output, &branch, version)?;
+    }
+    Ok(())
+}
+
+fn remove_stage(stage: &Path) -> Result<()> {
+    ensure_child(
+        &canonical(stage.parent().ok_or("Invalid staging parent")?)?,
+        stage,
+    )?;
+    fs::remove_dir_all(stage)?;
     Ok(())
 }
 
@@ -353,25 +376,6 @@ fn verify_legacy(folder: &Path, version: Version) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn wix_tools(root: &Path) -> Result<PathBuf> {
-    let cache = root.join("target/installer-tools");
-    let tools = cache.join("wix-3.14.1");
-    if tools.join("candle.exe").is_file() && tools.join("light.exe").is_file() {
-        return Ok(tools);
-    }
-    fs::create_dir_all(&tools)?;
-    let zip = download_verified(&cache, "wix-3.14.1.zip", WIX_URL, WIX_SHA256, "WiX")?;
-    run(
-        Command::new("tar.exe")
-            .arg("-xf")
-            .arg(zip)
-            .arg("-C")
-            .arg(&tools),
-        "WiX extraction",
-    )?;
-    Ok(tools)
 }
 
 /// Caches a release input only after its SHA-256 matches the reviewed version.
@@ -466,88 +470,29 @@ fn stage_asset_notices(root: &Path, stage: &Path) -> Result<()> {
         notices.push_str(&format!("\n\n{name}\n\n"));
         notices.push_str(&fs::read_to_string(fonts.join(name))?);
     }
-    notices.push_str(
-        "\n\nWiX Toolset 3.14.1\nhttps://github.com/wixtoolset/wix3/releases/tag/wix3141rtm\n\n",
-    );
-    notices.push_str(&fs::read_to_string(root.join("assets/WiX-LICENSE.txt"))?);
+    for (name, source, license) in [
+        (
+            "kamadak-exif 0.6.2",
+            "https://crates.io/crates/kamadak-exif/0.6.2",
+            "kamadak-exif-LICENSE.txt",
+        ),
+        (
+            "mutate_once 0.1.2",
+            "https://crates.io/crates/mutate_once/0.1.2",
+            "mutate_once-LICENSE.txt",
+        ),
+    ] {
+        notices.push_str(&format!("\n\n{name}\n{source}\n\n"));
+        notices.push_str(&fs::read_to_string(root.join("assets").join(license))?);
+    }
+    notices.push_str("\n\n");
+    notices.push_str(&fs::read_to_string(root.join("assets/SFTP-Notices.txt"))?);
     fs::write(stage.join("ThirdPartyAssetNotices.txt"), notices)?;
     Ok(())
 }
 
-fn make_msi(
-    root: &Path,
-    wix: &Path,
-    stage: &Path,
-    browser: &Path,
-    binaries: &Path,
-    output: &Path,
-    version: Version,
-) -> Result<PathBuf> {
-    let object = stage.join(format!("{version}.wixobj"));
-    let msi = stage.join(version.filename());
-    let installer = root.join("installer");
-    let action_dll = std::env::current_exe()?.with_file_name("rustyshare_installer_action.dll");
-    let supports_browser = if version >= Version(0, 2, 5) {
-        "yes"
-    } else {
-        "no"
-    };
-    let supports_subjects = if version >= SUBJECT_VERSION {
-        "yes"
-    } else {
-        "no"
-    };
-    run(
-        Command::new(wix.join("candle.exe"))
-            .args(["-nologo", "-wx", "-arch", "x64"])
-            .arg(format!("-dAppVersion={version}"))
-            .arg(definition("AppExecutable", &binaries.join(BINARIES[0])))
-            .arg(definition("McpExecutable", &binaries.join(BINARIES[1])))
-            .arg(definition("InstallerActionDll", &action_dll))
-            .arg(definition("AppIcon", &stage.join("RustyShare.ico")))
-            .arg(definition(
-                "AssetNotices",
-                &stage.join("ThirdPartyAssetNotices.txt"),
-            ))
-            .arg(definition("BrowserDir", browser))
-            .arg(format!("-dIncludeBrowser={supports_browser}"))
-            .arg(definition("SubjectDir", &stage.join("subject")))
-            .arg(format!("-dIncludeSubject={supports_subjects}"))
-            .arg("-out")
-            .arg(&object)
-            .arg(installer.join("RustyShare.wxs")),
-        "WiX compiler",
-    )?;
-    // ICE91 assumes machine scope. ICE61 warns about deliberate same-version reinstalls.
-    run(
-        Command::new(wix.join("light.exe"))
-            .args([
-                "-nologo",
-                "-wx",
-                "-sice:ICE91",
-                "-sice:ICE61",
-                "-ext",
-                "WixUIExtension",
-                "-ext",
-                "WixUtilExtension",
-            ])
-            .arg(definition("WixUIBannerBmp", &stage.join("banner.bmp")))
-            .arg(definition("WixUIDialogBmp", &stage.join("dialog.bmp")))
-            .arg("-out")
-            .arg(&msi)
-            .arg(object),
-        "WiX linker",
-    )?;
-    let directory = output.join(version.to_string());
-    fs::create_dir_all(&directory)?;
-    let directory = ensure_child(output, &directory)?;
-    let final_msi = directory.join(version.filename());
-    fs::copy(msi, &final_msi)?;
-    Ok(final_msi)
-}
-
-fn install(package: &Path, stage: &Path, version: Version) -> Result<()> {
-    let log = std::env::temp_dir().join(format!("{}.log", unique("RustyShare-setup")));
+fn install(package: &Path, stage: &Path, release: &Path, version: Version) -> Result<()> {
+    let mut log = rusty_msi::installer_log::new_path("RustyShare")?;
     let mut code = None;
     for attempt in 0..3 {
         let result = Command::new("msiexec.exe")
@@ -561,20 +506,39 @@ fn install(package: &Path, stage: &Path, version: Version) -> Result<()> {
         if code != Some(1618) || attempt == 2 {
             break;
         }
+        log = rusty_msi::installer_log::new_path("RustyShare")?;
         thread::sleep(Duration::from_secs(5));
     }
     if code != Some(0) {
         return Err(format!("MSI installation returned {code:?}. Log: {}", log.display()).into());
     }
+    println!("Installer log {}", log.display());
     let directory = windows::registry_path(INSTALL_KEY, "Path")
         .ok_or("Installer did not register RustyShare")?;
     let exe = directory.join(BINARIES[0]);
     if Version::from(windows::product_version(&exe)?) != version {
         return Err("Installed executable version mismatch".into());
     }
+    for name in BINARIES {
+        if sha256(&directory.join(name))? != sha256(&release.join(name))? {
+            return Err(format!(
+                "Installed {name} differs from the current build. Log: {}",
+                log.display()
+            )
+            .into());
+        }
+    }
     let notices = "ThirdPartyAssetNotices.txt";
     if sha256(&directory.join(notices))? != sha256(&stage.join(notices))? {
         return Err("Installed asset notices differ from the package".into());
+    }
+    if version >= Version(0, 2, 5) {
+        for name in ["manifest.json", "background.js"] {
+            let relative = Path::new("browser").join(name);
+            if sha256(&directory.join(&relative))? != sha256(&stage.join(&relative))? {
+                return Err(format!("Installed browser asset differs from the package: {name}").into());
+            }
+        }
     }
     if version >= SUBJECT_VERSION {
         for name in ONNX_PAYLOAD
@@ -618,7 +582,6 @@ fn install(package: &Path, stage: &Path, version: Version) -> Result<()> {
         "Installed and opened RustyShare v{version} (process {}).",
         running[0]
     );
-    let _ = fs::remove_file(log);
     Ok(())
 }
 
@@ -701,11 +664,7 @@ fn unique(label: &str) -> String {
     format!("{label}-{}-{stamp}", std::process::id())
 }
 
-fn definition(name: &str, value: &Path) -> OsString {
-    let mut argument = OsString::from(format!("-d{name}="));
-    argument.push(value.as_os_str());
-    argument
-}
+
 
 fn run(command: &mut Command, label: &str) -> Result<()> {
     require_success(command.status()?, label)

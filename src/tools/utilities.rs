@@ -2,7 +2,7 @@ use crate::capture::save_image_to_file;
 use crate::config::ImageFormatSetting;
 use crate::editor::rasterizer::draw_text_onto_rgba;
 use crate::uploader::crypto::hex_lower;
-use crate::uploader::{FtpProtocol, UploaderSettings};
+use crate::uploader::{sftp, FtpProtocol, UploaderSettings};
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use std::fmt::Write as _;
 use std::fs;
@@ -639,7 +639,7 @@ pub fn list_network_adapters() -> Vec<String> {
     let mut adapters = Vec::new();
     for line in text.lines().skip(3) {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with("total ") {
             continue;
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
@@ -691,6 +691,7 @@ pub struct FtpRemoteEntry {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    pub modified: String,
 }
 
 fn build_ftp_base_url(settings: &UploaderSettings, remote_dir: &str) -> Result<(String, String), String> {
@@ -707,25 +708,50 @@ fn build_ftp_base_url(settings: &UploaderSettings, remote_dir: &str) -> Result<(
         settings.ftp_port
     };
     let dir_clean = remote_dir.trim().trim_matches('/');
-    let url = if dir_clean.is_empty() {
-        format!("{}://{host}:{port}/", settings.ftp_protocol.scheme())
+    let scheme = if settings.ftp_protocol == FtpProtocol::Ftps && port == 21 {
+        "ftp"
     } else {
-        format!("{}://{host}:{port}/{dir_clean}/", settings.ftp_protocol.scheme())
+        settings.ftp_protocol.scheme()
+    };
+    let url = if dir_clean.is_empty() {
+        format!("{scheme}://{host}:{port}/")
+    } else {
+        let directory = dir_clean.split('/').map(crate::uploader::crypto::url_encode).collect::<Vec<_>>().join("/");
+        format!("{scheme}://{host}:{port}/{directory}/")
     };
     let userpass = format!("{}:{}", settings.ftp_username.trim(), settings.ftp_password);
     Ok((url, userpass))
 }
 
-/// Lists files and subfolders in `remote_dir` using system `curl.exe`.
+fn ftp_command(settings: &UploaderSettings) -> Command {
+    let mut curl = Command::new("curl.exe");
+    if settings.ftp_protocol == FtpProtocol::Ftps {
+        curl.arg("--ssl-reqd");
+    }
+    curl.creation_flags(0x08000000);
+    curl
+}
+
+/// Lists files and subfolders in `remote_dir`.
 pub fn list_ftp_directory(
     settings: &UploaderSettings,
     remote_dir: &str,
 ) -> Result<Vec<FtpRemoteEntry>, String> {
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if settings.ftp_protocol == FtpProtocol::Sftp {
+        let path = sftp::remote_path(remote_dir, "");
+        let entries = sftp::connect(settings)?.readdir(path).map_err(|err| err.to_string())?;
+        return Ok(entries.into_iter().filter_map(|(path, stat)| {
+            let name = path.file_name()?.to_str()?.to_owned();
+            let modified = stat.mtime
+                .and_then(|time| i64::try_from(time).ok())
+                .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+                .map(|date| date.to_rfc3339()).unwrap_or_default();
+            Some(FtpRemoteEntry { name, is_dir: stat.is_dir(), size_bytes: stat.size.unwrap_or_default(), modified })
+        }).collect());
+    }
     let (url, userpass) = build_ftp_base_url(settings, remote_dir)?;
-    let out = Command::new("curl.exe")
-        .args(["-s", "--user", &userpass, &url])
-        .creation_flags(CREATE_NO_WINDOW)
+    let out = ftp_command(settings)
+        .args(["-sS", "--max-time", "30", "--user", &userpass, &url])
         .output()
         .map_err(|err| format!("Failed to invoke curl.exe: {err}"))?;
     if !out.status.success() {
@@ -741,12 +767,13 @@ pub fn list_ftp_directory(
         if parts.len() >= 9 {
             let is_dir = parts[0].starts_with('d');
             let size_bytes = parts[4].parse::<u64>().unwrap_or(0);
-            let name = parts[8..].join(" ");
+            let name = trimmed[parts[8].as_ptr() as usize - trimmed.as_ptr() as usize..].to_owned();
             if name != "." && name != ".." {
                 entries.push(FtpRemoteEntry {
                     name,
                     is_dir,
                     size_bytes,
+                    modified: ftp_modified(parts[5], parts[6], parts[7]),
                 });
             }
         } else {
@@ -754,10 +781,28 @@ pub fn list_ftp_directory(
                 name: trimmed.to_string(),
                 is_dir: trimmed.ends_with('/'),
                 size_bytes: 0,
+                modified: String::new(),
             });
         }
     }
     Ok(entries)
+}
+
+fn ftp_modified(month: &str, day: &str, year_or_time: &str) -> String {
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&format!("{month} {day} {year_or_time}"), "%b %d %Y") {
+        return format!("{date}T00:00:00");
+    }
+    let now = chrono::Local::now().naive_local();
+    use chrono::Datelike;
+    for year in [now.year(), now.year() - 1] {
+        let value = format!("{month} {day} {year} {year_or_time}");
+        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(&value, "%b %d %Y %H:%M") {
+            if date <= now + chrono::Duration::days(1) {
+                return date.format("%Y-%m-%dT%H:%M:%S").to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Downloads a remote FTP/FTPS/SFTP file into `dest_file`.
@@ -767,14 +812,29 @@ pub fn download_ftp_file(
     file_name: &str,
     dest_file: &Path,
 ) -> Result<PathBuf, String> {
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    validate_ftp_name(file_name)?;
+    if settings.ftp_protocol == FtpProtocol::Sftp {
+        let path = sftp::remote_path(remote_dir, file_name);
+        let sftp = sftp::connect(settings)?;
+        let mut source = sftp.open(Path::new(&path)).map_err(|err| err.to_string())?;
+        let temporary = dest_file.with_file_name(format!(".rustyshare-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut file = fs::File::create_new(&temporary)?;
+            std::io::copy(&mut source, &mut file)?;
+            drop(file);
+            fs::rename(&temporary, dest_file)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        return result.map(|_| dest_file.to_path_buf()).map_err(|err| err.to_string());
+    }
     let (base, userpass) = build_ftp_base_url(settings, remote_dir)?;
-    let url = format!("{base}{file_name}");
-    let out = Command::new("curl.exe")
-        .args(["-s", "--user", &userpass, "-o"])
+    let url = format!("{base}{}", crate::uploader::crypto::url_encode(file_name));
+    let out = ftp_command(settings)
+        .args(["-sS", "--connect-timeout", "15", "--user", &userpass, "-o"])
         .arg(dest_file)
         .arg(&url)
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|err| format!("Failed to invoke curl.exe: {err}"))?;
     if !out.status.success() {
@@ -783,21 +843,54 @@ pub fn download_ftp_file(
     Ok(dest_file.to_path_buf())
 }
 
-/// Deletes a remote FTP/FTPS/SFTP file using `curl.exe -Q`.
+/// Renames an entry in the current FTP, FTPS, or SFTP directory.
+pub fn rename_ftp_entry(settings: &UploaderSettings, remote_dir: &str, old: &str, new: &str) -> Result<(), String> {
+    validate_ftp_name(old)?;
+    validate_ftp_name(new)?;
+    if old == new { return Ok(()); }
+    if settings.ftp_protocol == FtpProtocol::Sftp {
+        let old = sftp::remote_path(remote_dir, old);
+        let new = sftp::remote_path(remote_dir, new);
+        return sftp::connect(settings)?
+            .rename(Path::new(&old), Path::new(&new), Some(ssh2::RenameFlags::empty()))
+            .map_err(|err| err.to_string());
+    }
+    if list_ftp_directory(settings, remote_dir)?.iter().any(|entry| entry.name == new) {
+        return Err("An item with that name is already present".into());
+    }
+    let (base, credentials) = build_ftp_base_url(settings, remote_dir)?;
+    let mut curl = ftp_command(settings);
+    curl.args(["-sS", "--max-time", "30", "--user", &credentials]);
+    curl.args(["-Q", &format!("+RNFR {old}"), "-Q", &format!("+RNTO {new}")]);
+    let result = curl.arg(base).output().map_err(|err| err.to_string())?;
+    if result.status.success() { Ok(()) }
+    else { Err(String::from_utf8_lossy(&result.stderr).trim().to_owned()) }
+}
+
+fn validate_ftp_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".."
+        || name.chars().any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err("Use a name inside the selected remote folder".into());
+    }
+    Ok(())
+}
+
+/// Deletes a remote FTP/FTPS/SFTP file.
 pub fn delete_ftp_file(
     settings: &UploaderSettings,
     remote_dir: &str,
     file_name: &str,
 ) -> Result<(), String> {
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    validate_ftp_name(file_name)?;
+    if settings.ftp_protocol == FtpProtocol::Sftp {
+        let path = sftp::remote_path(remote_dir, file_name);
+        return sftp::connect(settings)?.unlink(Path::new(&path)).map_err(|err| err.to_string());
+    }
     let (base, userpass) = build_ftp_base_url(settings, remote_dir)?;
-    let quote_cmd = match settings.ftp_protocol {
-        FtpProtocol::Sftp => format!("rm {file_name}"),
-        _ => format!("DELE {file_name}"),
-    };
-    let out = Command::new("curl.exe")
-        .args(["-s", "--user", &userpass, "-Q", &quote_cmd, &base])
-        .creation_flags(CREATE_NO_WINDOW)
+    let quote_cmd = format!("+DELE {file_name}");
+    let out = ftp_command(settings)
+        .args(["-sS", "--max-time", "30", "--user", &userpass, "-Q", &quote_cmd, &base])
         .output()
         .map_err(|err| format!("Failed to invoke curl.exe: {err}"))?;
     if !out.status.success() {

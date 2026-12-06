@@ -190,6 +190,8 @@ pub struct AfterCaptureTasks {
     pub copy_image_to_clipboard: bool,
     pub save_image_to_file: bool,
     pub open_in_editor: bool,
+    pub open_in_photo_editor: bool,
+    pub copy_file_to_clipboard: bool,
     pub copy_file_path_to_clipboard: bool,
     /// Copy the directory that contains the saved screenshot.
     pub copy_folder_path_to_clipboard: bool,
@@ -229,6 +231,8 @@ impl Default for AfterCaptureTasks {
             copy_image_to_clipboard: true,
             save_image_to_file: true,
             open_in_editor: false,
+            open_in_photo_editor: false,
+            copy_file_to_clipboard: false,
             copy_file_path_to_clipboard: false,
             copy_folder_path_to_clipboard: false,
             reveal_in_explorer: false,
@@ -618,11 +622,35 @@ fn default_scroll_start_delay_ms() -> u64 { 300 }
 
 fn default_scroll_preview() -> bool { true }
 
+/// Saved placement of the dashboard and movable in-app dialogs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowLayout {
+    pub dashboard: Option<DashboardPlacement>,
+    pub dialogs: std::collections::BTreeMap<String, DialogPlacement>,
+}
+
+/// Dashboard placement in physical virtual-desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DashboardPlacement {
+    pub bounds: crate::capture::CaptureRect,
+    pub restored_bounds: Option<crate::capture::CaptureRect>,
+    pub maximized: bool,
+}
+
+/// Dialog placement relative to the dashboard, in egui points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DialogPlacement {
+    pub position: [f32; 2],
+    pub content_size: [f32; 2],
+}
+
 /// Complete persisted settings for RustyShare.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    pub window_layout: WindowLayout,
     #[serde(default)]
     pub custom_theme: CustomThemeColors,
     #[serde(default)]
@@ -738,6 +766,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            window_layout: WindowLayout::default(),
             theme: ThemeMode::Dark,
             custom_theme: CustomThemeColors::default(),
             ui_language: UiLanguage::English,

@@ -7,10 +7,10 @@ use crate::recording::{convert_video_file, edit_video_advanced, generate_video_c
 use crate::tools::{
     apply_dns_preset, apply_effect_preset, apply_effect_stack, batch_convert_images,
     combine_images, compute_file_hashes, create_thumbnail_image, decode_qr_from_image,
-    delete_ftp_file, download_ftp_file, format_color_variants, generate_directory_index,
-    generate_qr_image, hsl_to_rgb, list_ftp_directory, list_network_adapters,
+    format_color_variants, generate_directory_index,
+    generate_qr_image, hsl_to_rgb, list_network_adapters,
     render_code_snippet_image, rgb_to_hsl, split_image_grid, CombineDirection, DnsPreset,
-    FileHashReport, FtpRemoteEntry, ImageEffectLayer, IndexFormat, NamedEffectPreset,
+    FileHashReport, ImageEffectLayer, IndexFormat, NamedEffectPreset,
     WatermarkCorner,
 };
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
@@ -39,6 +39,8 @@ pub enum ToolsTab {
     HashCheck,
     DirIndexer,
     MediaTools,
+    MediaExtras,
+    MouseHighlighter,
     Inspector,
     UrlTools,
     CodeShot,
@@ -77,6 +79,8 @@ pub struct ToolsViewState {
     photo_editor: super::photo_editor::PhotoEditor,
     clipboard_viewer: super::system_tools::ClipboardViewer,
     network_monitor: super::system_tools::NetworkMonitor,
+    media_extras: super::media_extras::MediaExtras,
+    mouse_highlighter: Option<super::mouse_highlighter::MouseHighlighter>,
     qr_input: String,
     qr_module_px: u32,
     qr_preview_tex: Option<TextureHandle>,
@@ -131,8 +135,7 @@ pub struct ToolsViewState {
     code_dark_theme: bool,
     code_preview_tex: Option<TextureHandle>,
     code_preview_img: Option<RgbaImage>,
-    ftp_entries: Vec<FtpRemoteEntry>,
-    ftp_status: String,
+    ftp_browser: super::ftp_browser::FtpBrowser,
     browse_s3: bool,
     s3_browser: super::s3_browser::S3Browser,
     net_adapters: Vec<String>,
@@ -152,11 +155,18 @@ impl Default for ToolsViewState {
 }
 
 impl ToolsViewState {
+    pub(crate) fn edit_capture(&mut self, image: RgbaImage, name: String) {
+        self.photo_editor.open_capture(image, name);
+        self.active_tab = ToolsTab::PhotoEditor;
+    }
+
     /// Creates default state for all utility tabs.
     pub fn new() -> Self {
         Self {
             clipboard_viewer: Default::default(),
             network_monitor: Default::default(),
+            media_extras: Default::default(),
+            mouse_highlighter: None,
             active_tab: ToolsTab::QrCode,
             background_remover: Default::default(),
             photo_editor: Default::default(),
@@ -207,8 +217,7 @@ impl ToolsViewState {
             code_dark_theme: true,
             code_preview_tex: None,
             code_preview_img: None,
-            ftp_entries: Vec::new(),
-            ftp_status: String::new(),
+            ftp_browser: super::ftp_browser::FtpBrowser::default(),
             browse_s3: false,
             s3_browser: Default::default(),
             net_adapters: Vec::new(),
@@ -422,6 +431,10 @@ impl ToolsViewState {
                 "Clipboard Viewer", "Inspect clipboard content", "Read text, files, or images from the clipboard.");
             tab_btn(ui, palette, &mut self.active_tab, ToolsTab::NetworkMonitor,
                 "Network Monitor", "Monitor TCP connectivity", "Check connection latency to a host and port.");
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::MediaExtras,
+                "Media Utilities", "Compare, convert, animate, and inspect images", "Open image comparison, ICO export, beautifier, GIF maker, metadata or AI analysis.");
+            tab_btn(ui, palette, &mut self.active_tab, ToolsTab::MouseHighlighter,
+                "Mouse Highlighter", "Highlight the pointer across the desktop", "Start the overlay before a demonstration and return here to turn it off.");
             let q_cnt = upload_queue.active_count();
             let q_lbl = if q_cnt > 0 {
                 format!("Upload Queue ({q_cnt})")
@@ -486,6 +499,29 @@ impl ToolsViewState {
                     ToolsTab::MediaTools => {
                         event = self.render_media_tools_tab(ui, palette, settings);
                     }
+                    ToolsTab::MediaExtras => self.media_extras.render(ui, &settings.video.ffmpeg_custom_path),
+                    ToolsTab::MouseHighlighter => {
+                        if let Some(err) = self.mouse_highlighter.as_ref().and_then(|overlay| overlay.error()) {
+                            event = Some(ToolsViewEvent::Status(err));
+                            self.mouse_highlighter = None;
+                        }
+                        let enabled = self.mouse_highlighter.is_some();
+                        if with_usage_tip(
+                            ui.button(if enabled { "Stop highlighter" } else { "Start highlighter" }),
+                            "Toggle the desktop pointer highlight",
+                            "A click-through ring follows the pointer across monitors. Return here to stop it.",
+                        ).clicked() {
+                            self.mouse_highlighter = if enabled { None } else {
+                                match super::mouse_highlighter::MouseHighlighter::start() {
+                                    Ok(overlay) => {
+                                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                                        Some(overlay)
+                                    }
+                                    Err(err) => { event = Some(ToolsViewEvent::Status(err.to_string())); None }
+                                }
+                            };
+                        }
+                    }
                     ToolsTab::Inspector => {
                         event = self.render_inspector_tab(ui, ctx, palette);
                     }
@@ -496,7 +532,7 @@ impl ToolsViewState {
                         event = self.render_code_shot_tab(ui, ctx, palette);
                     }
                     ToolsTab::FtpClient => {
-                        event = self.render_ftp_client_tab(ui, palette, settings);
+                        event = self.render_ftp_client_tab(ui, settings);
                     }
                     ToolsTab::DnsChanger => {
                         event = self.render_dns_changer_tab(ui, palette);
@@ -1072,41 +1108,81 @@ impl ToolsViewState {
                 .color(palette.text_primary),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Brightness/Contrast").clicked() {
+            if with_usage_tip(
+                ui.button("+ Brightness/Contrast"),
+                "Adjust lightness and the difference between light and dark pixels.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::BrightnessContrast {
                     brightness: 8,
                     contrast: 12.0,
                 });
                 changed = true;
             }
-            if ui.button("+ Grayscale").clicked() {
+            if with_usage_tip(
+                ui.button("+ Grayscale"),
+                "Convert colors to shades of gray according to their brightness.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Grayscale);
                 changed = true;
             }
-            if ui.button("+ Sepia").clicked() {
+            if with_usage_tip(
+                ui.button("+ Sepia"),
+                "Apply a warm brown tint.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Sepia);
                 changed = true;
             }
-            if ui.button("+ Invert").clicked() {
+            if with_usage_tip(
+                ui.button("+ Invert"),
+                "Replace each color with its opposite.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Invert);
                 changed = true;
             }
-            if ui.button("+ Sharpen").clicked() {
+            if with_usage_tip(
+                ui.button("+ Sharpen"),
+                "Make edges and fine details more distinct.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Sharpen { amount: 0.8 });
                 changed = true;
             }
-            if ui.button("+ Blur").clicked() {
+            if with_usage_tip(
+                ui.button("+ Blur"),
+                "Soften details in the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Blur { sigma: 2.5 });
                 changed = true;
             }
-            if ui.button("+ Torn Edges").clicked() {
+            if with_usage_tip(
+                ui.button("+ Torn Edges"),
+                "Give the image a rough, torn-paper border.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::TornEdges {
                     depth: 8,
                     wavelength: 20,
                 });
                 changed = true;
             }
-            if ui.button("+ Reflection").clicked() {
+            if with_usage_tip(
+                ui.button("+ Reflection"),
+                "Add a faded mirror image below the original.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Reflection {
                     height_pct: 25,
                     opacity: 0.45,
@@ -1114,7 +1190,12 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Gradient Canvas").clicked() {
+            if with_usage_tip(
+                ui.button("+ Gradient Canvas"),
+                "Place a gradient behind the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::GradientBackground {
                     padding_px: 28,
                     top_color: [37, 99, 235, 255],
@@ -1122,18 +1203,33 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Auto-Crop").clicked() {
+            if with_usage_tip(
+                ui.button("+ Auto-Crop"),
+                "Trim the border around the image content.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::AutoCrop { tolerance: 12 });
                 changed = true;
             }
-            if ui.button("+ Colorize").clicked() {
+            if with_usage_tip(
+                ui.button("+ Colorize"),
+                "Tint the image with a chosen color.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Colorize {
                     color: [37, 99, 235, 255],
                     strength: 0.45,
                 });
                 changed = true;
             }
-            if ui.button("+ Hue/Sat").clicked() {
+            if with_usage_tip(
+                ui.button("+ Hue/Sat"),
+                "Shift hues and adjust color saturation.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::HueSaturation {
                     hue_deg: 25.0,
                     saturation_pct: 25.0,
@@ -1141,22 +1237,42 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Gamma").clicked() {
+            if with_usage_tip(
+                ui.button("+ Gamma"),
+                "Adjust midtone brightness.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Gamma { gamma: 1.25 });
                 changed = true;
             }
-            if ui.button("+ Pixelate").clicked() {
+            if with_usage_tip(
+                ui.button("+ Pixelate"),
+                "Turn image detail into visible blocks.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Pixelate { block_size: 10 });
                 changed = true;
             }
-            if ui.button("+ Outline").clicked() {
+            if with_usage_tip(
+                ui.button("+ Outline"),
+                "Draw a border around the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Outline {
                     thickness: 4,
                     color: [239, 68, 68, 255],
                 });
                 changed = true;
             }
-            if ui.button("+ Skew").clicked() {
+            if with_usage_tip(
+                ui.button("+ Skew"),
+                "Slant the image horizontally or vertically.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Skew {
                     horiz_deg: 8.0,
                     vert_deg: 0.0,
@@ -1164,7 +1280,12 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Polaroid").clicked() {
+            if with_usage_tip(
+                ui.button("+ Polaroid"),
+                "Add a photo frame with space below the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Polaroid {
                     caption: "RustyShare".to_string(),
                     border_px: 14,
@@ -1172,14 +1293,24 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Slice").clicked() {
+            if with_usage_tip(
+                ui.button("+ Slice"),
+                "Shift or break up a band of the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Slice {
                     min_slice_px: 6,
                     max_shift_px: 12,
                 });
                 changed = true;
             }
-            if ui.button("+ Checkerboard").clicked() {
+            if with_usage_tip(
+                ui.button("+ Checkerboard"),
+                "Add a checkerboard background.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::Checkerboard {
                     tile_px: 16,
                     color_a: [235, 235, 235, 255],
@@ -1187,7 +1318,12 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Canvas Expand").clicked() {
+            if with_usage_tip(
+                ui.button("+ Canvas Expand"),
+                "Add space around the image.",
+                "Click to add the effect to the stack, then adjust its settings below.",
+            )
+            .clicked() {
                 settings.effect_layers.push(ImageEffectLayer::CanvasResize {
                     width: 1920,
                     height: 1080,
@@ -1196,7 +1332,12 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("+ Image Watermark...").clicked() {
+            if with_usage_tip(
+                ui.button("+ Image Watermark..."),
+                "Overlay a logo or other image",
+                "Choose an image file, then set its position and opacity in the stack.",
+            )
+            .clicked() {
                 if let Some(wm_path) = rfd::FileDialog::new()
                     .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
                     .pick_file()
@@ -1215,7 +1356,12 @@ impl ToolsViewState {
         ui.horizontal(|ui| {
             ui.label("Watermark text:");
             ui.add(egui::TextEdit::singleline(&mut self.new_watermark_text).desired_width(180.0));
-            if ui.button("+ Watermark Layer").clicked() && !self.new_watermark_text.trim().is_empty() {
+            if with_usage_tip(
+                ui.button("+ Watermark Layer"),
+                "Overlay a text watermark",
+                "Enter the watermark text, then click to add it to the stack.",
+            )
+            .clicked() && !self.new_watermark_text.trim().is_empty() {
                 settings.effect_layers.push(ImageEffectLayer::TextWatermark {
                     text: self.new_watermark_text.clone(),
                     font_size: 20.0,
@@ -1227,7 +1373,7 @@ impl ToolsViewState {
             }
         });
 
-        ui.menu_button("Add advanced effect", |ui| {
+        let advanced_effects = ui.menu_button("Add advanced effect", |ui| {
             let choices = [
                 ("Colorize", ImageEffectLayer::Colorize { color: [64, 140, 255, 255], strength: 0.4 }),
                 ("Hue / Saturation", ImageEffectLayer::HueSaturation { hue_deg: 20.0, saturation_pct: 0.0, lightness_pct: 0.0 }),
@@ -1245,13 +1391,22 @@ impl ToolsViewState {
                 ("Perspective warp", ImageEffectLayer::PerspectiveWarp { corners: [[0.12, 0.0], [0.88, 0.0], [1.0, 1.0], [0.0, 1.0]] }),
             ];
             for (label, layer) in choices {
-                if ui.button(label).clicked() {
+                if with_usage_tip(
+                    ui.button(label),
+                    "Add this image effect",
+                    "Choose an effect, then adjust its settings in the stack below.",
+                ).clicked() {
                     settings.effect_layers.push(layer);
                     changed = true;
                     ui.close_menu();
                 }
             }
-            if ui.button("Logo watermark…").clicked() {
+            if with_usage_tip(
+                ui.button("Logo watermark…"),
+                "Overlay a logo image",
+                "Choose a logo file and adjust the new effect in the stack.",
+            )
+            .clicked() {
                 ui.close_menu();
                 if let Some(image_path) = rfd::FileDialog::new()
                     .add_filter("Logo image", &["png", "jpg", "jpeg", "bmp", "webp"])
@@ -1265,6 +1420,11 @@ impl ToolsViewState {
                 }
             }
         });
+        with_usage_tip(
+            advanced_effects.response,
+            "Browse additional image effects",
+            "Open the menu and choose an effect to add to the stack.",
+        );
 
         let mut layer_swap: Option<(usize, usize)> = None;
         let mut layer_del: Option<usize> = None;
@@ -1272,13 +1432,28 @@ impl ToolsViewState {
         for (idx, layer) in settings.effect_layers.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("{}. {}", idx + 1, layer.label()));
-                if idx > 0 && ui.small_button("↑").clicked() {
+                if idx > 0 && with_usage_tip(
+                    ui.small_button("↑"),
+                    "Move this effect earlier in the stack",
+                    "Click to apply it before the effect above it.",
+                )
+                .clicked() {
                     layer_swap = Some((idx, idx - 1));
                 }
-                if idx + 1 < n_layers && ui.small_button("↓").clicked() {
+                if idx + 1 < n_layers && with_usage_tip(
+                    ui.small_button("↓"),
+                    "Move this effect later in the stack",
+                    "Click to apply it after the effect below it.",
+                )
+                .clicked() {
                     layer_swap = Some((idx, idx + 1));
                 }
-                if ui.small_button("×").clicked() {
+                if with_usage_tip(
+                    ui.small_button("×"),
+                    "Remove this effect from the stack",
+                    "Click the button beside the layer you want to remove.",
+                )
+                .clicked() {
                     layer_del = Some(idx);
                 }
             });
@@ -1301,7 +1476,12 @@ impl ToolsViewState {
         ui.horizontal(|ui| {
             ui.label("Preset Name:");
             ui.add(egui::TextEdit::singleline(&mut self.new_preset_name).desired_width(160.0));
-            if ui.button("Save Preset").clicked() && !self.new_preset_name.trim().is_empty() {
+            if with_usage_tip(
+                ui.button("Save Preset"),
+                "Store the current effect stack",
+                "Enter a preset name, then click to save it for reuse.",
+            )
+            .clicked() && !self.new_preset_name.trim().is_empty() {
                 settings.saved_effect_presets.push(NamedEffectPreset {
                     name: self.new_preset_name.trim().to_string(),
                     base: settings.image_effect_preset.clone(),
@@ -1309,7 +1489,12 @@ impl ToolsViewState {
                 });
                 changed = true;
             }
-            if ui.button("Export RustyShare preset…").clicked() {
+            if with_usage_tip(
+                ui.button("Export RustyShare preset…"),
+                "Save the effect stack to a file",
+                "Choose a destination for the RustyShare preset.",
+            )
+            .clicked() {
                 let preset = NamedEffectPreset {
                     name: self.new_preset_name.trim().to_string(),
                     base: settings.image_effect_preset.clone(),
@@ -1329,7 +1514,12 @@ impl ToolsViewState {
                     }
                 }
             }
-            if ui.button("Import .sxie...").clicked() {
+            if with_usage_tip(
+                ui.button("Import .sxie..."),
+                "Load effects from a ShareX preset",
+                "Choose an .sxie file and review the effects it adds.",
+            )
+            .clicked() {
                 if let Some(src) = rfd::FileDialog::new()
                     .add_filter("ShareX Effect Preset", &["sxie", "json"])
                     .pick_file()
@@ -1356,10 +1546,19 @@ impl ToolsViewState {
         for (idx, preset) in settings.saved_effect_presets.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("• {} ({} layers)", preset.name, preset.layers.len()));
-                if ui.small_button("Load").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Load"),
+                    "Apply a saved effect preset",
+                    "Click beside the preset you want to load into the stack.",
+                )
+                .clicked() {
                     load_preset_idx = Some(idx);
                 }
-                if ui.small_button("Delete").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Delete"),
+                    "Remove this saved effect preset",
+                    "Click beside the preset you want to delete.",
+                ).clicked() {
                     del_preset_idx = Some(idx);
                 }
             });
@@ -1540,7 +1739,11 @@ impl ToolsViewState {
             ui.horizontal(|ui| {
                 ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new(lbl).strong()));
                 ui.label(RichText::new(&val).monospace());
-                if ui.small_button("Copy").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Copy"),
+                    "Copy the color in this format",
+                    "Click beside the format you need, then paste the value.",
+                ).clicked() {
                     let _ = copy_text_to_clipboard(&val);
                     event = Some(ToolsViewEvent::Status(format!("Copied {lbl}: {val}")));
                 }
@@ -1598,7 +1801,11 @@ impl ToolsViewState {
                 ui.horizontal(|ui| {
                     ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(name).strong()));
                     ui.label(RichText::new(digest).monospace().size(11.5));
-                    if ui.small_button("Copy").clicked() {
+                    if with_usage_tip(
+                        ui.small_button("Copy"),
+                        "Copy the file checksum",
+                        "Click beside a hash algorithm to copy its result.",
+                    ).clicked() {
                         let _ = copy_text_to_clipboard(digest);
                         event = Some(ToolsViewEvent::Status(format!("Copied {name}")));
                     }
@@ -1635,7 +1842,12 @@ impl ToolsViewState {
         ui.label(RichText::new("Directory Indexer").strong().color(palette.text_primary));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("Choose Folder...").clicked() {
+            if with_usage_tip(
+                ui.button("Choose Folder..."),
+                "Select a folder to index",
+                "Choose the source folder, then configure the index options.",
+            )
+            .clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.index_dir = Some(dir);
                 }
@@ -1664,11 +1876,21 @@ impl ToolsViewState {
         });
         if !self.index_output.is_empty() {
             ui.horizontal(|ui| {
-                if ui.button("Copy Index").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy Index"),
+                    "Copy the generated directory index",
+                    "Paste it into a document or text editor.",
+                )
+                .clicked() {
                     let _ = copy_text_to_clipboard(&self.index_output);
                     event = Some(ToolsViewEvent::Status("Copied directory index".to_string()));
                 }
-                if ui.button("Save Index File...").clicked() {
+                if with_usage_tip(
+                    ui.button("Save Index File..."),
+                    "Save the generated directory index",
+                    "Choose a destination for the index file.",
+                )
+                .clicked() {
                     let ext = match self.index_format {
                         IndexFormat::Html => "html",
                         IndexFormat::Markdown => "md",
@@ -1702,7 +1924,12 @@ impl ToolsViewState {
         let mut event = None;
         ui.label(RichText::new("Batch Image Converter").strong().color(palette.text_primary));
         ui.horizontal(|ui| {
-            if ui.button("Select Images...").clicked() {
+            if with_usage_tip(
+                ui.button("Select Images..."),
+                "Choose images for batch conversion",
+                "Select one or more input files, then choose an output format.",
+            )
+            .clicked() {
                 if let Some(files) = rfd::FileDialog::new()
                     .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"])
                     .pick_files()
@@ -1727,7 +1954,12 @@ impl ToolsViewState {
                     }
                 });
             ui.add(egui::Slider::new(&mut self.batch_img_max_w, 0..=3840).text("Max Width"));
-            if !self.batch_img_inputs.is_empty() && ui.button("Convert to Folder...").clicked() {
+            if !self.batch_img_inputs.is_empty() && with_usage_tip(
+                ui.button("Convert to Folder..."),
+                "Convert the selected images in a batch",
+                "Set the output format and choose a destination folder.",
+            )
+            .clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     let fmt = formats[self.batch_img_fmt_idx.min(formats.len() - 1)];
                     match batch_convert_images(&self.batch_img_inputs, &dir, fmt, self.batch_img_max_w) {
@@ -1753,7 +1985,12 @@ impl ToolsViewState {
                 .color(palette.text_primary),
         );
         ui.horizontal(|ui| {
-            if ui.button("Select Video File...").clicked() {
+            if with_usage_tip(
+                ui.button("Select Video File..."),
+                "Open a video for processing",
+                "Choose a source video to enable the conversion and frame tools.",
+            )
+            .clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi"])
                     .pick_file()
@@ -1769,7 +2006,12 @@ impl ToolsViewState {
             ui.horizontal(|ui| {
                 ui.add(egui::Slider::new(&mut self.vid_sheet_cols, 1..=6).text("Cols"));
                 ui.add(egui::Slider::new(&mut self.vid_sheet_rows, 1..=6).text("Rows"));
-                if ui.button("Generate Contact Sheet PNG...").clicked() {
+                if with_usage_tip(
+                    ui.button("Generate Contact Sheet PNG..."),
+                    "Create one image containing sampled video frames",
+                    "Set the layout and choose where to save the PNG.",
+                )
+                .clicked() {
                     if let Some(dest) = rfd::FileDialog::new()
                         .add_filter("PNG", &["png"])
                         .set_file_name("contact_sheet.png")
@@ -1799,7 +2041,12 @@ impl ToolsViewState {
                 ui.add(egui::Slider::new(&mut self.vid_conv_width, 0..=3840).text("Scale W (0=keep)"));
                 ui.add(egui::Slider::new(&mut self.vid_conv_fps, 10..=60).text("FPS"));
                 ui.add(egui::Slider::new(&mut self.vid_conv_bitrate, 500..=20000).text("kbps"));
-                if ui.button("Convert / Re-encode MP4...").clicked() {
+                if with_usage_tip(
+                    ui.button("Convert / Re-encode MP4..."),
+                    "Create an MP4 copy of the source video",
+                    "Set the video options, then choose an output file.",
+                )
+                .clicked() {
                     if let Some(dest) = rfd::FileDialog::new()
                         .add_filter("MP4", &["mp4"])
                         .set_file_name("converted.mp4")
@@ -1837,7 +2084,12 @@ impl ToolsViewState {
                 ui.add(egui::DragValue::new(&mut self.vid_adv_trim_end).speed(0.5).range(0.0..=3600.0).prefix("End s (0=full): "));
                 ui.add(egui::Slider::new(&mut self.vid_adv_speed, 0.25..=4.0).text("Speed"));
                 styled_checkbox(ui, palette, &mut self.vid_adv_mute, "Mute Audio");
-                if ui.button("Replace Audio...").clicked() {
+                if with_usage_tip(
+                    ui.button("Replace Audio..."),
+                    "Choose a new audio track for the video",
+                    "Select an audio file before exporting the edited video.",
+                )
+                .clicked() {
                     if let Some(a) = rfd::FileDialog::new()
                         .add_filter("Audio", &["mp3", "wav", "m4a", "aac", "ogg"])
                         .pick_file()
@@ -1845,7 +2097,12 @@ impl ToolsViewState {
                         self.vid_adv_audio = Some(a);
                     }
                 }
-                if ui.button("Export Edited Video...").clicked() {
+                if with_usage_tip(
+                    ui.button("Export Edited Video..."),
+                    "Save the edited video as a new file",
+                    "Choose the output path after configuring the edits.",
+                )
+                .clicked() {
                     if let Some(dest) = rfd::FileDialog::new()
                         .add_filter("MP4", &["mp4"])
                         .set_file_name("edited.mp4")
@@ -1890,7 +2147,12 @@ impl ToolsViewState {
         let mut event = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Window Inspector & Monitor Test").strong().color(palette.text_primary));
-            if ui.button("Refresh Windows").clicked() || self.inspected_windows.is_empty() {
+            if with_usage_tip(
+                ui.button("Refresh Windows"),
+                "Update the list of open windows",
+                "Click after opening, closing, or switching windows.",
+            )
+            .clicked() || self.inspected_windows.is_empty() {
                 self.inspected_windows = enumerate_detailed_windows(None);
             }
             if ui
@@ -1946,16 +2208,36 @@ impl ToolsViewState {
                     .size(11.5)
                     .color(palette.text_secondary),
                 );
-                if ui.small_button("Snap").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Snap"),
+                    "Capture this window",
+                    "Click beside the window you want to capture.",
+                )
+                .clicked() {
                     event = Some(ToolsViewEvent::CaptureWindowRect(win.rect));
                 }
-                if ui.small_button("TopMost").clicked() {
+                if with_usage_tip(
+                    ui.small_button("TopMost"),
+                    "Toggle whether this window stays above others",
+                    "Click beside the target window to change its placement behavior.",
+                )
+                .clicked() {
                     set_window_always_on_top(win.hwnd, true);
                 }
-                if ui.small_button("Borderless").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Borderless"),
+                    "Remove the selected window's frame",
+                    "Click beside the target window to apply borderless mode.",
+                )
+                .clicked() {
                     toggle_window_borderless(win.hwnd, true);
                 }
-                if ui.small_button("Restore").clicked() {
+                if with_usage_tip(
+                    ui.small_button("Restore"),
+                    "Restore the window frame and turn off always on top",
+                    "Click beside the window after changing its frame or position in the stack.",
+                )
+                .clicked() {
                     set_window_always_on_top(win.hwnd, false);
                     toggle_window_borderless(win.hwnd, false);
                 }
@@ -2007,7 +2289,12 @@ impl ToolsViewState {
                     .hint_text("https://very-long-url.example/path")
                     .desired_width(360.0),
             );
-            if ui.button("Shorten URL").clicked() && !self.url_shorten_input.trim().is_empty() {
+            if with_usage_tip(
+                ui.button("Shorten URL"),
+                "Create a shorter shareable link",
+                "Enter a URL and click to use the configured shortening service.",
+            )
+            .clicked() && !self.url_shorten_input.trim().is_empty() {
                 match shorten_url_with_credentials(
                     self.url_shorten_input.trim(),
                     &settings.url_shortener,
@@ -2026,7 +2313,11 @@ impl ToolsViewState {
             ui.horizontal(|ui| {
                 ui.label("Shortened:");
                 ui.label(RichText::new(&self.url_shorten_result).monospace().strong());
-                if ui.button("Copy").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy"),
+                    "Copy the shortened URL",
+                    "Paste the shortened link wherever you want to share it.",
+                ).clicked() {
                     let _ = copy_text_to_clipboard(&self.url_shorten_result);
                     event = Some(ToolsViewEvent::Status("Copied shortened URL".to_string()));
                 }
@@ -2060,10 +2351,20 @@ impl ToolsViewState {
                 self.code_preview_img = Some(img);
             }
             if let Some(ref img) = self.code_preview_img {
-                if ui.button("Copy Image").clicked() {
+                if with_usage_tip(
+                    ui.button("Copy Image"),
+                    "Copy the generated image to the clipboard",
+                    "Paste it into another app that accepts images.",
+                )
+                .clicked() {
                     event = Some(ToolsViewEvent::CopyImage(img.clone()));
                 }
-                if ui.button("Save to History").clicked() {
+                if with_usage_tip(
+                    ui.button("Save to History"),
+                    "Keep the generated image in History",
+                    "Click to save a copy for later use.",
+                )
+                .clicked() {
                     event = Some(ToolsViewEvent::SaveImageToHistory {
                         image: img.clone(),
                         name_hint: "CodeShot".to_string(),
@@ -2089,7 +2390,6 @@ impl ToolsViewState {
     fn render_ftp_client_tab(
         &mut self,
         ui: &mut Ui,
-        palette: &AppPalette,
         settings: &AppSettings,
     ) -> Option<ToolsViewEvent> {
         ui.horizontal(|ui| {
@@ -2098,69 +2398,22 @@ impl ToolsViewState {
         });
         if self.browse_s3 {
             self.s3_browser.render(ui, &settings.uploader);
-            return None;
+        } else {
+            self.ftp_browser.render(ui, &settings.uploader);
         }
-        let mut event = None;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Remote FTP / FTPS / SFTP Browser").strong().color(palette.text_primary));
-            if ui.button("Refresh Remote Folder").clicked() {
-                match list_ftp_directory(&settings.uploader, "") {
-                    Ok(entries) => {
-                        self.ftp_status = format!("Listed {} item(s)", entries.len());
-                        self.ftp_entries = entries;
-                    }
-                    Err(err) => self.ftp_status = err,
-                }
-            }
-        });
-        if !self.ftp_status.is_empty() {
-            ui.label(RichText::new(&self.ftp_status).color(palette.text_secondary));
-        }
-        let mut delete_name: Option<String> = None;
-        for entry in &self.ftp_entries {
-            ui.horizontal(|ui| {
-                let kind = if entry.is_dir { "[DIR]" } else { "[FILE]" };
-                ui.label(RichText::new(format!("{kind} {}", entry.name)).monospace());
-                if !entry.is_dir {
-                    if ui.small_button("Download...").clicked() {
-                        if let Some(dest) = rfd::FileDialog::new()
-                            .set_file_name(&entry.name)
-                            .save_file()
-                        {
-                            match download_ftp_file(&settings.uploader, "", &entry.name, &dest) {
-                                Ok(_) => {
-                                    event = Some(ToolsViewEvent::Status(format!(
-                                        "Downloaded -> {}",
-                                        dest.display()
-                                    )));
-                                }
-                                Err(err) => event = Some(ToolsViewEvent::Status(err)),
-                            }
-                        }
-                    }
-                    if ui.small_button("Delete").clicked() {
-                        delete_name = Some(entry.name.clone());
-                    }
-                }
-            });
-        }
-        if let Some(name) = delete_name {
-            match delete_ftp_file(&settings.uploader, "", &name) {
-                Ok(()) => {
-                    self.ftp_entries.retain(|e| e.name != name);
-                    self.ftp_status = format!("Deleted {name}");
-                }
-                Err(err) => self.ftp_status = err,
-            }
-        }
-        event
+        None
     }
 
     fn render_dns_changer_tab(&mut self, ui: &mut Ui, palette: &AppPalette) -> Option<ToolsViewEvent> {
         let mut event = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Windows DNS Preset Switcher").strong().color(palette.text_primary));
-            if ui.button("Refresh Adapters").clicked() || self.net_adapters.is_empty() {
+            if with_usage_tip(
+                ui.button("Refresh Adapters"),
+                "Reload available network adapters",
+                "Click after connecting or disconnecting a network interface.",
+            )
+            .clicked() || self.net_adapters.is_empty() {
                 self.net_adapters = list_network_adapters();
                 if self.selected_adapter.is_empty() {
                     if let Some(first) = self.net_adapters.first() {
@@ -2185,7 +2438,11 @@ impl ToolsViewState {
         });
         ui.horizontal_wrapped(|ui| {
             for &preset in DnsPreset::all() {
-                if ui.button(preset.label()).clicked() {
+                if with_usage_tip(
+                    ui.button(preset.label()),
+                    "Change DNS settings for the selected network adapter",
+                    "Select an adapter, then click the DNS preset you want to apply.",
+                ).clicked() {
                     match apply_dns_preset(&self.selected_adapter, preset) {
                         Ok(msg) => {
                             self.dns_status = msg.clone();
@@ -2211,7 +2468,12 @@ impl ToolsViewState {
         let mut event = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Upload Queue").strong().color(palette.text_primary));
-            if ui.button("Clear Finished / Failed").clicked() {
+            if with_usage_tip(
+                ui.button("Clear Finished / Failed"),
+                "Remove finished, failed, and canceled rows from the queue",
+                "Copy any links you need before clearing the list.",
+            )
+            .clicked() {
                 event = Some(ToolsViewEvent::ClearUploadQueue);
             }
         });
@@ -2235,7 +2497,12 @@ impl ToolsViewState {
                     }
                     UploadTaskStatus::Uploading => {
                         ui.label(format!("{:.0} KB/s", t.speed_kbps()));
-                        if ui.small_button("Cancel").clicked() {
+                        if with_usage_tip(
+                            ui.small_button("Cancel"),
+                            "Stop this upload",
+                            "Click the button on the upload you want to cancel.",
+                        )
+                        .clicked() {
                             event = Some(ToolsViewEvent::CancelUploadTask(t.id.clone()));
                         }
                     }
@@ -2243,19 +2510,34 @@ impl ToolsViewState {
                         ui.label("Cancelling…");
                     }
                     UploadTaskStatus::Completed { final_url, .. } => {
-                        if ui.small_button("Copy URL").clicked() {
+                        if with_usage_tip(
+                            ui.small_button("Copy URL"),
+                            "Copy this upload's result link",
+                            "Paste it into the app where you want to share it.",
+                        )
+                        .clicked() {
                             event = Some(ToolsViewEvent::CopyText(final_url.clone()));
                         }
                     }
                     UploadTaskStatus::Failed(err) => {
                         ui.label(RichText::new(err).color(Color32::from_rgb(239, 68, 68)));
-                        if ui.small_button("Retry").clicked() {
+                        if with_usage_tip(
+                            ui.small_button("Retry"),
+                            "Try the upload again",
+                            "Click beside a failed or canceled upload after resolving the problem.",
+                        )
+                        .clicked() {
                             event = Some(ToolsViewEvent::RetryUploadTask(t.id.clone()));
                         }
                     }
                     UploadTaskStatus::Cancelled => {
                         ui.label("Cancelled");
-                        if ui.small_button("Retry").clicked() {
+                        if with_usage_tip(
+                            ui.small_button("Retry"),
+                            "Try the upload again",
+                            "Click beside a failed or canceled upload after resolving the problem.",
+                        )
+                        .clicked() {
                             event = Some(ToolsViewEvent::RetryUploadTask(t.id.clone()));
                         }
                     }

@@ -42,6 +42,9 @@ pub enum UploaderProvider {
     PrivateBin,
     /// File uploads to MediaFire.
     MediaFire,
+    Seafile,
+    Streamable,
+    Plik,
     DiscordWebhook,
     SmtpEmail,
     SxcuCustom,
@@ -73,6 +76,9 @@ impl UploaderProvider {
             UploaderProvider::Pastebin,
             UploaderProvider::PrivateBin,
             UploaderProvider::MediaFire,
+            UploaderProvider::Seafile,
+            UploaderProvider::Streamable,
+            UploaderProvider::Plik,
             UploaderProvider::DiscordWebhook,
             UploaderProvider::SmtpEmail,
             UploaderProvider::SxcuCustom,
@@ -104,6 +110,9 @@ impl UploaderProvider {
             UploaderProvider::Pastebin => "Pastebin",
             UploaderProvider::PrivateBin => "PrivateBin",
             UploaderProvider::MediaFire => "MediaFire",
+            UploaderProvider::Seafile => "Seafile",
+            UploaderProvider::Streamable => "Streamable",
+            UploaderProvider::Plik => "Plik",
             UploaderProvider::DiscordWebhook => "Discord Webhook",
             UploaderProvider::SmtpEmail => "SMTP Email Attachment",
             UploaderProvider::SxcuCustom => "ShareX Custom Uploader (.sxcu)",
@@ -571,6 +580,9 @@ pub fn upload_file_for_kind(
         UploaderProvider::MediaFire => super::mediafire::upload(
             &file_name, mime, &file_bytes, &settings.extra_destinations,
         )?,
+        UploaderProvider::Seafile => super::additional_providers::upload_seafile(&file_name, mime, &file_bytes, &settings.extra_destinations)?,
+        UploaderProvider::Streamable => super::additional_providers::upload_streamable(&file_name, mime, &file_bytes, &settings.extra_destinations)?,
+        UploaderProvider::Plik => super::additional_providers::upload_plik(&file_name, mime, &file_bytes, &settings.extra_destinations)?,
         UploaderProvider::DiscordWebhook => {
             upload_discord_webhook(&file_name, mime, &file_bytes, settings)?
         }
@@ -924,18 +936,31 @@ fn upload_ftp_curl(
         port,
         remote_path
     );
-    let mut cmd = Command::new("curl.exe");
-    cmd.args(["--fail", "-T"])
-        .arg(file_path)
-        .arg(&target_url)
-        .creation_flags(CREATE_NO_WINDOW);
-    if !settings.ftp_username.trim().is_empty() {
-        cmd.args([
-            "-u",
-            &format!("{}:{}", settings.ftp_username.trim(), settings.ftp_password),
-        ]);
+    if settings.ftp_protocol == FtpProtocol::Sftp {
+        super::sftp::upload(settings, remote_dir, file_name, file_path)?;
+    } else {
+        let mut cmd = Command::new("curl.exe");
+        let mut upload_url = target_url.as_str();
+        let explicit_url;
+        if settings.ftp_protocol == FtpProtocol::Ftps {
+            cmd.arg("--ssl-reqd");
+            if port == 21 {
+                explicit_url = format!("ftp://{host}:{port}/{remote_path}");
+                upload_url = &explicit_url;
+            }
+        }
+        cmd.args(["--fail", "-T"])
+            .arg(file_path)
+            .arg(upload_url)
+            .creation_flags(CREATE_NO_WINDOW);
+        if !settings.ftp_username.trim().is_empty() {
+            cmd.args([
+                "-u",
+                &format!("{}:{}", settings.ftp_username.trim(), settings.ftp_password),
+            ]);
+        }
+        run_curl_upload(&mut cmd, fs::metadata(file_path).map_err(|err| err.to_string())?.len())?;
     }
-    run_curl_upload(&mut cmd, fs::metadata(file_path).map_err(|err| err.to_string())?.len())?;
     let base = settings.ftp_public_base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         Ok(target_url)
@@ -1578,10 +1603,13 @@ fn guess_mime_type(path: &Path) -> &'static str {
         Some("tiff") | Some("tif") => "image/tiff",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
         Some("wav") => "audio/wav",
         Some("m4a") => "audio/mp4",
         Some("txt") | Some("md") | Some("log") => "text/plain",
         Some("json") => "application/json",
+        Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
 }

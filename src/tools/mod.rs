@@ -24,5 +24,6 @@ pub use utilities::{
     download_ftp_file, format_color_variants, generate_directory_index, hsl_to_rgb,
     list_ftp_directory, list_network_adapters, md5_hex, render_code_snippet_image, rgb_to_cmyk,
     rgb_to_hsl, rgb_to_hsv, sha1_hex, sha512_hex, ColorVariants, DnsPreset, FileHashReport,
-    FtpRemoteEntry, IndexFormat,
+    FtpRemoteEntry, IndexFormat, rename_ftp_entry,
 };
+pub(crate) mod media_extras;

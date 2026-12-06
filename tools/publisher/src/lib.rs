@@ -1,4 +1,5 @@
 pub mod windows;
+mod legacy;
 
 use std::{ffi::OsString, io, path::PathBuf};
 use windows_sys::Win32::Foundation::{
@@ -15,9 +16,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub const BINARIES: [&str; 2] = ["rustyshare.exe", "rustyshare-mcp.exe"];
 pub const INSTALL_KEY: &str = r"Software\RustyShare\Installer";
 
+/// Links the current session's Windows Installer log into the user's AppData.
+#[no_mangle]
+pub extern "system" fn ArchiveSetupLog(session: MSIHANDLE) -> u32 {
+    let _ = rusty_msi::installer_log::archive_session(session);
+    ERROR_SUCCESS
+}
+
 #[no_mangle]
 pub extern "system" fn PrepareRustyShareInstall(session: MSIHANDLE) -> u32 {
-    match prepare_install(session) {
+    match prepare_install(session).and_then(|ready| {
+        if ready { legacy::uninstall()?; }
+        Ok(ready)
+    }) {
         Ok(true) => ERROR_SUCCESS,
         Ok(false) => ERROR_INSTALL_USEREXIT,
         Err(err) => {
@@ -25,7 +36,7 @@ pub extern "system" fn PrepareRustyShareInstall(session: MSIHANDLE) -> u32 {
                 session,
                 INSTALLMESSAGE_ERROR as u32,
                 &format!(
-                    "Setup could not close RustyShare. Exit RustyShare and run Setup again. {err}"
+                    "Setup could not prepare the previous RustyShare installation. Exit RustyShare and run Setup again. {err}"
                 ),
             );
             ERROR_INSTALL_FAILURE
@@ -36,7 +47,7 @@ pub extern "system" fn PrepareRustyShareInstall(session: MSIHANDLE) -> u32 {
 fn prepare_install(session: MSIHANDLE) -> io::Result<bool> {
     let target = session_string(session, "INSTALLFOLDER", MsiGetTargetPathW)?;
     let previous = session_string(session, "PREVIOUSINSTALLFOLDER", MsiGetPropertyW)?;
-    let legacy = session_string(session, "LEGACYINSTALLFOLDER", MsiGetPropertyW)?;
+    let legacy = legacy::directory().unwrap_or_default().into_os_string();
     let paths: Vec<_> = [target, previous, legacy]
         .into_iter()
         .filter(|directory| !directory.is_empty())

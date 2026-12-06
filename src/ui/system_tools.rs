@@ -1,4 +1,5 @@
 use crate::capture::copy_text_to_clipboard;
+use crate::ui::theme::with_usage_tip;
 use crossbeam_channel::Receiver;
 use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
 use std::collections::VecDeque;
@@ -16,7 +17,11 @@ pub(crate) struct ClipboardViewer {
 
 impl ClipboardViewer {
     pub(crate) fn render(&mut self, ui: &mut Ui) {
-        if ui.button("Refresh clipboard").clicked() {
+        if with_usage_tip(
+            ui.button("Refresh clipboard"),
+            "Read the current clipboard contents",
+            "Click after copying text, an image, or files in another app.",
+        ).clicked() {
             self.text = None;
             self.paths.clear();
             self.image = None;
@@ -69,7 +74,11 @@ impl ClipboardViewer {
             for path in &self.paths {
                 ui.label(path.display().to_string());
             }
-            if ui.button("Copy file paths as text").clicked() {
+            if with_usage_tip(
+                ui.button("Copy file paths as text"),
+                "Copy the listed paths as plain text",
+                "Paste the result wherever you need the file names or paths.",
+            ).clicked() {
                 let paths = self
                     .paths
                     .iter()
@@ -132,14 +141,21 @@ impl NetworkMonitor {
                     .prefix("Port "),
             );
             if self.running {
-                if ui.button("Stop").clicked() {
+                if with_usage_tip(
+                    ui.button("Stop"),
+                    "Stop measuring the TCP connection",
+                    "Click when you have enough samples or want to change the target.",
+                ).clicked() {
                     self.stop();
                 }
-            } else if ui
-                .add_enabled(
+            } else if with_usage_tip(
+                ui.add_enabled(
                     !self.host.trim().is_empty(),
                     egui::Button::new("Start monitoring"),
-                )
+                ),
+                "Measure TCP connectivity to a target",
+                "Enter a host name or IP address and a port, then start monitoring.",
+            )
                 .clicked()
             {
                 self.samples.clear();

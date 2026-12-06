@@ -375,20 +375,33 @@ pub fn paint_sidebar_icon(painter: &Painter, rect: Rect, icon: SidebarIcon, colo
             );
         }
         SidebarIcon::ThemeMoon => {
-            // Crisp crescent moon arc
-            let mut outer = Vec::with_capacity(14);
-            for i in 0..=13 {
-                let a = -1.2 + (i as f32 / 13.0) * (std::f32::consts::PI * 1.35);
-                outer.push(Pos2::new(c.x + r * 0.78 * a.cos(), c.y + r * 0.78 * a.sin()));
+            use std::f32::consts::{FRAC_PI_4, PI, TAU};
+
+            // The two circles meet at the crescent's tips. Fill the strip between their arcs.
+            let radius = r * 0.90;
+            let direction = -FRAC_PI_4;
+            let tip_angle = 1.16_f32;
+            let cutout = c + Vec2::angled(direction) * (2.0 * radius * tip_angle.cos());
+            let mut moon = egui::Mesh::default();
+            let mut outline = Vec::with_capacity(34);
+            for segment in 0..=16 {
+                let t = segment as f32 / 16.0;
+                let outer_angle = direction + tip_angle + t * (TAU - 2.0 * tip_angle);
+                let inner_angle = direction + PI - tip_angle + t * (2.0 * tip_angle);
+                let outer = c + Vec2::angled(outer_angle) * radius;
+                let inner = cutout + Vec2::angled(inner_angle) * radius;
+                moon.colored_vertex(outer, color);
+                moon.colored_vertex(inner, color);
+                outline.push(outer);
+                if segment > 0 {
+                    let vertex = 2 * segment;
+                    moon.add_triangle(vertex - 2, vertex - 1, vertex);
+                    moon.add_triangle(vertex - 1, vertex + 1, vertex);
+                }
             }
-            painter.add(egui::Shape::line(outer, Stroke::new(1.8_f32, color)));
-            let inner_c = c + Vec2::new(r * 0.36, -r * 0.14);
-            let mut inner = Vec::with_capacity(10);
-            for i in 0..=9 {
-                let a = 1.65 - (i as f32 / 9.0) * (std::f32::consts::PI * 0.95);
-                inner.push(Pos2::new(inner_c.x + r * 0.56 * a.cos(), inner_c.y + r * 0.56 * a.sin()));
-            }
-            painter.add(egui::Shape::line(inner, stroke));
+            outline.extend((1..16).rev().map(|segment| moon.vertices[2 * segment + 1].pos));
+            painter.add(egui::Shape::mesh(moon));
+            painter.add(egui::Shape::closed_line(outline, Stroke::new(0.8_f32, color)));
         }
         SidebarIcon::ThemeSun => {
             painter.circle_stroke(c, r * 0.45, stroke);
