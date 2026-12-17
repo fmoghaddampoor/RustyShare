@@ -6,10 +6,11 @@ use egui::{
 };
 use image::RgbaImage;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Logical width of the standalone bottom-right screenshot notification window.
-pub const NOTIFICATION_WINDOW_WIDTH: f32 = 412.0;
+pub const NOTIFICATION_WINDOW_WIDTH: f32 = 476.0;
 
 /// Logical height of the standalone bottom-right screenshot notification window.
 pub const NOTIFICATION_WINDOW_HEIGHT: f32 = 136.0;
@@ -22,6 +23,7 @@ const CLOSE_BUTTON_SIZE: Vec2 = Vec2::new(32.0, 24.0);
 pub enum CaptureToastEvent {
     OpenApp(HistoryEntry),
     CopyImage(RgbaImage),
+    CopyFile(PathBuf),
     CopyPath(PathBuf),
     OpenInEditor(HistoryEntry),
     PinImage(RgbaImage, String),
@@ -31,7 +33,7 @@ pub enum CaptureToastEvent {
 struct ActiveToast {
     entry: HistoryEntry,
     saved_path: Option<PathBuf>,
-    full_image: RgbaImage,
+    full_image: Arc<RgbaImage>,
     thumbnail: RgbaImage,
     texture: Option<TextureHandle>,
     shown_at: Instant,
@@ -74,7 +76,7 @@ impl CaptureToastManager {
         self.active = Some(ActiveToast {
             entry,
             saved_path,
-            full_image: image.clone(),
+            full_image: Arc::new(image.clone()),
             thumbnail: thumb,
             texture: None,
             shown_at: Instant::now(),
@@ -177,7 +179,7 @@ impl CaptureToastManager {
         Some(PreparedToast {
             entry: toast.entry.clone(),
             saved_path: toast.saved_path.clone(),
-            full_image: toast.full_image.clone(),
+            full_image: Arc::clone(&toast.full_image),
             tex_id: toast.texture.as_ref().map(|t| t.id()),
             thumb_w: toast.thumbnail.width().max(1) as f32,
             thumb_h: toast.thumbnail.height().max(1) as f32,
@@ -198,7 +200,7 @@ impl CaptureToastManager {
 struct PreparedToast {
     entry: HistoryEntry,
     saved_path: Option<PathBuf>,
-    full_image: RgbaImage,
+    full_image: Arc<RgbaImage>,
     tex_id: Option<egui::TextureId>,
     thumb_w: f32,
     thumb_h: f32,
@@ -349,10 +351,20 @@ fn render_toast_card(
             )
             .clicked()
             {
-                *pending_event = Some(CaptureToastEvent::CopyImage(prepared.full_image.clone()));
+                *pending_event = Some(CaptureToastEvent::CopyImage((*prepared.full_image).clone()));
                 *dismissed = true;
             }
             if let Some(path) = &prepared.saved_path {
+                if with_usage_tip(
+                    toast_button(ui, "Copy File", palette.accent, false),
+                    "Copy File to Clipboard",
+                    "Copy this saved screenshot file for pasting into Explorer, Teams, or Slack.",
+                )
+                .clicked()
+                {
+                    *pending_event = Some(CaptureToastEvent::CopyFile(path.clone()));
+                    *dismissed = true;
+                }
                 if with_usage_tip(
                     toast_button(ui, "Copy Path", palette.accent, false),
                     "Copy File Path",
@@ -382,7 +394,7 @@ fn render_toast_card(
             .clicked()
             {
                 *pending_event = Some(CaptureToastEvent::PinImage(
-                    prepared.full_image.clone(),
+                    (*prepared.full_image).clone(),
                     prepared.entry.file_name.clone(),
                 ));
                 *dismissed = true;

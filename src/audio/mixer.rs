@@ -230,6 +230,12 @@ impl AudioCaptureMixer {
         self.read_recording_chunk(out, None);
     }
 
+    pub(crate) fn discard_buffered_audio(&self) {
+        for stream in [&self.desktop, &self.desktop_comm, &self.mic].into_iter().flatten() {
+            stream.discard_buffered_samples();
+        }
+    }
+
     pub(crate) fn read_recording_chunk(
         &mut self,
         out: &mut [i16],

@@ -949,8 +949,30 @@ impl CaptureOverlayState {
                     }
                 }
                 CaptureOverlayPurpose::ColorPicker => {}
-                CaptureOverlayPurpose::PickVideoRegion
-                | CaptureOverlayPurpose::PickGifRegion
+                CaptureOverlayPurpose::PickVideoRegion => {
+                    if self.drag_phase == DragPhase::Idle && matches!(&outcome, OverlayOutcome::None) {
+                        Area::new(Id::new("overlay_rec_picker"))
+                            .order(Order::Foreground)
+                            .pivot(Align2::CENTER_TOP)
+                            .fixed_pos(egui::pos2(anchor_screen.center().x, anchor_screen.top() + 12.0))
+                            .show(ctx, |ui| {
+                                egui::Frame::new()
+                                    .fill(palette.toolbar_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.toolbar_border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Recording delay");
+                                            for secs in [0, 3, 5] {
+                                                ui.selectable_value(video_countdown_secs, secs, format!("{secs}s"));
+                                            }
+                                        });
+                                    });
+                            });
+                    }
+                }
+                CaptureOverlayPurpose::PickGifRegion
                 | CaptureOverlayPurpose::PickScrollingRegion
                 | CaptureOverlayPurpose::PickAutoCaptureRegion => {
                     if let Some(sel) = self.selection {
@@ -972,9 +994,7 @@ impl CaptureOverlayState {
                                     .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            let label = if self.purpose == CaptureOverlayPurpose::PickVideoRegion {
-                                                "Start Video Recording (Enter)"
-                                            } else if self.purpose == CaptureOverlayPurpose::PickGifRegion {
+                                            let label = if self.purpose == CaptureOverlayPurpose::PickGifRegion {
                                                 "Start GIF Recording (Enter)"
                                             } else if self.purpose == CaptureOverlayPurpose::PickAutoCaptureRegion {
                                                 "Start Auto Capture (Enter)"
@@ -982,7 +1002,6 @@ impl CaptureOverlayState {
                                                 "Start Scrolling Capture (Enter)"
                                             };
                                             let tip_desc = match self.purpose {
-                                                CaptureOverlayPurpose::PickVideoRegion => "Begin MP4/WebM video recording of the selected rectangle.",
                                                 CaptureOverlayPurpose::PickGifRegion => "Begin animated GIF recording of the selected rectangle.",
                                                 CaptureOverlayPurpose::PickAutoCaptureRegion => "Start repeating timed captures of this rectangle.",
                                                 _ => "Start automated scroll-and-stitch capture of this window/panel.",
@@ -1001,53 +1020,6 @@ impl CaptureOverlayState {
                                             .clicked()
                                             {
                                                 outcome = self.complete_capture_rect(sel);
-                                            }
-                                            if self.purpose == CaptureOverlayPurpose::PickVideoRegion {
-                                                ui.separator();
-                                                with_usage_tip(
-                                                    ui.label(
-                                                        RichText::new("Countdown:")
-                                                            .size(11.5)
-                                                            .color(palette.text_secondary),
-                                                    ),
-                                                    "Pre-Recording Countdown",
-                                                    "Wait time before video capture begins (0s, 3s, or 5s).",
-                                                );
-                                                for secs in [0u32, 3, 5] {
-                                                    let active = *video_countdown_secs == secs;
-                                                    let pill = egui::Button::new(
-                                                        RichText::new(format!("{secs}s"))
-                                                            .size(11.5)
-                                                            .color(if active {
-                                                                Color32::WHITE
-                                                            } else {
-                                                                palette.text_primary
-                                                            }),
-                                                    )
-                                                    .fill(if active {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.card_header_bg
-                                                    })
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        if active {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.card_border
-                                                        },
-                                                    ))
-                                                    .min_size(Vec2::new(28.0, 22.0));
-                                                    if with_usage_tip(
-                                                        ui.add(pill),
-                                                        &format!("Countdown: {secs}s"),
-                                                        "Sets delay before video recording starts.",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        *video_countdown_secs = secs;
-                                                    }
-                                                }
                                             }
                                             if with_usage_tip(
                                                 ui.button("Re-select"),
@@ -1199,13 +1171,9 @@ impl CaptureOverlayState {
                 if self.selection.is_none() && self.active_tool == AnnotationTool::Select {
                     let vx = self.virtual_rect.x + p[0].round() as i32;
                     let vy = self.virtual_rect.y + p[1].round() as i32;
-                    let (_, target_rect) = self
-                        .hovered_target
-                        .clone()
-                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held, ctrl_held));
+                    let (_, target_rect) = self.resolve_hover_target(vx, vy, shift_held, ctrl_held);
                     match self.purpose {
-                        CaptureOverlayPurpose::PickVideoRegion
-                        | CaptureOverlayPurpose::PickGifRegion
+                        CaptureOverlayPurpose::PickGifRegion
                         | CaptureOverlayPurpose::PickScrollingRegion
                         | CaptureOverlayPurpose::PickAutoCaptureRegion
                         | CaptureOverlayPurpose::ScreenRuler => {
@@ -1254,7 +1222,8 @@ impl CaptureOverlayState {
 
         if resp.drag_started() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                self.click_start_screen = Some(pos);
+                let origin = resp.ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                self.click_start_screen = Some(origin);
                 let p = to_pixel(pos);
                 if self.selection.is_none() {
                     if self.active_tool != AnnotationTool::Select
@@ -1271,7 +1240,7 @@ impl CaptureOverlayState {
                         }
                     } else {
                         self.drag_phase = DragPhase::SelectingRegion;
-                        self.region_start = Some(pos);
+                        self.region_start = Some(origin);
                         if self.region_shape == RegionShape::Freehand {
                             self.lasso_points = vec![p];
                         }
@@ -1294,7 +1263,7 @@ impl CaptureOverlayState {
                                 Some([p[0].round() as i32, p[1].round() as i32]);
                         } else {
                             self.drag_phase = DragPhase::SelectingRegion;
-                            self.region_start = Some(pos);
+                            self.region_start = Some(origin);
                             self.annot_doc.annotations.clear();
                             self.annot_doc.next_step_number = 1;
                         }
@@ -1313,7 +1282,10 @@ impl CaptureOverlayState {
             }
         }
 
-        if resp.dragged() {
+        if resp.dragged()
+            || (self.purpose == CaptureOverlayPurpose::PickVideoRegion
+                && resp.drag_stopped_by(egui::PointerButton::Primary))
+        {
             if let Some(pos) = resp.interact_pointer_pos() {
                 match self.drag_phase {
                     DragPhase::SelectingRegion => {
@@ -1466,13 +1438,9 @@ impl CaptureOverlayState {
                     let p = to_pixel(pos);
                     let vx = self.virtual_rect.x + p[0].round() as i32;
                     let vy = self.virtual_rect.y + p[1].round() as i32;
-                    let (_, target_rect) = self
-                        .hovered_target
-                        .clone()
-                        .unwrap_or_else(|| self.resolve_hover_target(vx, vy, shift_held, ctrl_held));
+                    let (_, target_rect) = self.resolve_hover_target(vx, vy, shift_held, ctrl_held);
                     match self.purpose {
-                        CaptureOverlayPurpose::PickVideoRegion
-                        | CaptureOverlayPurpose::PickGifRegion
+                        CaptureOverlayPurpose::PickGifRegion
                         | CaptureOverlayPurpose::PickScrollingRegion
                         | CaptureOverlayPurpose::PickAutoCaptureRegion
                         | CaptureOverlayPurpose::ScreenRuler => {
@@ -1484,7 +1452,9 @@ impl CaptureOverlayState {
                     }
                 } else if matches!(
                     self.purpose,
-                    CaptureOverlayPurpose::SnapshotLight | CaptureOverlayPurpose::PinRegion
+                    CaptureOverlayPurpose::SnapshotLight
+                        | CaptureOverlayPurpose::PinRegion
+                        | CaptureOverlayPurpose::PickVideoRegion
                 ) {
                     if let Some(sel) = self.selection {
                         click_outcome = Some(self.complete_capture_rect(sel));

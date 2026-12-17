@@ -85,7 +85,7 @@ pub struct PendingIpcCommand {
 pub struct IpcServer {
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
-    port: u16,
+    bound_addr: SocketAddr,
 }
 
 impl IpcServer {
@@ -100,9 +100,9 @@ impl IpcServer {
             .map_err(|err| format!("Invalid IPC socket address: {err}"))?;
         let listener = TcpListener::bind(addr)
             .map_err(|err| format!("Failed to bind IPC port {port}: {err}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|err| format!("Failed to configure nonblocking IPC listener: {err}"))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|err| format!("Failed to read bound IPC address: {err}"))?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
@@ -110,19 +110,22 @@ impl IpcServer {
         let handle = thread::Builder::new()
             .name("rustyshare-ipc-server".to_string())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Relaxed) {
+                while !stop_clone.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            if stop_clone.load(Ordering::Acquire) {
+                                break;
+                            }
                             let tx = cmd_tx.clone();
                             let wake = Arc::clone(&wake_ui);
                             thread::spawn(move || {
                                 handle_ipc_connection(stream, tx, wake);
                             });
                         }
-                        Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
                         Err(err) => {
+                            if stop_clone.load(Ordering::Acquire) {
+                                break;
+                            }
                             log::warn!("IPC accept error: {err}");
                             thread::sleep(Duration::from_millis(50));
                         }
@@ -134,19 +137,20 @@ impl IpcServer {
         Ok(Self {
             stop_flag,
             join_handle: Some(handle),
-            port,
+            bound_addr,
         })
     }
 
     /// Returns the bound TCP port.
     pub fn port(&self) -> u16 {
-        self.port
+        self.bound_addr.port()
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.bound_addr, Duration::from_millis(200));
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }

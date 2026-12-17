@@ -114,6 +114,11 @@ impl WasapiPlaybackStream {
             let _ = self.audio_client.Start();
         }
     }
+
+    /// Returns the frames queued by WASAPI that have yet to play.
+    pub(crate) fn queued_frames(&self) -> u32 {
+        unsafe { self.audio_client.GetCurrentPadding().unwrap_or(0) }
+    }
 }
 
 impl Drop for WasapiPlaybackStream {

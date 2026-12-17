@@ -57,9 +57,9 @@ pub struct VideoAudioWaveform {
 }
 
 const MF_ALL_STREAMS_INDEX: u32 = 0xFFFF_FFFE;
-const WAVEFORM_SILENCE_FLOOR: f32 = 0.006;
-const WAVEFORM_AUDIBLE_THRESHOLD: f32 = 0.01;
-const WAVEFORM_DEFAULT_BARS: usize = 96;
+const WAVEFORM_SILENCE_FLOOR: f32 = 0.0003;
+const WAVEFORM_AUDIBLE_THRESHOLD: f32 = WAVEFORM_SILENCE_FLOOR;
+const WAVEFORM_DEFAULT_BARS: usize = 240;
 
 /// Built-in MP4 video+audio replayer powered by Windows Media Foundation `IMFSourceReader` + WASAPI.
 pub struct VideoPlayer {
@@ -82,6 +82,10 @@ pub struct VideoPlayer {
 impl VideoPlayer {
     /// Opens an MP4/video file and prepares live frame + WASAPI audio playback.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_volume(path, 1.0)
+    }
+
+    pub(crate) fn open_with_volume(path: &Path, volume: f32) -> Result<Self, String> {
         let (first_img, duration_secs) = decode_video_first_frame(path)?;
         let width = first_img.width();
         let height = first_img.height();
@@ -95,7 +99,7 @@ impl VideoPlayer {
         let is_looping = Arc::new(AtomicBool::new(false));
         let is_muted = Arc::new(AtomicBool::new(false));
         let current_time_bits = Arc::new(AtomicU64::new(0.0f64.to_bits()));
-        let volume_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+        let volume_bits = Arc::new(AtomicU64::new(f64::from(volume.clamp(0.0, 1.0)).to_bits()));
         let live_audio_level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let waveform = Arc::new(Mutex::new(None));
 
@@ -360,6 +364,7 @@ struct AudioFeederHandle {
     muted: Arc<AtomicBool>,
     gain_bits: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    flush: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -368,6 +373,7 @@ impl AudioFeederHandle {
         self.playing.store(play, Ordering::Relaxed);
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
+            self.flush.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -381,12 +387,13 @@ impl Drop for AudioFeederHandle {
     }
 }
 
-fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>) -> Option<AudioFeederHandle> {
+fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>, volume: f32) -> Option<AudioFeederHandle> {
     let queue = Arc::new(Mutex::new(VecDeque::with_capacity(57_600)));
     let playing = Arc::new(AtomicBool::new(true));
     let muted = Arc::new(AtomicBool::new(false));
-    let gain_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let gain_bits = Arc::new(AtomicU32::new(volume.to_bits()));
     let stop = Arc::new(AtomicBool::new(false));
+    let flush = Arc::new(AtomicBool::new(false));
 
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<bool>(1);
     let q_bg = Arc::clone(&queue);
@@ -394,6 +401,7 @@ fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>) -> Option<AudioFeed
     let mute_bg = Arc::clone(&muted);
     let gain_bg = Arc::clone(&gain_bits);
     let stop_bg = Arc::clone(&stop);
+    let flush_bg = Arc::clone(&flush);
 
     let join = thread::Builder::new()
         .name("rustyshare-audio-feeder".to_string())
@@ -407,38 +415,39 @@ fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>) -> Option<AudioFeed
                 return;
             };
             let _ = ready_tx.send(true);
-            // Write steady 10ms (480 frames = 960 stereo i16) slices to prevent WASAPI clicks/static.
-            let chunk_samples = 960usize;
-            let mut buf = vec![0i16; chunk_samples];
+            let chunk_frames = AUDIO_SAMPLE_RATE / 100;
+            let mut buf = vec![0i16; chunk_frames as usize * 2];
             while !stop_bg.load(Ordering::Relaxed) {
-                let is_playing = play_bg.load(Ordering::Relaxed);
-                let mut had_audio = false;
-                if is_playing {
-                    if let Ok(mut q) = q_bg.lock() {
-                        if !q.is_empty() {
-                            had_audio = true;
-                            for slot in &mut buf {
-                                *slot = q.pop_front().unwrap_or(0);
-                            }
+                let mut count = 0;
+                if let Ok(mut q) = q_bg.lock() {
+                    if flush_bg.swap(false, Ordering::Relaxed) {
+                        out.flush();
+                    }
+                    let frames = (chunk_frames * 3)
+                        .saturating_sub(out.queued_frames())
+                        .min(chunk_frames);
+                    if play_bg.load(Ordering::Relaxed) {
+                        count = q.len().min(frames as usize * 2);
+                        for (slot, sample) in buf.iter_mut().zip(q.drain(..count)) {
+                            *slot = sample;
                         }
                     }
                 }
-                if !had_audio {
-                    buf.fill(0);
+                if count == 0 {
+                    if out.queued_frames() == 0 {
+                        live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
                 }
-                // Publish live audio activity from raw decoded PCM so waveform meter stays active even when muted.
-                let slice_level = if had_audio {
-                    normalized_pcm_peak(&buf)
-                } else {
-                    0.0
-                };
-                live_audio_level_bits.store(slice_level.to_bits(), Ordering::Relaxed);
-                let gain = if mute_bg.load(Ordering::Relaxed) || !is_playing {
+                let samples = &buf[..count];
+                live_audio_level_bits.store(normalized_pcm_peak(samples).to_bits(), Ordering::Relaxed);
+                let gain = if mute_bg.load(Ordering::Relaxed) {
                     0.0
                 } else {
                     f32::from_bits(gain_bg.load(Ordering::Relaxed))
                 };
-                if out.write_pcm(&buf, gain).is_err() {
+                if out.write_pcm(samples, gain).is_err() {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -453,6 +462,7 @@ fn spawn_audio_feeder(live_audio_level_bits: Arc<AtomicU32>) -> Option<AudioFeed
             muted,
             gain_bits,
             stop,
+            flush,
             join: Some(join),
         })
     } else {
@@ -510,7 +520,10 @@ fn player_thread_main(
 
     let has_audio = audio_stream_idx.is_some();
     let audio_feeder = if has_audio {
-        spawn_audio_feeder(Arc::clone(&live_audio_level_bits))
+        spawn_audio_feeder(
+            Arc::clone(&live_audio_level_bits),
+            f64::from_bits(volume_bits.load(Ordering::Relaxed)) as f32,
+        )
     } else {
         None
     };
@@ -520,12 +533,22 @@ fn player_thread_main(
     let mut looping = false;
     let mut clock_anchor = Instant::now();
     let mut media_anchor_secs = 0.0f64;
+    let mut seek_on_resume = false;
+    let mut video_ended = false;
+    let mut audio_ended = !has_audio;
+    let mut drain_until = None;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 PlayerCmd::Play => {
                     if !playing {
+                        if seek_on_resume {
+                            let prop = PROPVARIANT::from((media_anchor_secs * HNS_PER_SEC) as i64);
+                            unsafe { let _ = reader.SetCurrentPosition(&GUID::zeroed(), &prop); }
+                            (video_ended, audio_ended) = (false, !has_audio);
+                            seek_on_resume = false;
+                        }
                         playing = true;
                         is_playing.store(true, Ordering::Relaxed);
                         if let Some(ref feeder) = audio_feeder {
@@ -537,6 +560,8 @@ fn player_thread_main(
                 PlayerCmd::Pause => {
                     if playing {
                         media_anchor_secs = f64::from_bits(current_time_bits.load(Ordering::Relaxed));
+                        seek_on_resume = true;
+                        drain_until = None;
                         playing = false;
                         is_playing.store(false, Ordering::Relaxed);
                         live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -554,22 +579,27 @@ fn player_thread_main(
                     if let Some(ref feeder) = audio_feeder {
                         feeder.clear_and_set_playing(playing);
                     }
+                    (video_ended, audio_ended) = (false, !has_audio);
+                    drain_until = None;
+                    seek_on_resume = !playing;
                     media_anchor_secs = target_secs;
                     clock_anchor = Instant::now();
                     current_time_bits.store(target_secs.to_bits(), Ordering::Relaxed);
-                    if let Ok(Some(img)) = unsafe {
-                        read_next_video_frame_only(
-                            &reader,
-                            video_stream_idx,
-                            width,
-                            height,
-                            src_stride,
-                            bottom_up,
-                        )
-                    } {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.latest_frame = Some(img);
-                            guard.generation += 1;
+                    if !playing {
+                        if let Ok(Some(img)) = unsafe {
+                            read_next_video_frame_only(
+                                &reader,
+                                video_stream_idx,
+                                width,
+                                height,
+                                src_stride,
+                                bottom_up,
+                            )
+                        } {
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.latest_frame = Some(img);
+                                guard.generation += 1;
+                            }
                         }
                     }
                 }
@@ -605,14 +635,57 @@ fn player_thread_main(
             continue;
         }
 
+        if video_ended && audio_ended {
+            let finish_at = *drain_until.get_or_insert_with(|| {
+                let queued_secs = audio_feeder.as_ref()
+                    .and_then(|feeder| feeder.queue.lock().ok())
+                    .map_or(0.0, |queue| queue.len() as f64 / (2.0 * f64::from(AUDIO_SAMPLE_RATE)));
+                Instant::now() + Duration::from_secs_f64(queued_secs + 0.04)
+            });
+            if Instant::now() < finish_at {
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            if looping && duration_secs >= 0.25 {
+                let prop = PROPVARIANT::from(0i64);
+                unsafe { let _ = reader.SetCurrentPosition(&GUID::zeroed(), &prop); }
+                if let Some(ref feeder) = audio_feeder {
+                    feeder.clear_and_set_playing(true);
+                }
+                (video_ended, audio_ended) = (false, !has_audio);
+                drain_until = None;
+                media_anchor_secs = 0.0;
+                clock_anchor = Instant::now();
+                current_time_bits.store(0.0f64.to_bits(), Ordering::Relaxed);
+            } else {
+                playing = false;
+                seek_on_resume = true;
+                media_anchor_secs = 0.0;
+                is_playing.store(false, Ordering::Relaxed);
+                live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                current_time_bits.store(duration_secs.to_bits(), Ordering::Relaxed);
+                if let Some(ref feeder) = audio_feeder {
+                    feeder.clear_and_set_playing(false);
+                }
+            }
+            continue;
+        }
+
         let mut stream_idx: u32 = 0;
         let mut flags: u32 = 0;
         let mut timestamp_hns: i64 = 0;
         let mut sample_opt: Option<IMFSample> = None;
 
+        let requested_stream = if video_ended {
+            audio_stream_idx.unwrap_or(video_stream_idx)
+        } else if audio_ended {
+            video_stream_idx
+        } else {
+            MF_SOURCE_READER_ANY_STREAM.0 as u32
+        };
         let read_res = unsafe {
             reader.ReadSample(
-                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                requested_stream,
                 0,
                 Some(&mut stream_idx),
                 Some(&mut flags),
@@ -649,26 +722,8 @@ fn player_thread_main(
         }
 
         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-            if looping && duration_secs >= 0.25 {
-                let prop = PROPVARIANT::from(0i64);
-                unsafe {
-                    let _ = reader.SetCurrentPosition(&GUID::zeroed(), &prop);
-                }
-                if let Some(ref feeder) = audio_feeder {
-                    feeder.clear_and_set_playing(true);
-                }
-                media_anchor_secs = 0.0;
-                clock_anchor = Instant::now();
-                current_time_bits.store(0.0f64.to_bits(), Ordering::Relaxed);
-            } else {
-                playing = false;
-                is_playing.store(false, Ordering::Relaxed);
-                live_audio_level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                if let Some(ref feeder) = audio_feeder {
-                    feeder.clear_and_set_playing(false);
-                }
-            }
-            continue;
+            video_ended |= stream_idx == video_stream_idx;
+            audio_ended |= Some(stream_idx) == audio_stream_idx;
         }
 
         let Some(sample) = sample_opt else {
@@ -677,6 +732,9 @@ fn player_thread_main(
 
         let sample_secs = (timestamp_hns as f64) / HNS_PER_SEC;
         if stream_idx == video_stream_idx {
+            if sample_secs < media_anchor_secs {
+                continue;
+            }
             let elapsed_since_anchor = clock_anchor.elapsed().as_secs_f64();
             let target_clock = sample_secs - media_anchor_secs;
             if target_clock > elapsed_since_anchor {
@@ -696,6 +754,9 @@ fn player_thread_main(
             }
         } else if Some(stream_idx) == audio_stream_idx {
             if let Ok(pcm) = unsafe { sample_to_pcm_i16_stereo(&sample, audio_fmt) } {
+                let skip = ((media_anchor_secs - sample_secs).max(0.0)
+                    * f64::from(AUDIO_SAMPLE_RATE)).ceil() as usize * 2;
+                let pcm = &pcm[skip.min(pcm.len())..];
                 if let Some(ref feeder) = audio_feeder {
                     // Prevent unbounded audio queue growth when reading ahead of video clock
                     loop {
@@ -712,7 +773,7 @@ fn player_thread_main(
                         }
                     }
                 } else {
-                    let level = normalized_pcm_peak(&pcm);
+                    let level = normalized_pcm_peak(pcm);
                     live_audio_level_bits.store(level.to_bits(), Ordering::Relaxed);
                 }
             }

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 /// Actions triggered inside the built-in Image/GIF/Video/Audio viewer & replayer.
 pub enum MediaViewerEvent {
     BackToHistory,
+    AudioPlaybackVolume(f32),
     NavigateDelta(isize),
     EditImageFile(PathBuf),
     EditFrameImage(RgbaImage),
@@ -89,6 +90,10 @@ pub struct MediaViewerState {
 impl MediaViewerState {
     /// Opens `entry` for viewing or live replay.
     pub fn open(ctx: &egui::Context, entry: HistoryEntry) -> Self {
+        Self::open_with_audio_volume(ctx, entry, 1.0)
+    }
+
+    pub(crate) fn open_with_audio_volume(ctx: &egui::Context, entry: HistoryEntry, volume: f32) -> Self {
         let media = match entry.media_kind {
             MediaKind::Image => match image::open(&entry.file_path) {
                 Ok(img) => {
@@ -116,7 +121,7 @@ impl MediaViewerState {
                 }
                 Err(err) => LoadedMedia::LoadError(format!("Failed to open GIF: {err}")),
             },
-            MediaKind::Video => match VideoPlayer::open(&entry.file_path) {
+            MediaKind::Video => match VideoPlayer::open_with_volume(&entry.file_path, volume) {
                 Ok(player) => {
                     let dur = player.duration_secs().max(0.2);
                     let (gen, tex) = match player.take_new_frame(0) {
@@ -136,7 +141,7 @@ impl MediaViewerState {
                 }
                 Err(err) => LoadedMedia::LoadError(format!("Failed to open video: {err}")),
             },
-            MediaKind::Audio => match AudioPlayer::open(&entry.file_path) {
+            MediaKind::Audio => match AudioPlayer::open_with_volume(&entry.file_path, volume) {
                 Ok(player) => LoadedMedia::Audio { player },
                 Err(err) => LoadedMedia::LoadError(format!("Failed to open audio: {err}")),
             },
@@ -747,8 +752,12 @@ impl MediaViewerState {
                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 }
 
-                let ctrl_h = if *show_trim_bar { 154.0 } else { 106.0 };
-                let canvas_h = (ui.available_height() - ctrl_h).max(160.0);
+                let mut volume = player.volume();
+                if player.has_audio() {
+                    volume = playback_wheel_volume(ui, volume);
+                }
+                let ctrl_h = if *show_trim_bar { 200.0 } else { 152.0 };
+                let canvas_h = (ui.available_height() - ctrl_h).max(40.0);
                 let avail = Vec2::new(ui.available_width(), canvas_h);
                 ui.allocate_ui(avail, |ui| {
                     ui.centered_and_justified(|ui| {
@@ -771,7 +780,7 @@ impl MediaViewerState {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let play_text = if player.is_playing() { "Pause" } else { "Play" };
                             if with_usage_tip(
                                 ui.button(play_text),
@@ -822,20 +831,16 @@ impl MediaViewerState {
                                 player.set_muted(muted);
                             }
                             if player.has_audio() {
-                                let mut vol = player.volume();
-                                if with_usage_tip(
+                                with_usage_tip(
                                     ui.add(
-                                        egui::Slider::new(&mut vol, 0.0..=1.0)
+                                        egui::Slider::new(&mut volume, 0.0..=1.0)
                                             .text("Vol")
                                             .show_value(false),
                                     ),
                                     "Playback volume",
-                                    "Drag left/right to adjust preview loudness (0% to 100%).",
-                                )
-                                .changed()
-                                {
-                                    player.set_volume(vol);
-                                }
+                                    "Drag the slider or scroll over the focused video viewer.",
+                                );
+                                ui.label(format!("{:.0}%", volume * 100.0));
                             } else {
                                 ui.label(RichText::new("No Audio").color(palette.text_secondary));
                             }
@@ -939,53 +944,31 @@ impl MediaViewerState {
                             });
                         }
                     });
+                if volume != player.volume() {
+                    player.set_volume(volume);
+                    if event.is_none() {
+                        event = Some(MediaViewerEvent::AudioPlaybackVolume(volume));
+                    }
+                }
             }
             LoadedMedia::Audio { player } => {
                 if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                     player.toggle_play();
                 }
-                if player.is_playing() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                }
-                let ctrl_h = 56.0;
-                let canvas_h = (ui.available_height() - ctrl_h).max(160.0);
-                let avail = Vec2::new(ui.available_width(), canvas_h);
-                ui.allocate_ui(avail, |ui| {
-                    let area = ui.available_rect_before_wrap();
-                    let painter = ui.painter_at(area);
-                    painter.rect_filled(area, CornerRadius::same(8), palette.card_bg);
-                    let bars = player.waveform_peaks();
-                    let dur = player.duration_secs().max(0.1);
-                    let progress = (player.current_time_secs() / dur).clamp(0.0, 1.0) as f32;
-                    let pad_x = 36.0;
-                    let usable_w = (area.width() - pad_x * 2.0).max(40.0);
-                    let step = usable_w / (bars.len().max(1) as f32);
-                    let cy = area.center().y;
-                    let max_h = (area.height() * 0.65).max(30.0);
-                    for (idx, amp) in bars.iter().enumerate() {
-                        let frac = (idx as f32) / (bars.len().max(1) as f32);
-                        let x = area.min.x + pad_x + (idx as f32) * step;
-                        let h = (amp * max_h).max(4.0);
-                        let col = if frac <= progress {
-                            palette.accent
-                        } else {
-                            palette.card_border
-                        };
-                        let r = egui::Rect::from_center_size(
-                            egui::pos2(x + step * 0.4, cy),
-                            Vec2::new((step * 0.65).max(2.0), h),
-                        );
-                        painter.rect_filled(r, CornerRadius::same(2), col);
+                let volume = playback_wheel_volume(ui, player.volume());
+                if volume != player.volume() {
+                    player.set_volume(volume);
+                    if event.is_none() {
+                        event = Some(MediaViewerEvent::AudioPlaybackVolume(volume));
                     }
-                });
-
+                }
                 egui::Frame::new()
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let play_text = if player.is_playing() { "Pause" } else { "Play" };
                             if with_usage_tip(
                                 ui.button(play_text),
@@ -1015,6 +998,7 @@ impl MediaViewerState {
                             .changed()
                             {
                                 player.seek(cur);
+                                ctx.request_repaint_after(std::time::Duration::from_millis(33));
                             }
                             ui.label(format!("{} / {}", format_mm_ss(cur), format_mm_ss(dur)));
                             let mut muted = player.is_muted();
@@ -1031,22 +1015,81 @@ impl MediaViewerState {
                             if with_usage_tip(
                                 ui.add(
                                     egui::Slider::new(&mut vol, 0.0..=1.0)
-                                        .text("Vol")
                                         .show_value(false),
                                 ),
                                 "Audio playback volume",
-                                "Drag left/right to adjust speaker volume (0% to 100%).",
+                                "Drag the slider or scroll over the audio player to adjust playback volume.",
                             )
                             .changed()
                             {
                                 player.set_volume(vol);
+                                if event.is_none() { event = Some(MediaViewerEvent::AudioPlaybackVolume(vol)); }
+                            }
+                            ui.label(format!("Vol {:.0}%", vol * 100.0));
+                            let mut reduce_noise = player.noise_reduction();
+                            if with_usage_tip(
+                                styled_checkbox(ui, palette, &mut reduce_noise, "Noise reduction"),
+                                "Reduce noise during playback",
+                                "Attenuate low rumble and quiet background noise in this playback.",
+                            ).changed() {
+                                player.set_noise_reduction(reduce_noise);
+                            }
+                            if player.waveform_pending() {
+                                ui.label("Updating waveform…");
                             }
                         });
                     });
+
+                render_audio_waveform(ui, palette, player);
+                if player.is_playing() || player.waveform_pending() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                }
             }
         }
 
         event
+    }
+}
+
+fn render_audio_waveform(ui: &mut Ui, palette: &AppPalette, player: &AudioPlayer) {
+    let (area, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+    let painter = ui.painter_at(area);
+    painter.rect_filled(area, CornerRadius::same(8), palette.card_bg);
+    let plot = area.shrink2(Vec2::new((area.width() * 0.05).min(36.0), (area.height() * 0.08).min(20.0)));
+    if plot.width() <= 0.0 || plot.height() <= 0.0 {
+        return;
+    }
+
+    let fraction = |x: f32| ((x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+    let duration = player.duration_secs();
+    let mut progress = (player.current_time_secs() / duration).clamp(0.0, 1.0) as f32;
+    if let Some(pointer) = response.interact_pointer_pos().filter(|_| response.clicked()) {
+        progress = fraction(pointer.x);
+        player.seek(f64::from(progress) * duration);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    let bars = player.waveform_peaks();
+    let step = plot.width() / bars.len().max(1) as f32;
+    for (index, peak) in bars.iter().enumerate() {
+        let x = plot.left() + (index as f32 + 0.5) * step;
+        let height = (peak.sqrt() * plot.height() * 0.72).max(1.0);
+        let color = if fraction(x) <= progress { palette.accent } else { palette.card_border };
+        let bar = egui::Rect::from_center_size(egui::pos2(x, plot.center().y), Vec2::new(step * 0.65, height));
+        painter.rect_filled(bar, CornerRadius::same(2), color);
+    }
+
+    let blue = Color32::from_rgb(49, 127, 245);
+    let playhead_x = plot.left() + progress * plot.width();
+    painter.vline(playhead_x, plot.y_range(), Stroke::new(1.5_f32, blue.gamma_multiply(0.65)));
+    painter.line_segment(
+        [egui::pos2(playhead_x - 4.0, plot.top()), egui::pos2(playhead_x + 4.0, plot.top())],
+        Stroke::new(2.0_f32, blue),
+    );
+    if let Some(pointer) = response.hover_pos() {
+        let x = pointer.x.clamp(plot.left(), plot.right());
+        painter.vline(x, plot.y_range(), Stroke::new(1.5_f32, blue));
     }
 }
 
@@ -1073,6 +1116,20 @@ fn format_mm_ss(secs: f64) -> String {
     format!("{m:02}:{s:02}")
 }
 
+fn playback_wheel_volume(ui: &Ui, volume: f32) -> f32 {
+    if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+        return volume;
+    }
+    let scroll = ui.input(|i| {
+        if i.focused && !i.modifiers.ctrl {
+            i.raw_scroll_delta.y
+        } else {
+            0.0
+        }
+    });
+    (volume + scroll * (0.05 / 40.0)).clamp(0.0, 1.0)
+}
+
 fn render_video_audio_waveform_strip(
     ui: &mut Ui,
     palette: &AppPalette,
@@ -1081,7 +1138,7 @@ fn render_video_audio_waveform_strip(
     trim_start: f64,
     trim_end: f64,
 ) {
-    let strip_height = 34.0;
+    let strip_height = 78.0;
     let snapshot: Option<VideoAudioWaveform> = player.waveform_snapshot();
     let live_level = player.live_audio_level().clamp(0.0, 1.0);
     let duration_secs = player.duration_secs().max(0.1);
@@ -1208,8 +1265,9 @@ fn render_video_audio_waveform_strip(
             Some(wf) if wf.has_audible_sound && !wf.peaks.is_empty() => {
                 let count = wf.peaks.len();
                 let step = inner.width() / (count as f32);
-                let bar_w = (step * 0.65).clamp(1.5, 6.0);
+                let bar_w = (step * 0.8).max(1.0);
                 let max_bar_h = (inner.height() - 2.0).max(4.0);
+                let reference_peak = wf.peak_level.max(0.01);
                 let unplayed_col = Color32::from_rgba_unmultiplied(
                     palette.success.r(),
                     palette.success.g(),
@@ -1219,12 +1277,12 @@ fn render_video_audio_waveform_strip(
                 for (idx, &amp) in wf.peaks.iter().enumerate() {
                     let frac = (idx as f32 + 0.5) / (count as f32);
                     let cx = inner.min.x + frac * inner.width();
-                    let h = if amp <= 0.001 {
-                        2.0
+                    let h = if amp == 0.0 {
+                        1.0
                     } else {
-                        (amp * max_bar_h).clamp(3.0, max_bar_h)
+                        ((amp / reference_peak).sqrt() * max_bar_h).clamp(2.0, max_bar_h)
                     };
-                    let col = if amp <= 0.001 {
+                    let col = if amp == 0.0 {
                         palette.card_border
                     } else if frac <= progress {
                         palette.accent
@@ -1279,6 +1337,14 @@ fn render_video_audio_waveform_strip(
             );
         }
 
+        if let Some(pos) = wave_resp.hover_pos() {
+            let x = pos.x.clamp(inner.min.x, inner.max.x);
+            wave_painter.vline(
+                x,
+                inner.y_range(),
+                Stroke::new(1.0_f32, Color32::from_rgb(65, 160, 255)),
+            );
+        }
         if wave_resp.clicked() || wave_resp.dragged() {
             if let Some(pos) = wave_resp.interact_pointer_pos() {
                 let frac = ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);

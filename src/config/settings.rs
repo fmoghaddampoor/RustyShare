@@ -747,6 +747,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub check_updates_on_startup: bool,
     pub video: VideoSettings,
+    /// Last volume used by the audio recording player, from 0 to 1.
+    pub audio_playback_volume: f32,
     pub gif: GifSettings,
     pub hotkeys: HotkeySettings,
     #[serde(default)]
@@ -821,6 +823,7 @@ impl Default for AppSettings {
             send_to_menu_enabled: false,
             check_updates_on_startup: false,
             video: VideoSettings::default(),
+            audio_playback_volume: 1.0,
             gif: GifSettings::default(),
             hotkeys: HotkeySettings::default(),
             uploader: UploaderSettings::default(),

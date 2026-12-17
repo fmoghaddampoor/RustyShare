@@ -13,7 +13,7 @@ use egui::{
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::RgbaImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Actions returned by the floating ShareX annotation toolbar or standalone editor.
@@ -2381,10 +2381,11 @@ pub fn paint_annotations_preview_with_effects<F>(
 ) where
     F: Fn(f32, f32) -> Pos2,
 {
+    let mut used_effect_keys = HashSet::new();
     for (idx, ann) in annotations.iter().enumerate() {
         let fx_ref = effect_ctx
             .as_mut()
-            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx));
+            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx, &mut used_effect_keys));
         paint_single_annotation(painter, to_screen, zoom, ann, idx, fx_ref);
         if selected_index == Some(idx) {
             let accent = Color32::from_rgb(56, 189, 248);
@@ -2440,8 +2441,13 @@ pub fn paint_annotations_preview_with_effects<F>(
     if let Some(ann) = in_progress {
         let fx_ref = effect_ctx
             .as_mut()
-            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx));
+            .map(|(img, cache, ctx)| (*img, &mut **cache, *ctx, &mut used_effect_keys));
         paint_single_annotation(painter, to_screen, zoom, ann, usize::MAX, fx_ref);
+    }
+    if let Some((_, cache, _)) = effect_ctx {
+        if !cache.is_empty() {
+            cache.retain(|k, _| used_effect_keys.contains(k));
+        }
     }
 }
 
@@ -2455,7 +2461,12 @@ fn paint_single_annotation<F>(
     zoom: f32,
     ann: &Annotation,
     ann_idx: usize,
-    effect_ctx: Option<(&RgbaImage, &mut HashMap<String, TextureHandle>, &egui::Context)>,
+    effect_ctx: Option<(
+        &RgbaImage,
+        &mut HashMap<String, TextureHandle>,
+        &egui::Context,
+        &mut HashSet<String>,
+    )>,
 ) where
     F: Fn(f32, f32) -> Pos2,
 {
@@ -2810,11 +2821,12 @@ fn paint_single_annotation<F>(
         } => {
             let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
             let mut drew_live = false;
-            if let Some((base, cache, ctx)) = effect_ctx {
+            if let Some((base, cache, ctx, used_keys)) = effect_ctx {
                 let key = format!(
                     "blur_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.0}_{}",
                     x, y, width, height, radius
                 );
+                used_keys.insert(key.clone());
                 let tex = cache.entry(key.clone()).or_insert_with(|| {
                     let patch = blur_region_patch(base, *x, *y, *width, *height, *radius)
                         .unwrap_or_else(|| RgbaImage::new(1, 1));
@@ -2855,11 +2867,12 @@ fn paint_single_annotation<F>(
         } => {
             let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
             let mut drew_live = false;
-            if let Some((base, cache, ctx)) = effect_ctx {
+            if let Some((base, cache, ctx, used_keys)) = effect_ctx {
                 let key = format!(
                     "pix_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.0}_{}",
                     x, y, width, height, block_size
                 );
+                used_keys.insert(key.clone());
                 let tex = cache.entry(key.clone()).or_insert_with(|| {
                     let patch = pixelate_region_patch(base, *x, *y, *width, *height, *block_size)
                         .unwrap_or_else(|| RgbaImage::new(1, 1));
@@ -2952,11 +2965,12 @@ fn paint_single_annotation<F>(
                 to_screen(*x - *radius, *y - *radius),
                 to_screen(*x + *radius, *y + *radius),
             );
-            if let Some((base, cache, ctx)) = effect_ctx {
+            if let Some((base, cache, ctx, used_keys)) = effect_ctx {
                 let key = format!(
                     "mag_{ann_idx}_{:.0}_{:.0}_{:.0}_{:.2}",
                     x, y, radius, mag_zoom
                 );
+                used_keys.insert(key.clone());
                 let tex = cache.entry(key.clone()).or_insert_with(|| {
                     let patch = magnify_circle_patch(base, *x, *y, *radius, *mag_zoom);
                     let cimg = ColorImage::from_rgba_unmultiplied(
@@ -2999,8 +3013,9 @@ fn paint_single_annotation<F>(
             rgba_pixels,
         } => {
             let r = Rect::from_min_max(to_screen(*x, *y), to_screen(x + width, y + height));
-            if let Some((_, cache, ctx)) = effect_ctx {
+            if let Some((_, cache, ctx, used_keys)) = effect_ctx {
                 let key = format!("ovl_{ann_idx}_{}_{}_{}", image_width, image_height, rgba_pixels.len());
+                used_keys.insert(key.clone());
                 let tex = cache.entry(key.clone()).or_insert_with(|| {
                     let cimg = ColorImage::from_rgba_unmultiplied(
                         [*image_width as usize, *image_height as usize],

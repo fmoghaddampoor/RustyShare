@@ -220,7 +220,6 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     image.save(&path).expect("save screenshot fixture");
     let entry = HistoryEntry::new(path.clone(), None, MediaKind::Image, 320, 180, None);
     manager.show_capture(entry.clone(), &image);
-    std::fs::remove_file(&path).expect("remove screenshot fixture");
 
     let window_rect = egui::Rect::from_min_size(
         egui::Pos2::ZERO,
@@ -246,9 +245,10 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
         assert!(clip.intersect(window_rect).contains_rect(bounds), "{label} is clipped: {bounds:?}");
         bounds
     };
-    for label in ["Edit", "Copy Image", "Folder", "Pin", "×"] {
+    for label in ["Edit", "Copy Image", "Copy File", "Copy Path", "Folder", "Pin", "×"] {
         action_bounds(label);
     }
+    let copy_file_pos = action_bounds("Copy File").center();
     let button_pos = action_bounds("Copy Path").center();
 
     for (label, color, stroke_width) in [
@@ -305,6 +305,14 @@ fn capture_toast_copy_path_emits_the_saved_screenshot_path() {
     };
     let triggered = click(&mut manager, button_pos);
     assert!(matches!(triggered, Some(CaptureToastEvent::CopyPath(ref captured)) if captured == &path));
+
+    manager.show_capture(entry.clone(), &image);
+    let _ = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {
+        manager.render_window(ctx, &palette);
+    });
+    let triggered_file = click(&mut manager, copy_file_pos);
+    assert!(matches!(triggered_file, Some(CaptureToastEvent::CopyFile(ref captured)) if captured == &path));
+    let _ = std::fs::remove_file(&path);
 
     manager.show_capture(entry, &image);
     let _ = ctx.run(RawInput { screen_rect: Some(window_rect), ..RawInput::default() }, |ctx| {

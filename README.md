@@ -52,7 +52,8 @@ Interactive and silent installer sessions each leave a timestamped log in
 
 Open the MSI to see the branded Welcome page. Select Next, then use Browse or
 edit the install folder before installing or upgrading. Setup reports the
-Windows Installer progress and shows the result on the Finish page. To move
+Windows Installer progress and shows the result on the Finish page. Leave
+**Launch RustyShare** checked to open the app when you select **Finish**. To move
 an installation using the very same MSI, uninstall it before running Setup again.
 
 The Rust publisher uses RustyMsi to package both RustyShare executables, browser integration,
@@ -62,7 +63,7 @@ SHA-256 checksums for downloaded assets, installs the package silently, verifies
 app is running, and commits and pushes versioned releases. The MSI keeps RustyShare's existing
 upgrade identity and remembers the install folder and shortcut preferences.
 
-Use `msiexec /i "RustyShare-x64.msi" /qn /norestart` for unattended installation. Setup closes any running installed RustyShare or MCP process and opens RustyShare when installation succeeds. In interactive setup, you can give setup permission to close the processes, close them yourself and retry, or cancel.
+Use `msiexec /i "RustyShare-x64.msi" /qn /norestart` for unattended installation. Silent setup closes any running installed RustyShare or MCP process and opens RustyShare when installation succeeds. In interactive setup, you can give setup permission to close the processes, close them yourself and retry, or cancel.
 
 RustyShare draws its own branding and toolbar icons and generates its capture sounds. The app and editor use redistributable open fonts, and the installer includes their notices. Saved annotations that referenced a Windows font use a bundled font when reopened. Native operating-system controls use the platform's default style. [Asset sources and licenses](assets/README.md)
 

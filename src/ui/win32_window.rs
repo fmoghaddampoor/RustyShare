@@ -37,6 +37,18 @@ extern "system" {
     ) -> *mut std::ffi::c_void;
     fn SetEvent(hEvent: *mut std::ffi::c_void) -> i32;
     fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(
+        nCount: u32,
+        lpHandles: *const *mut std::ffi::c_void,
+        bWaitAll: i32,
+        dwMilliseconds: u32,
+    ) -> u32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pvReserved: *const std::ffi::c_void, dwCoInit: u32) -> i32;
+    fn CoUninitialize();
 }
 
 #[link(name = "shell32")]
@@ -51,11 +63,14 @@ extern "system" {
     fn ILFree(pidl: *const std::ffi::c_void);
 }
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FindWindowW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// Enables Per-Monitor V2 DPI awareness so virtual coordinates match physical desktop pixels.
@@ -100,6 +115,7 @@ unsafe fn monitor_work_area(hwnd: HWND) -> RECT {
 pub fn set_overlay_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
+        set_noactivate_style(hwnd, false);
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetWindowPos(
             hwnd,
@@ -118,6 +134,7 @@ pub fn set_overlay_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, he
 pub fn set_hud_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
+        set_noactivate_style(hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
@@ -162,8 +179,14 @@ pub fn set_exclude_from_capture(raw_hwnd: isize, exclude: bool) {
 
 unsafe fn ensure_taskbar_style(hwnd: HWND) {
     let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    let updated = (current | WS_EX_APPWINDOW.0 as i32) & !(WS_EX_TOOLWINDOW.0 as i32);
+    let updated = (current | WS_EX_APPWINDOW.0 as i32)
+        & !(WS_EX_TOOLWINDOW.0 as i32)
+        & !(WS_EX_NOACTIVATE.0 as i32);
     if updated != current {
+        // Cycle through SW_HIDE so Explorer immediately recreates the taskbar button on the next show.
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
         SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
     }
 }
@@ -184,22 +207,11 @@ pub fn set_toolwindow_style(raw_hwnd: isize, toolwindow: bool) {
     }
 }
 
-/// Temporarily shows a 1x1 tool-window off-screen (`-32000, -32000`) so `winit`/`eframe` runs `App::update`.
+/// Ensures the parked tray window is shown off-screen (`16x16` at `-32000,-32000`) and invalidates it so `App::update` runs.
 pub fn wake_hidden_window_offscreen(raw_hwnd: isize) {
-    set_toolwindow_style(raw_hwnd, true);
+    park_hidden_window_offscreen(raw_hwnd);
     unsafe {
-        let hwnd = to_hwnd(raw_hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            -32000,
-            -32000,
-            1,
-            1,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = InvalidateRect(hwnd, None, false);
+        let _ = InvalidateRect(to_hwnd(raw_hwnd), None, false);
     }
 }
 
@@ -208,6 +220,7 @@ pub fn show_notification_window_bottom_right(raw_hwnd: isize, logical_w: f32, lo
     set_toolwindow_style(raw_hwnd, true);
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
+        set_noactivate_style(hwnd, false);
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -482,6 +495,77 @@ pub fn is_window_visible(raw_hwnd: isize) -> bool {
     unsafe { IsWindowVisible(to_hwnd(raw_hwnd)).as_bool() }
 }
 
+/// Returns `true` if `raw_hwnd` currently holds foreground activation.
+pub fn is_window_foreground(raw_hwnd: isize) -> bool {
+    unsafe { GetForegroundWindow() == to_hwnd(raw_hwnd) }
+}
+
+/// Parks the tray-hidden window off-screen as a visible `16x16` `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so `eframe` still receives `WM_PAINT`.
+pub fn park_hidden_window_offscreen(raw_hwnd: isize) {
+    const PARK_X: i32 = -32000;
+    const PARK_Y: i32 = -32000;
+    const PARK_SIZE: i32 = 16;
+
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let target_rect = RECT {
+            left: PARK_X,
+            top: PARK_Y,
+            right: PARK_X + PARK_SIZE,
+            bottom: PARK_Y + PARK_SIZE,
+        };
+        let current_ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let desired_ex = (current_ex | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32)
+            & !(WS_EX_APPWINDOW.0 as i32);
+        let mut current_rect = RECT::default();
+        let at_target_rect = GetWindowRect(hwnd, &mut current_rect).is_ok()
+            && current_rect.left == target_rect.left
+            && current_rect.top == target_rect.top
+            && current_rect.right == target_rect.right
+            && current_rect.bottom == target_rect.bottom;
+        let is_already_parked = IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetForegroundWindow() != hwnd
+            && current_ex == desired_ex
+            && at_target_rect;
+        if is_already_parked {
+            return;
+        }
+
+        if GetForegroundWindow() == hwnd {
+            release_foreground_focus(hwnd);
+        }
+        // Hide briefly before mutating extended style so Explorer removes any taskbar button cleanly.
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                placement.showCmd = SW_HIDE.0 as u32;
+                placement.rcNormalPosition = target_rect;
+                let _ = SetWindowPlacement(hwnd, &placement);
+            }
+        }
+        if desired_ex != current_ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, desired_ex);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            PARK_X,
+            PARK_Y,
+            PARK_SIZE,
+            PARK_SIZE,
+            SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
 /// Shows and raises the window without altering size or frame state.
 pub fn bring_to_foreground(raw_hwnd: isize) {
     unsafe {
@@ -510,31 +594,40 @@ pub fn open_path_in_explorer(path: &Path) {
 pub fn reveal_file_in_explorer(path: &Path) {
     let raw_str = path.to_string_lossy().replace('/', "\\");
     let win_path = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).to_string();
-    let normalized = Path::new(&win_path);
 
-    if normalized.exists() {
-        let mut wide: Vec<u16> = win_path.encode_utf16().collect();
-        wide.push(0);
-        let selected_via_shell = unsafe {
-            let pidl = ILCreateFromPathW(wide.as_ptr());
-            if !pidl.is_null() {
-                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
-                ILFree(pidl);
-                hr >= 0
-            } else {
-                false
+    // Run Shell/COM folder selection off the UI thread so the toast/dashboard never freezes.
+    std::thread::spawn(move || {
+        let normalized = Path::new(&win_path);
+        if normalized.exists() {
+            let mut wide: Vec<u16> = win_path.encode_utf16().collect();
+            wide.push(0);
+            let selected_via_shell = unsafe {
+                const COINIT_APARTMENTTHREADED: u32 = 0x2;
+                let com_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                let ok = if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    hr >= 0
+                } else {
+                    false
+                };
+                if com_hr >= 0 {
+                    CoUninitialize();
+                }
+                ok
+            };
+            if selected_via_shell {
+                return;
             }
-        };
-        if selected_via_shell {
-            return;
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{win_path}\""))
+                .spawn();
+        } else if let Some(parent) = normalized.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            open_path_in_explorer(parent);
         }
-        let _ = std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{win_path}\""))
-            .spawn();
-    } else if let Some(parent) = normalized.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        open_path_in_explorer(parent);
-    }
+    });
 }
 
 /// Opens a media file with its default Windows application.
@@ -647,6 +740,73 @@ impl ShowWindowEvent {
     pub fn poll_signaled(&self) -> bool {
         unsafe { WaitForSingleObject(self.0 .0, 0) == 0 }
     }
+
+    /// Spawns a blocking kernel-waiter thread that invokes `on_signaled` whenever the event fires.
+    pub fn spawn_waiter(self, on_signaled: impl Fn() + Send + 'static) -> Option<ShowWindowWaiter> {
+        const INFINITE_WAIT: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        let stop_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_raw.is_null() {
+            return None;
+        }
+        let show_raw_usize = self.0 .0 as usize;
+        let stop_raw_usize = stop_raw as usize;
+        let builder = std::thread::Builder::new().name("rustyshare-show-waiter".to_string());
+        match builder.spawn(move || {
+            let handles = [
+                show_raw_usize as *mut std::ffi::c_void,
+                stop_raw_usize as *mut std::ffi::c_void,
+            ];
+            loop {
+                let wait_res =
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE_WAIT) };
+                if wait_res == WAIT_OBJECT_0 {
+                    on_signaled();
+                } else {
+                    break;
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(HANDLE(show_raw_usize as *mut std::ffi::c_void));
+            }
+        }) {
+            Ok(join_handle) => {
+                // Ownership of `self.0` was transferred to the spawned thread above.
+                std::mem::forget(self);
+                Some(ShowWindowWaiter {
+                    stop_event: HANDLE(stop_raw),
+                    join_handle: Some(join_handle),
+                })
+            }
+            Err(_) => {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(stop_raw));
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Background waiter thread that invokes a wake callback immediately when `ShowWindowEvent` is signaled.
+pub struct ShowWindowWaiter {
+    stop_event: HANDLE,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ShowWindowWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetEvent(self.stop_event.0);
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            let _ = CloseHandle(self.stop_event);
+        }
+    }
 }
 
 /// Signals an existing `ShowWindowEvent` by name; returns `true` if opened and signaled.
@@ -681,7 +841,9 @@ pub fn focus_existing_rustyshare_window() {
             });
         if let Some(hwnd) = hwnd {
             if signaled {
-                wake_hidden_window_offscreen(hwnd.0 as isize);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    wake_hidden_window_offscreen(hwnd.0 as isize);
+                }
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -868,5 +1030,37 @@ pub fn toggle_window_borderless(raw_hwnd: isize, borderless: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
+    }
+}
+
+/// Passes foreground activation to the next visible non-tool window or desktop shell before parking.
+unsafe fn release_foreground_focus(hwnd: HWND) {
+    let mut candidate = GetWindow(hwnd, GW_HWNDNEXT).ok();
+    while let Some(next_hwnd) = candidate {
+        let visible = IsWindowVisible(next_hwnd).as_bool();
+        let minimized = IsIconic(next_hwnd).as_bool();
+        let ex_style = GetWindowLongW(next_hwnd, GWL_EXSTYLE) as u32;
+        let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        if visible && !minimized && !is_tool && SetForegroundWindow(next_hwnd).as_bool() {
+            return;
+        }
+        candidate = GetWindow(next_hwnd, GW_HWNDNEXT).ok();
+    }
+    let shell = GetShellWindow();
+    if !shell.0.is_null() {
+        let _ = SetForegroundWindow(shell);
+    }
+}
+
+/// Sets or clears `WS_EX_NOACTIVATE` so interactive overlay, HUD, and toast windows can receive clicks.
+unsafe fn set_noactivate_style(hwnd: HWND, noactivate: bool) {
+    let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let updated = if noactivate {
+        current | WS_EX_NOACTIVATE.0 as i32
+    } else {
+        current & !(WS_EX_NOACTIVATE.0 as i32)
+    };
+    if updated != current {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
     }
 }

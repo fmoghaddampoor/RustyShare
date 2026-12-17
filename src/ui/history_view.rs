@@ -1,5 +1,6 @@
 use crate::config::ThemeMode;
-use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
+use crate::history::{HistoryEntry, HistoryStats, HistoryStore, MediaFilter, MediaKind};
+use crate::playback::audio_player::audio_waveform_summary;
 use crate::tools::ReverseSearchEngine;
 use crate::ui::icons::{icon_square_button, icon_text_chevron_button, SidebarIcon};
 use crate::ui::theme::{styled_checkbox, with_usage_tip, AppPalette};
@@ -11,13 +12,23 @@ use egui::{
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Maximum number of thumbnails decoded concurrently on background threads.
 const MAX_THUMBNAIL_WORKERS: usize = 4;
 
-/// Decoded thumbnail result sent from a background worker: `(entry id, decoded image)`.
-type ThumbnailMessage = (String, Option<ColorImage>);
+/// Maximum number of decoded thumbnail textures/waveforms retained in LRU memory.
+const MAX_CACHED_THUMBNAILS: usize = 96;
+
+#[derive(Clone)]
+enum Thumbnail<T> {
+    Image(T),
+    Waveform(Arc<[f32]>),
+}
+
+type ThumbnailMessage = (String, Option<Thumbnail<ColorImage>>);
 
 /// Events raised by user interactions on the ShareX-style History thumbnail grid.
 #[derive(Debug, Clone)]
@@ -28,6 +39,7 @@ pub enum HistoryGridEvent {
     DecodeQr(String),
     OcrItem(String),
     CopyImage(String),
+    CopyFile(String),
     CopyPath(String),
     RevealInExplorer(String),
     ToggleFavorite(String),
@@ -85,10 +97,18 @@ pub struct HistoryGridState {
     pub view_mode: HistoryViewMode,
     pub selected_ids: HashSet<String>,
     editing_tags_for: Option<(String, String)>,
-    textures: HashMap<String, Option<TextureHandle>>,
+    thumbnails: HashMap<String, Option<Thumbnail<TextureHandle>>>,
     pending_thumbnails: HashSet<String>,
     thumbnail_tx: Sender<ThumbnailMessage>,
     thumbnail_rx: Receiver<ThumbnailMessage>,
+    cached_stats_rev: Option<u64>,
+    cached_stats: HistoryStats,
+    cached_filter_key:
+        Option<(u64, MediaFilter, String, bool, DateRangeFilter, HistorySortOrder)>,
+    cached_filter_at: Option<Instant>,
+    filtered_indices: Vec<usize>,
+    thumb_access_tick: u64,
+    thumb_last_used: HashMap<String, u64>,
 }
 
 impl Default for HistoryGridState {
@@ -110,16 +130,24 @@ impl HistoryGridState {
             view_mode: HistoryViewMode::Grid,
             selected_ids: HashSet::new(),
             editing_tags_for: None,
-            textures: HashMap::new(),
+            thumbnails: HashMap::new(),
             pending_thumbnails: HashSet::new(),
             thumbnail_tx,
             thumbnail_rx,
+            cached_stats_rev: None,
+            cached_stats: HistoryStats::default(),
+            cached_filter_key: None,
+            cached_filter_at: None,
+            filtered_indices: Vec::new(),
+            thumb_access_tick: 0,
+            thumb_last_used: HashMap::new(),
         }
     }
 
     /// Invalidates cached thumbnail for `id` (e.g. after editing an image).
     pub fn invalidate_texture(&mut self, id: &str) {
-        self.textures.remove(id);
+        self.thumbnails.remove(id);
+        self.thumb_last_used.remove(id);
     }
 
     /// Renders the filter bar and responsive visual thumbnail grid.
@@ -316,7 +344,12 @@ impl HistoryGridState {
         );
 
         ui.add_space(4.0);
-        let stats = history.compute_stats();
+        let rev = history.revision();
+        if self.cached_stats_rev != Some(rev) {
+            self.cached_stats = history.compute_stats();
+            self.cached_stats_rev = Some(rev);
+        }
+        let stats = &self.cached_stats;
         let total_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -483,28 +516,26 @@ impl HistoryGridState {
         }
         ui.add_space(8.0);
 
-        let now = Utc::now();
-        let mut filtered: Vec<HistoryEntry> = history
-            .filter(self.active_filter, &self.search_query)
-            .into_iter()
-            .filter(|e| !self.favorites_only || e.favorite)
-            .filter(|e| match self.date_filter {
-                DateRangeFilter::AllTime => true,
-                DateRangeFilter::Today => now.signed_duration_since(e.created_at) <= ChronoDuration::hours(24),
-                DateRangeFilter::Last7Days => now.signed_duration_since(e.created_at) <= ChronoDuration::days(7),
-                DateRangeFilter::Last30Days => now.signed_duration_since(e.created_at) <= ChronoDuration::days(30),
-            })
-            .cloned()
-            .collect();
-        match self.sort_order {
-            HistorySortOrder::Newest => {}
-            HistorySortOrder::Oldest => filtered.reverse(),
-            HistorySortOrder::Largest => {
-                filtered.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-            }
+        let rev = history.revision();
+        let filter_key = (
+            rev,
+            self.active_filter,
+            self.search_query.clone(),
+            self.favorites_only,
+            self.date_filter,
+            self.sort_order,
+        );
+        let date_stale = self.date_filter != DateRangeFilter::AllTime
+            && self
+                .cached_filter_at
+                .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(30));
+        if self.cached_filter_key.as_ref() != Some(&filter_key) || date_stale {
+            self.rebuild_filtered_indices(history);
+            self.cached_filter_key = Some(filter_key);
+            self.cached_filter_at = Some(Instant::now());
         }
 
-        if filtered.is_empty() {
+        if self.filtered_indices.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -524,145 +555,168 @@ impl HistoryGridState {
             return event;
         }
 
+        let entries = history.entries();
+        let total_items = self.filtered_indices.len();
+
         if self.view_mode == HistoryViewMode::List {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for entry in &filtered {
-                        let mut selected = self.selected_ids.contains(&entry.id);
-                        egui::Frame::new()
-                            .fill(palette.card_bg)
-                            .stroke(Stroke::new(1.0_f32, palette.card_border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(12, 7))
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), 26.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        ui.spacing_mut().interact_size.y = 24.0;
-                                        let chk_resp =
-                                            styled_checkbox(ui, palette, &mut selected, "");
-                                        if with_usage_tip(
-                                            chk_resp,
-                                            "Select item for batch actions",
-                                            "Check two or more items to Combine Images or Delete Selected.",
-                                        )
-                                        .changed()
-                                        {
-                                            if selected {
-                                                self.selected_ids.insert(entry.id.clone());
-                                            } else {
-                                                self.selected_ids.remove(&entry.id);
-                                            }
-                                        }
-                                        let (star_icon, star_tint) = if entry.favorite {
-                                            (SidebarIcon::StarFilled, Some(palette.warning))
-                                        } else {
-                                            (SidebarIcon::StarOutline, Some(palette.text_secondary))
-                                        };
-                                        if with_usage_tip(
-                                            icon_square_button(
-                                                ui,
-                                                palette,
-                                                star_icon,
-                                                Vec2::new(24.0, 22.0),
-                                                egui::Sense::click(),
-                                                false,
-                                                star_tint,
-                                            ),
-                                            "Toggle Favorite star",
-                                            "Click to pin/unpin this item in the Favorites filter.",
-                                        )
-                                        .clicked()
-                                        {
-                                            event = Some(HistoryGridEvent::ToggleFavorite(
-                                                entry.id.clone(),
-                                            ));
-                                        }
-                                        ui.label(
-                                            RichText::new(&entry.file_name)
-                                                .strong()
-                                                .color(palette.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}×{} · {}",
-                                                entry.media_kind.label(),
-                                                entry.width,
-                                                entry.height,
-                                                entry.formatted_size()
-                                            ))
-                                            .size(12.0)
-                                            .color(palette.text_secondary),
-                                        );
-                                        if !entry.tags.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!("[{}]", entry.tags.join(", ")))
-                                                    .size(11.5)
-                                                    .color(palette.accent),
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("history_list_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 40.0, total_items, |ui, row_range| {
+                        for row_idx in row_range {
+                            let entry = &entries[self.filtered_indices[row_idx]];
+                            ui.push_id(&entry.id, |ui| {
+                                let mut selected = self.selected_ids.contains(&entry.id);
+                                egui::Frame::new()
+                                    .fill(palette.card_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.card_border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 26.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.spacing_mut().interact_size.y = 24.0;
+                                                let chk_resp =
+                                                    styled_checkbox(ui, palette, &mut selected, "");
                                                 if with_usage_tip(
-                                                    ui.add(
-                                                        egui::Button::new("View")
-                                                            .min_size(Vec2::new(54.0, 24.0)),
-                                                    ),
-                                                    "Open in Media Viewer",
-                                                    "Click to inspect image or replay GIF/video/audio.",
+                                                    chk_resp,
+                                                    "Select item for batch actions",
+                                                    "Check two or more items to Combine Images or Delete Selected.",
                                                 )
-                                                .clicked()
+                                                .changed()
                                                 {
-                                                    event = Some(HistoryGridEvent::OpenViewer(
-                                                        entry.id.clone(),
-                                                    ));
+                                                    if selected {
+                                                        self.selected_ids.insert(entry.id.clone());
+                                                    } else {
+                                                        self.selected_ids.remove(&entry.id);
+                                                    }
                                                 }
-                                                if entry.media_kind == MediaKind::Image
-                                                    && with_usage_tip(
-                                                        ui.add(
-                                                            egui::Button::new("Edit")
-                                                                .min_size(Vec2::new(54.0, 24.0)),
-                                                        ),
-                                                        "Open in Image Editor",
-                                                        "Click to annotate, crop, blur, or add effects to this screenshot.",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    event = Some(HistoryGridEvent::OpenEditor(
-                                                        entry.id.clone(),
-                                                    ));
-                                                }
-                                                let drag_resp = with_usage_tip(
+                                                let (star_icon, star_tint) = if entry.favorite {
+                                                    (SidebarIcon::StarFilled, Some(palette.warning))
+                                                } else {
+                                                    (SidebarIcon::StarOutline, Some(palette.text_secondary))
+                                                };
+                                                if with_usage_tip(
                                                     icon_square_button(
                                                         ui,
                                                         palette,
-                                                        SidebarIcon::DragOut,
-                                                        Vec2::new(26.0, 24.0),
-                                                        egui::Sense::drag(),
+                                                        star_icon,
+                                                        Vec2::new(24.0, 22.0),
+                                                        egui::Sense::click(),
                                                         false,
-                                                        None,
+                                                        star_tint,
                                                     ),
-                                                    "Drag capture to another app",
-                                                    "Click and drag onto Explorer, Teams, Slack, or a browser to drop this file.",
-                                                );
-                                                if drag_resp.drag_started() {
-                                                    event = Some(HistoryGridEvent::DragOutFile(
-                                                        entry.file_path.clone(),
+                                                    "Toggle Favorite star",
+                                                    "Click to pin/unpin this item in the Favorites filter.",
+                                                )
+                                                .clicked()
+                                                {
+                                                    event = Some(HistoryGridEvent::ToggleFavorite(
+                                                        entry.id.clone(),
                                                     ));
                                                 }
+                                                ui.label(
+                                                    RichText::new(&entry.file_name)
+                                                        .strong()
+                                                        .color(palette.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} · {}×{} · {}",
+                                                        entry.media_kind.label(),
+                                                        entry.width,
+                                                        entry.height,
+                                                        entry.formatted_size()
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(palette.text_secondary),
+                                                );
+                                                if !entry.tags.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(format!("[{}]", entry.tags.join(", ")))
+                                                            .size(11.5)
+                                                            .color(palette.accent),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        if with_usage_tip(
+                                                            ui.add(
+                                                                egui::Button::new("View")
+                                                                    .min_size(Vec2::new(54.0, 24.0)),
+                                                            ),
+                                                            "Open in Media Viewer",
+                                                            "Click to inspect image or replay GIF/video/audio.",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            event = Some(HistoryGridEvent::OpenViewer(
+                                                                entry.id.clone(),
+                                                            ));
+                                                        }
+                                                        if entry.media_kind == MediaKind::Image
+                                                            && with_usage_tip(
+                                                                ui.add(
+                                                                    egui::Button::new("Edit")
+                                                                        .min_size(Vec2::new(54.0, 24.0)),
+                                                                ),
+                                                                "Open in Image Editor",
+                                                                "Click to annotate, crop, blur, or add effects to this screenshot.",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            event = Some(HistoryGridEvent::OpenEditor(
+                                                                entry.id.clone(),
+                                                            ));
+                                                        }
+                                                        if with_usage_tip(
+                                                            ui.add(
+                                                                egui::Button::new("Copy File")
+                                                                    .min_size(Vec2::new(68.0, 24.0)),
+                                                            ),
+                                                            "Copy file to clipboard",
+                                                            "Click to copy the saved file for pasting into Explorer, Teams, or Slack.",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            event = Some(HistoryGridEvent::CopyFile(
+                                                                entry.id.clone(),
+                                                            ));
+                                                        }
+                                                        let drag_resp = with_usage_tip(
+                                                            icon_square_button(
+                                                                ui,
+                                                                palette,
+                                                                SidebarIcon::DragOut,
+                                                                Vec2::new(26.0, 24.0),
+                                                                egui::Sense::drag(),
+                                                                false,
+                                                                None,
+                                                            ),
+                                                            "Drag capture to another app",
+                                                            "Click and drag onto Explorer, Teams, Slack, or a browser to drop this file.",
+                                                        );
+                                                        if drag_resp.drag_started() {
+                                                            event = Some(HistoryGridEvent::DragOutFile(
+                                                                entry.file_path.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
                                             },
                                         );
-                                    },
-                                );
+                                    });
                             });
-                        ui.add_space(4.0);
-                    }
-                });
+                        }
+                    });
+            });
             return event;
         }
 
@@ -674,40 +728,50 @@ impl HistoryGridState {
             .floor()
             .min(340.0);
         let thumb_h = (card_w * 0.62).clamp(150.0, 210.0);
+        let card_h = 36.0 + thumb_h;
 
         let show_type_badge = self.active_filter == MediaFilter::All;
         let mut toggle_sel_id: Option<String> = None;
         let mut open_tag_editor: Option<(String, String)> = None;
+        let total_rows = total_items.div_ceil(cols);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in filtered.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
-                        for entry in row {
-                            let (tex, is_loading) = self.ensure_thumbnail_texture(ctx, entry);
-                            let is_sel = self.selected_ids.contains(&entry.id);
-                            if let Some(ev) = render_card(
-                                ui,
-                                palette,
-                                entry,
-                                tex.as_ref(),
-                                is_loading,
-                                card_w,
-                                thumb_h,
-                                show_type_badge,
-                                is_sel,
-                                &mut toggle_sel_id,
-                                &mut open_tag_editor,
-                            ) {
-                                event = Some(ev);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = spacing;
+            egui::ScrollArea::vertical()
+                .id_salt("history_grid_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                    for row_idx in row_range {
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(total_items);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
+                            for idx in start..end {
+                                let entry = &entries[self.filtered_indices[idx]];
+                                let (preview, is_loading) = self.ensure_thumbnail(ctx, entry);
+                                let is_sel = self.selected_ids.contains(&entry.id);
+                                ui.push_id(&entry.id, |ui| {
+                                    if let Some(ev) = render_card(
+                                        ui,
+                                        palette,
+                                        entry,
+                                        preview.as_ref(),
+                                        is_loading,
+                                        card_w,
+                                        thumb_h,
+                                        show_type_badge,
+                                        is_sel,
+                                        &mut toggle_sel_id,
+                                        &mut open_tag_editor,
+                                    ) {
+                                        event = Some(ev);
+                                    }
+                                });
                             }
-                        }
-                    });
-                    ui.add_space(spacing);
-                }
-            });
+                        });
+                    }
+                });
+        });
 
         if let Some(id) = toggle_sel_id {
             if !self.selected_ids.remove(&id) {
@@ -718,67 +782,154 @@ impl HistoryGridState {
             self.editing_tags_for = Some(pair);
         }
 
-        if !self.pending_thumbnails.is_empty() {
-            ctx.request_repaint();
-        }
-
         event
     }
 
-    /// Returns `(texture, is_loading)`; decoding runs on background threads so the UI never stutters.
-    fn ensure_thumbnail_texture(
+    fn rebuild_filtered_indices(&mut self, history: &HistoryStore) {
+        let entries = history.entries();
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let now = Utc::now();
+        let mut indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                if !self.active_filter.matches(entry.media_kind) {
+                    return false;
+                }
+                if self.favorites_only && !entry.favorite {
+                    return false;
+                }
+                let within_date = match self.date_filter {
+                    DateRangeFilter::AllTime => true,
+                    DateRangeFilter::Today => {
+                        now.signed_duration_since(entry.created_at) <= ChronoDuration::hours(24)
+                    }
+                    DateRangeFilter::Last7Days => {
+                        now.signed_duration_since(entry.created_at) <= ChronoDuration::days(7)
+                    }
+                    DateRangeFilter::Last30Days => {
+                        now.signed_duration_since(entry.created_at) <= ChronoDuration::days(30)
+                    }
+                };
+                if !within_date {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                entry.file_name.to_ascii_lowercase().contains(&query)
+                    || entry
+                        .file_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&query)
+                    || entry
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&query))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        match self.sort_order {
+            HistorySortOrder::Newest => {}
+            HistorySortOrder::Oldest => indices.reverse(),
+            HistorySortOrder::Largest => {
+                indices.sort_by(|&a, &b| entries[b].size_bytes.cmp(&entries[a].size_bytes));
+            }
+        }
+        self.filtered_indices = indices;
+    }
+
+    /// Returns the cached preview or queues background decoding.
+    fn ensure_thumbnail(
         &mut self,
         ctx: &egui::Context,
         entry: &HistoryEntry,
-    ) -> (Option<TextureHandle>, bool) {
-        if let Some(cached) = self.textures.get(&entry.id) {
+    ) -> (Option<Thumbnail<TextureHandle>>, bool) {
+        if let Some(cached) = self.thumbnails.get(&entry.id) {
+            self.thumb_access_tick = self.thumb_access_tick.wrapping_add(1);
+            self.thumb_last_used
+                .insert(entry.id.clone(), self.thumb_access_tick);
             return (cached.clone(), false);
         }
         if self.pending_thumbnails.contains(&entry.id) {
             return (None, true);
         }
-        let thumb_source = entry
-            .thumbnail_path
-            .as_ref()
-            .filter(|p| p.exists())
-            .or_else(|| {
-                if !matches!(entry.media_kind, MediaKind::Video | MediaKind::Audio)
-                    && entry.file_path.exists()
-                {
-                    Some(&entry.file_path)
-                } else {
-                    None
-                }
-            })
-            .cloned();
-
-        let Some(source_path) = thumb_source else {
-            self.textures.insert(entry.id.clone(), None);
+        let media_kind = entry.media_kind;
+        if media_kind == MediaKind::Video && entry.thumbnail_path.is_none() {
+            self.thumbnails.insert(entry.id.clone(), None);
+            self.thumb_access_tick = self.thumb_access_tick.wrapping_add(1);
+            self.thumb_last_used
+                .insert(entry.id.clone(), self.thumb_access_tick);
+            self.evict_stale_thumbnails();
             return (None, false);
-        };
+        }
         if self.pending_thumbnails.len() >= MAX_THUMBNAIL_WORKERS {
             return (None, true);
         }
 
         self.pending_thumbnails.insert(entry.id.clone());
         let entry_id = entry.id.clone();
+        let thumbnail_path = entry.thumbnail_path.clone();
+        let file_path = entry.file_path.clone();
         let sender = self.thumbnail_tx.clone();
         let repaint_ctx = ctx.clone();
         thread::spawn(move || {
-            let decoded = decode_thumbnail_image(&source_path);
+            let decoded = if media_kind == MediaKind::Audio {
+                file_path
+                    .exists()
+                    .then_some(file_path)
+                    .and_then(|source_path| {
+                        audio_waveform_summary(&source_path)
+                            .ok()
+                            .filter(|peaks| !peaks.is_empty())
+                            .map(|peaks| Thumbnail::Waveform(peaks.into()))
+                    })
+            } else {
+                let thumb_source = thumbnail_path.filter(|path| path.exists()).or_else(|| {
+                    (media_kind != MediaKind::Video && file_path.exists()).then_some(file_path)
+                });
+                thumb_source
+                    .and_then(|source_path| decode_thumbnail_image(&source_path))
+                    .map(Thumbnail::Image)
+            };
             let _ = sender.send((entry_id, decoded));
             repaint_ctx.request_repaint();
         });
         (None, true)
     }
 
-    /// Uploads finished background thumbnails to GPU textures.
+    /// Uploads finished images and caches waveform data for themed drawing.
     fn poll_thumbnails(&mut self, ctx: &egui::Context) {
         while let Ok((id, decoded)) = self.thumbnail_rx.try_recv() {
             self.pending_thumbnails.remove(&id);
-            let texture = decoded
-                .map(|color_img| ctx.load_texture(format!("thumb_{id}"), color_img, TextureOptions::LINEAR));
-            self.textures.insert(id, texture);
+            let thumbnail = decoded.map(|decoded| match decoded {
+                Thumbnail::Image(image) => Thumbnail::Image(ctx.load_texture(
+                    format!("thumb_{id}"),
+                    image,
+                    TextureOptions::LINEAR,
+                )),
+                Thumbnail::Waveform(peaks) => Thumbnail::Waveform(peaks),
+            });
+            self.thumbnails.insert(id.clone(), thumbnail);
+            self.thumb_access_tick = self.thumb_access_tick.wrapping_add(1);
+            self.thumb_last_used.insert(id, self.thumb_access_tick);
+        }
+        self.evict_stale_thumbnails();
+    }
+
+    fn evict_stale_thumbnails(&mut self) {
+        while self.thumbnails.len() > MAX_CACHED_THUMBNAILS {
+            let Some(oldest_id) = self
+                .thumb_last_used
+                .iter()
+                .min_by_key(|(_, tick)| *tick)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.thumbnails.remove(&oldest_id);
+            self.thumb_last_used.remove(&oldest_id);
         }
     }
 }
@@ -823,7 +974,7 @@ fn render_card(
     ui: &mut Ui,
     palette: &AppPalette,
     entry: &HistoryEntry,
-    texture: Option<&TextureHandle>,
+    preview: Option<&Thumbnail<TextureHandle>>,
     is_loading: bool,
     card_w: f32,
     thumb_h: f32,
@@ -948,7 +1099,7 @@ fn render_card(
                 let painter = ui.painter_at(thumb_rect);
                 painter.rect_filled(thumb_rect, CornerRadius::ZERO, backdrop);
 
-                if let Some(tex) = texture {
+                if let Some(Thumbnail::Image(tex)) = preview {
                     let tex_size = tex.size_vec2();
                     let scale = (thumb_rect.width() / tex_size.x.max(1.0))
                         .min(thumb_rect.height() / tex_size.y.max(1.0));
@@ -960,6 +1111,14 @@ fn render_card(
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                } else if let Some(Thumbnail::Waveform(peaks)) = preview {
+                    let area = thumb_rect.shrink2(Vec2::new(16.0, 34.0));
+                    let step = area.width() / peaks.len() as f32;
+                    for (index, peak) in peaks.iter().enumerate() {
+                        let center = egui::pos2(area.left() + (index as f32 + 0.5) * step, area.center().y);
+                        let size = Vec2::new(step * 0.65, (area.height() * peak).max(2.0));
+                        painter.rect_filled(egui::Rect::from_center_size(center, size), CornerRadius::same(2), palette.accent);
+                    }
                 } else if !is_loading {
                     painter.text(
                         thumb_rect.center(),
@@ -1017,7 +1176,7 @@ fn render_card(
                 }
             }
 
-            if texture.is_none() && is_loading {
+            if preview.is_none() && is_loading {
                 let center = thumb_rect.center();
                 let spinner_rect = egui::Rect::from_center_size(
                     egui::pos2(center.x, center.y - 10.0),
@@ -1246,6 +1405,16 @@ fn render_card(
                     .clicked()
                 {
                     event = Some(HistoryGridEvent::CopyImage(entry.id.clone()));
+                    ui.close_menu();
+                }
+                if with_usage_tip(
+                    ui.button("Copy File"),
+                    "Copy file to clipboard",
+                    "Click to copy the saved file for pasting into Explorer, Teams, or Slack.",
+                )
+                .clicked()
+                {
+                    event = Some(HistoryGridEvent::CopyFile(entry.id.clone()));
                     ui.close_menu();
                 }
                 if with_usage_tip(

@@ -33,7 +33,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
 };
 
 const HNS_PER_SEC: i64 = 10_000_000;
@@ -208,13 +209,19 @@ impl Mp4SinkWriter {
             let _ = std::fs::create_dir_all(parent);
         }
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2)
+        MFCreateAttributes(&mut attrs, 3)
             .map_err(|err| format!("MFCreateAttributes failed: {err}"))?;
         let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
         let _ = attrs.SetUINT32(
             &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
             if enable_hw { 1 } else { 0 },
         );
+        if enable_hw {
+            // Capture is already paced. Sink-writer throttling can block WriteSample
+            // indefinitely while the hardware encoder is waiting for its next input.
+            attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
+                .map_err(|err| format!("Disabling sink writer throttling failed: {err}"))?;
+        }
         if container == VideoContainer::Mp4 {
             let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
         }
@@ -591,16 +598,20 @@ fn record_video_loop(
         && video_settings.ffmpeg_separate_audio_tracks)
         .then(|| (vec![0i16; CHUNK_SAMPLES_20MS], vec![0i16; CHUNK_SAMPLES_20MS]));
 
+    // WASAPI delivers packets asynchronously. Leave time for a complete PCM chunk
+    // to arrive before reading it, even when the video side runs ahead.
+    let audio_capture_delay = Duration::from_millis(180);
+    audio_mixer.discard_buffered_audio();
     let mut active_elapsed = Duration::ZERO;
     let mut last_tick = Instant::now();
+    let mut was_paused = false;
     let mut next_video_at = Duration::ZERO;
-    let mut next_audio_at = Duration::ZERO;
     let mut video_frames_written: u64 = 0;
     let mut audio_chunks_written: u64 = 0;
     let mut last_bgra: Vec<u8> = Vec::new();
     let mut first_frame_bgra: Option<Vec<u8>> = None;
 
-    while !state.stop_flag.load(Ordering::Relaxed) {
+    loop {
         while let Ok(cmd) = state.audio_cmd_rx.try_recv() {
             audio_mixer.apply_command(cmd);
             state
@@ -634,35 +645,54 @@ fn record_video_loop(
             *mw = audio_mixer.mic_waveform();
         }
 
-        if state.paused_flag.load(Ordering::Relaxed) {
-            audio_mixer.read_mixed_chunk(&mut audio_buf);
-            thread::sleep(Duration::from_millis(15));
-            continue;
+        let paused = state.paused_flag.load(Ordering::Relaxed);
+        let stopping = state.stop_flag.load(Ordering::Relaxed);
+        if !was_paused {
+            active_elapsed += delta;
+        } else if !paused {
+            audio_mixer.discard_buffered_audio();
         }
+        let limit_reached = max_duration_secs.filter(|limit| active_elapsed.as_secs_f64() >= *limit);
+        if let Some(limit) = limit_reached {
+            active_elapsed = Duration::from_secs_f64(limit.max(0.0));
+        }
+        let at_limit = limit_reached.is_some();
 
-        active_elapsed += delta;
         let elapsed_ms = active_elapsed.as_millis() as u64;
         state.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
 
-        if let Some(limit) = max_duration_secs {
-            if active_elapsed.as_secs_f64() >= limit {
-                break;
+        let audio_elapsed = if stopping || at_limit || (paused && !was_paused) {
+            if !was_paused {
+                // Let the device deliver the final packets while keeping the output
+                // timestamps anchored to the stop or pause time.
+                thread::sleep(audio_capture_delay);
             }
-        }
-
-        let mut chunks_this_tick = 0u32;
-        while next_audio_at <= active_elapsed && chunks_this_tick < 4 {
+            let finish = stopping || at_limit;
+            active_elapsed + if finish {
+                audio_chunk_interval - Duration::from_nanos(1)
+            } else {
+                Duration::ZERO
+            }
+        } else if paused {
+            active_elapsed
+        } else {
+            active_elapsed.saturating_sub(audio_capture_delay)
+        };
+        let chunks_due = (audio_elapsed.as_millis() / audio_chunk_interval.as_millis()) as u64;
+        while audio_chunks_written < chunks_due {
             audio_mixer.read_recording_chunk(&mut audio_buf, source_audio.as_mut().map(|(d, m)| (d.as_mut_slice(), m.as_mut_slice())));
-            let ts_hns = (next_audio_at.as_nanos() / 100) as i64;
+            let ts_hns = audio_chunks_written as i64 * audio_chunk_duration_hns;
             writer.write_audio_pcm(&audio_buf, source_audio.as_ref().map(|(d, m)| (d.as_slice(), m.as_slice())), ts_hns, audio_chunk_duration_hns)?;
             audio_chunks_written += 1;
-            next_audio_at += audio_chunk_interval;
-            chunks_this_tick += 1;
         }
-        if matches!(writer, VideoWriter::Native(_))
-            && next_audio_at + audio_chunk_interval * 4 < active_elapsed
-        {
-            next_audio_at = active_elapsed;
+        if stopping || at_limit {
+            break;
+        }
+        was_paused = paused;
+        if paused {
+            audio_mixer.discard_buffered_audio();
+            thread::sleep(Duration::from_millis(15));
+            continue;
         }
 
         if active_elapsed >= next_video_at {

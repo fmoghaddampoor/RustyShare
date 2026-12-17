@@ -99,14 +99,16 @@ fn main() -> eframe::Result<()> {
         height: 64,
     });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_min_inner_size([800.0, 520.0])
         .with_decorations(false)
         .with_icon(app_icon)
         .with_taskbar(true)
+        .with_active(!start_minimized)
         .with_title(concat!("RustyShare v", env!("CARGO_PKG_VERSION")))
         .with_visible(!start_minimized);
     if start_minimized {
-        viewport = viewport.with_inner_size([1140.0, 740.0]);
+        viewport = viewport
+            .with_position([-32000.0, -32000.0])
+            .with_inner_size([16.0, 16.0]);
     } else {
         let (work_x, work_y, work_w, work_h) =
             rustyshare::ui::win32_window::get_primary_monitor_work_area_logical();
@@ -118,6 +120,7 @@ fn main() -> eframe::Result<()> {
             work_h
         );
         viewport = viewport
+            .with_min_inner_size([800.0, 520.0])
             .with_position([work_x, work_y])
             .with_inner_size([work_w, work_h]);
     }
@@ -142,16 +145,31 @@ fn main() -> eframe::Result<()> {
 
 fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    let default_backends = if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::PRIMARY
+    };
+    create_new.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(default_backends);
     create_new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
         let best = adapters
             .iter()
             .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
-            .min_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 0u8,
-                wgpu::DeviceType::IntegratedGpu => 1u8,
-                wgpu::DeviceType::VirtualGpu => 2u8,
-                wgpu::DeviceType::Cpu => 3u8,
-                wgpu::DeviceType::Other => 4u8,
+            .min_by_key(|a| {
+                let info = a.get_info();
+                let device_rank = match info.device_type {
+                    wgpu::DeviceType::DiscreteGpu => 0u8,
+                    wgpu::DeviceType::IntegratedGpu => 1u8,
+                    wgpu::DeviceType::VirtualGpu => 2u8,
+                    wgpu::DeviceType::Cpu => 3u8,
+                    wgpu::DeviceType::Other => 4u8,
+                };
+                let backend_rank = match info.backend {
+                    wgpu::Backend::Dx12 => 0u8,
+                    wgpu::Backend::Vulkan => 1u8,
+                    _ => 2u8,
+                };
+                (device_rank, backend_rank)
             })
             .cloned();
         match best {

@@ -34,11 +34,15 @@ fn settings_and_theme_roundtrip_and_unique_paths() {
     assert!(!settings.capture_rustyshare_window);
     assert!(settings.show_capture_toast);
     assert!(!settings.show_main_window_after_capture);
+    assert_eq!(settings.audio_playback_volume, 1.0);
+    let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.audio_playback_volume, 1.0);
     settings.theme = ThemeMode::Light;
     settings.always_on_top = true;
     settings.capture_rustyshare_window = true;
     settings.show_capture_toast = false;
     settings.show_main_window_after_capture = true;
+    settings.audio_playback_volume = 0.35;
     settings.output_directory = temp_dir.join("captures");
     settings.filename_template = "FixedCaptureName".to_string();
     settings.save_to_path(&settings_path).unwrap();
@@ -49,6 +53,7 @@ fn settings_and_theme_roundtrip_and_unique_paths() {
     assert!(loaded.capture_rustyshare_window);
     assert!(!loaded.show_capture_toast);
     assert!(loaded.show_main_window_after_capture);
+    assert_eq!(loaded.audio_playback_volume, 0.35);
     assert_eq!(loaded.output_directory, settings.output_directory);
 
     let p1 = loaded.generate_output_path("png").unwrap();

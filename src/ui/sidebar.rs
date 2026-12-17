@@ -43,7 +43,6 @@ pub enum SidebarEvent {
     StopRecording,
     OpenImageEditor,
     OpenScreenshotsFolder,
-    OpenAbout,
     Navigate(DashboardPage),
     SaveSettings,
 }
@@ -605,18 +604,6 @@ pub fn render_sidebar(
     ) {
         event = Some(SidebarEvent::OpenScreenshotsFolder);
     }
-    if sidebar_button(
-        ui,
-        palette,
-        SidebarIcon::About,
-        "About...",
-        false,
-        "About & Session Logs",
-        "Show version info and open/reveal active session diagnostic & crash log files.",
-    ) {
-        event = Some(SidebarEvent::OpenAbout);
-    }
-
     event
 }
 

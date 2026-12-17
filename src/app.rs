@@ -171,6 +171,7 @@ pub struct RustyShareApp {
     tray: Option<TrayController>,
     hotkey_mgr: Option<HotkeyManager>,
     recorder: RecordingManager,
+    pending_recording_stop_reply: Option<Sender<IpcResponse>>,
     recording_border: Option<RecordingBorderOverlay>,
     recording_hud_ui: RecordingHudUiState,
     pending_video_countdown: Option<PendingVideoCountdown>,
@@ -178,10 +179,11 @@ pub struct RustyShareApp {
     ipc_server: Option<IpcServer>,
     ipc_tx: Sender<PendingIpcCommand>,
     ipc_rx: Receiver<PendingIpcCommand>,
-    wake_stop: Arc<AtomicBool>,
+    ui_wake_fn: Arc<dyn Fn() + Send + Sync>,
     is_hidden_in_tray: Arc<AtomicBool>,
     force_exit_requested: Arc<AtomicBool>,
-    show_window_event: Option<win32_window::ShowWindowEvent>,
+    show_window_requested: Arc<AtomicBool>,
+    show_window_waiter: Option<win32_window::ShowWindowWaiter>,
     status_message: Option<(String, Instant)>,
     capture_delay_secs: u64,
     pending_delayed_capture: Option<(Instant, CaptureOverlayPurpose)>,
@@ -195,6 +197,7 @@ pub struct RustyShareApp {
     upload_results: std::collections::VecDeque<(String, String)>,
     watch_tracker: WatchFolderTracker,
     next_watch_poll_at: Instant,
+    next_history_check_at: Instant,
     exiting: bool,
     initial_hide_applied: bool,
     initial_dashboard_placement_applied: bool,
@@ -211,6 +214,14 @@ pub struct RustyShareApp {
 }
 
 impl RustyShareApp {
+    fn open_media_viewer(&mut self, ctx: &egui::Context, entry: HistoryEntry) {
+        self.viewer = Some(MediaViewerState::open_with_audio_volume(
+            ctx,
+            entry,
+            self.settings.audio_playback_volume,
+        ));
+    }
+
     /// Initializes the full RustyShare GUI + tray application state.
     pub fn new(cc: &eframe::CreationContext<'_>, start_minimized_override: bool) -> Self {
         let mut settings = AppSettings::load();
@@ -225,16 +236,28 @@ impl RustyShareApp {
 
         let is_hidden_in_tray = Arc::new(AtomicBool::new(settings.start_minimized_to_tray));
         let force_exit_requested = Arc::new(AtomicBool::new(false));
-        let show_window_event = win32_window::ShowWindowEvent::create_default();
+        let ui_wake_fn = build_ui_wake_fn(cc.egui_ctx.clone(), hwnd, Arc::clone(&is_hidden_in_tray));
+        let show_window_requested = Arc::new(AtomicBool::new(false));
+        let show_window_waiter = win32_window::ShowWindowEvent::create_default().and_then(|ev| {
+            let flag = Arc::clone(&show_window_requested);
+            let wake = Arc::clone(&ui_wake_fn);
+            ev.spawn_waiter(move || {
+                flag.store(true, Ordering::Release);
+                wake();
+            })
+        });
         let hidden_flag_for_tray = Arc::clone(&is_hidden_in_tray);
         let exit_flag_for_tray = Arc::clone(&force_exit_requested);
         let ctx_for_tray = cc.egui_ctx.clone();
+        let tray_wake_fn = Arc::clone(&ui_wake_fn);
         let tray = match TrayController::new(move |is_exit| {
             if is_exit {
                 exit_flag_for_tray.store(true, Ordering::SeqCst);
                 if let Some(raw) = hwnd {
-                    if hidden_flag_for_tray.load(Ordering::Relaxed) {
-                        win32_window::wake_hidden_window_offscreen(raw);
+                    if hidden_flag_for_tray.load(Ordering::Acquire)
+                        && !win32_window::is_window_visible(raw)
+                    {
+                        win32_window::park_hidden_window_offscreen(raw);
                     }
                     win32_window::post_close_message(raw);
                 }
@@ -244,12 +267,9 @@ impl RustyShareApp {
                     log::warn!("Tray Exit watchdog forcing clean exit");
                     std::process::exit(0);
                 });
-            } else if hidden_flag_for_tray.load(Ordering::Relaxed) {
-                if let Some(raw) = hwnd {
-                    win32_window::wake_hidden_window_offscreen(raw);
-                }
+            } else {
+                tray_wake_fn();
             }
-            ctx_for_tray.request_repaint();
         }) {
             Ok(t) => Some(t),
             Err(err) => {
@@ -257,15 +277,9 @@ impl RustyShareApp {
                 None
             }
         };
-        let hidden_flag_for_hk = Arc::clone(&is_hidden_in_tray);
-        let ctx_for_hk = cc.egui_ctx.clone();
+        let hk_wake_fn = Arc::clone(&ui_wake_fn);
         let hotkey_mgr = match HotkeyManager::new_with_wake(&settings.hotkeys, move || {
-            if hidden_flag_for_hk.load(Ordering::Relaxed) {
-                if let Some(raw) = hwnd {
-                    win32_window::wake_hidden_window_offscreen(raw);
-                }
-            }
-            ctx_for_hk.request_repaint();
+            hk_wake_fn();
         }) {
             Ok(m) => Some(m),
             Err(err) => {
@@ -275,21 +289,8 @@ impl RustyShareApp {
         };
 
         let (ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<PendingIpcCommand>();
-        let wake_stop = Arc::new(AtomicBool::new(false));
-        let wake_fn = build_wake_fn(cc.egui_ctx.clone(), hwnd);
-        let hidden_flag_for_ipc = Arc::clone(&is_hidden_in_tray);
-        let ctx_for_ipc = cc.egui_ctx.clone();
-        let ipc_wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if hidden_flag_for_ipc.load(Ordering::Relaxed) {
-                if let Some(raw) = hwnd {
-                    win32_window::wake_hidden_window_offscreen(raw);
-                }
-            }
-            ctx_for_ipc.request_repaint();
-        });
-
         let ipc_server = if settings.mcp_ipc_enabled {
-            match IpcServer::start(settings.mcp_ipc_port, ipc_tx.clone(), ipc_wake_fn) {
+            match IpcServer::start(settings.mcp_ipc_port, ipc_tx.clone(), Arc::clone(&ui_wake_fn)) {
                 Ok(srv) => Some(srv),
                 Err(err) => {
                     log::warn!("Failed to start MCP IPC server: {err}");
@@ -299,17 +300,6 @@ impl RustyShareApp {
         } else {
             None
         };
-
-        // Background pulse ensures tray & global hotkeys still execute even when hidden in tray
-        let wake_stop_bg = Arc::clone(&wake_stop);
-        let _ = thread::Builder::new()
-            .name("rustyshare-tray-waker".to_string())
-            .spawn(move || {
-                while !wake_stop_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(120));
-                    wake_fn();
-                }
-            });
 
         let initial_mode = if settings.start_minimized_to_tray {
             WindowMode::HiddenInTray
@@ -331,9 +321,10 @@ impl RustyShareApp {
         let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
         if settings.check_updates_on_startup {
             let tx_upd = bg_job_tx.clone();
+            let wake = Arc::clone(&ui_wake_fn);
             thread::spawn(move || {
                 let res = check_github_latest_release("fmoghaddampoor/RustyShare");
-                let _ = tx_upd.send(BackgroundJobResult::UpdateChecked(res));
+                send_bg_job(&tx_upd, &wake, BackgroundJobResult::UpdateChecked(res));
             });
         }
         let cli_args: Vec<String> = std::env::args().collect();
@@ -371,6 +362,7 @@ impl RustyShareApp {
             tray,
             hotkey_mgr,
             recorder: RecordingManager::new(),
+            pending_recording_stop_reply: None,
             recording_border: None,
             recording_hud_ui: RecordingHudUiState::new(),
             pending_video_countdown: None,
@@ -378,10 +370,11 @@ impl RustyShareApp {
             ipc_server,
             ipc_tx,
             ipc_rx,
-            wake_stop,
+            ui_wake_fn,
             is_hidden_in_tray,
             force_exit_requested,
-            show_window_event,
+            show_window_requested,
+            show_window_waiter,
             status_message: None,
             capture_delay_secs: 0,
             pending_delayed_capture: None,
@@ -393,6 +386,7 @@ impl RustyShareApp {
             upload_queue: UploadQueueManager::new(),
             watch_tracker: WatchFolderTracker::new(),
             next_watch_poll_at: Instant::now() + Duration::from_secs(2),
+            next_history_check_at: Instant::now() + Duration::from_secs(2),
             exiting: false,
             initial_hide_applied: false,
             initial_dashboard_placement_applied: false,
@@ -499,6 +493,8 @@ impl RustyShareApp {
 
         let (_ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<PendingIpcCommand>();
         let (bg_job_tx, bg_job_rx) = crossbeam_channel::unbounded::<BackgroundJobResult>();
+        let is_hidden_in_tray = Arc::new(AtomicBool::new(false));
+        let ui_wake_fn = build_ui_wake_fn(cc.egui_ctx.clone(), hwnd, Arc::clone(&is_hidden_in_tray));
         let mut ocr_dialog = OcrDialogState::new();
         ocr_dialog.set_preferred_language(settings.ocr_language.clone());
 
@@ -534,6 +530,7 @@ impl RustyShareApp {
             tray: None,
             hotkey_mgr: None,
             recorder: RecordingManager::new(),
+            pending_recording_stop_reply: None,
             recording_border: None,
             recording_hud_ui: RecordingHudUiState::new(),
             pending_video_countdown: None,
@@ -541,10 +538,11 @@ impl RustyShareApp {
             ipc_server: None,
             ipc_tx: _ipc_tx,
             ipc_rx,
-            wake_stop: Arc::new(AtomicBool::new(true)),
-            is_hidden_in_tray: Arc::new(AtomicBool::new(false)),
+            ui_wake_fn,
+            is_hidden_in_tray,
             force_exit_requested: Arc::new(AtomicBool::new(false)),
-            show_window_event: None,
+            show_window_requested: Arc::new(AtomicBool::new(false)),
+            show_window_waiter: None,
             status_message: None,
             capture_delay_secs: 0,
             pending_delayed_capture: None,
@@ -556,6 +554,7 @@ impl RustyShareApp {
             upload_queue: UploadQueueManager::new(),
             watch_tracker: WatchFolderTracker::new(),
             next_watch_poll_at: Instant::now() + Duration::from_secs(60),
+            next_history_check_at: Instant::now() + Duration::from_secs(60),
             exiting: false,
             initial_hide_applied: true,
             initial_dashboard_placement_applied: true,
@@ -587,7 +586,7 @@ impl RustyShareApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
-        if self.upload_queue.active_count() > 0 {
+        if self.upload_queue.active_count() > 0 && self.mode != WindowMode::HiddenInTray {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         if let Some((is_upload, path)) = self.pending_startup_cli.take() {
@@ -617,15 +616,14 @@ impl RustyShareApp {
             }
         }
 
-        if self.history.reload_if_modified() {
-            ctx.request_repaint();
+        if self.mode == WindowMode::MainDashboard && Instant::now() >= self.next_history_check_at {
+            self.next_history_check_at = Instant::now() + Duration::from_secs(2);
+            if self.history.reload_if_modified() {
+                ctx.request_repaint();
+            }
         }
 
-        if self
-            .show_window_event
-            .as_ref()
-            .is_some_and(|ev| ev.poll_signaled())
-        {
+        if self.show_window_requested.swap(false, Ordering::AcqRel) {
             self.show_dashboard(ctx, self.dashboard_page.clone());
             if let Some(hwnd) = self.hwnd {
                 win32_window::bring_to_foreground(hwnd);
@@ -881,7 +879,7 @@ impl RustyShareApp {
                         Some(res.duration_secs),
                     );
                     let _ = self.history.add_entry(entry.clone());
-                    self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+                    self.open_media_viewer(ctx, entry.clone());
                     self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
                     self.set_status(format!("Exported trimmed MP4: {}", entry.file_name));
                 }
@@ -898,7 +896,7 @@ impl RustyShareApp {
                         Some(res.duration_secs),
                     );
                     let _ = self.history.add_entry(entry.clone());
-                    self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+                    self.open_media_viewer(ctx, entry.clone());
                     self.show_dashboard(ctx, DashboardPage::Viewer(entry.id));
                     self.set_status(format!("Exported GIF: {}", entry.file_name));
                 }
@@ -920,11 +918,21 @@ impl RustyShareApp {
             }
         }
 
-        if !self.settings.watch_folders.is_empty() && Instant::now() >= self.next_watch_poll_at {
-            self.next_watch_poll_at = Instant::now() + Duration::from_millis(1500);
-            let hits = self.watch_tracker.poll_new_files(&self.settings.watch_folders);
-            for hit in hits {
-                self.process_watch_folder_hit(hit);
+        if !self.settings.watch_folders.is_empty() {
+            let now = Instant::now();
+            if now >= self.next_watch_poll_at {
+                self.next_watch_poll_at = now + Duration::from_millis(1500);
+                let hits = self.watch_tracker.poll_new_files(&self.settings.watch_folders);
+                for hit in hits {
+                    self.process_watch_folder_hit(hit);
+                }
+            }
+            if self.mode != WindowMode::HiddenInTray {
+                let wait = self
+                    .next_watch_poll_at
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(250));
+                ctx.request_repaint_after(wait);
             }
         }
 
@@ -958,6 +966,14 @@ impl RustyShareApp {
         }
 
         while let Ok(cmd) = self.ipc_rx.try_recv() {
+            if matches!(&cmd.request, IpcRequest::StopRecording)
+                && self.pending_recording_stop_reply.is_none()
+                && self.recorder.is_recording()
+            {
+                self.pending_recording_stop_reply = Some(cmd.reply_tx);
+                self.stop_active_recording(ctx);
+                continue;
+            }
             let response = self.handle_ipc_request(ctx, cmd.request);
             let _ = cmd.reply_tx.send(response);
         }
@@ -1287,19 +1303,12 @@ impl RustyShareApp {
                     Err(message) => IpcResponse::Error { message },
                 }
             }
-            IpcRequest::StopRecording => match self.recorder.stop() {
-                Ok(done) => {
-                    let entry = self.finalize_completed_recording(ctx, done);
-                    IpcResponse::Ok {
-                        message: "Recording stopped and saved".to_string(),
-                        output_path: Some(entry.file_path.clone()),
-                        entry: Some(entry),
-                        is_recording: false,
-                        recording_mode: None,
-                        elapsed_secs: None,
-                    }
-                }
-                Err(message) => IpcResponse::Error { message },
+            IpcRequest::StopRecording => IpcResponse::Error {
+                message: if self.recorder.is_recording() {
+                    "Recording is already being saved".to_string()
+                } else {
+                    "No active recording to stop".to_string()
+                },
             },
             IpcRequest::OpenEditor { file_path } => {
                 self.open_image_file_in_editor(ctx, &file_path);
@@ -1373,8 +1382,9 @@ impl RustyShareApp {
             return;
         }
         self.mode = WindowMode::MainDashboard;
-        self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+        self.is_hidden_in_tray.store(false, Ordering::Release);
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::Vec2::new(800.0, 520.0)));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.settings.always_on_top {
             WindowLevel::AlwaysOnTop
@@ -1461,12 +1471,16 @@ impl RustyShareApp {
         set_crash_breadcrumb("hide_to_tray");
         self.remember_dashboard_placement();
         self.save_window_layout(ctx, true);
+        self.status_message = None;
         self.mode = WindowMode::HiddenInTray;
-        self.is_hidden_in_tray.store(true, Ordering::Relaxed);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.is_hidden_in_tray.store(true, Ordering::Release);
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         if let Some(hwnd) = self.hwnd {
-            win32_window::hide_window(hwnd);
+            win32_window::park_hidden_window_offscreen(hwnd);
         }
+        // Re-run one frame after eframe/winit apply_diff so WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE persist.
+        ctx.request_repaint();
     }
 
     fn schedule_or_open_capture_overlay(
@@ -1506,6 +1520,7 @@ impl RustyShareApp {
                 self.capture_toast.dismiss();
             }
             self.mode = WindowMode::HiddenInTray;
+            self.is_hidden_in_tray.store(true, Ordering::Release);
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
                 win32_window::flush_dwm();
@@ -1549,7 +1564,7 @@ impl RustyShareApp {
                     purpose,
                 ));
                 self.mode = WindowMode::CaptureOverlay;
-                self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+                self.is_hidden_in_tray.store(false, Ordering::Release);
                 ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
@@ -1587,16 +1602,11 @@ impl RustyShareApp {
                 self.capture_toast.dismiss();
             }
             self.mode = WindowMode::HiddenInTray;
+            self.is_hidden_in_tray.store(true, Ordering::Release);
             if let Some(hwnd) = self.hwnd {
                 win32_window::hide_window(hwnd);
             }
             thread::sleep(Duration::from_millis(120));
-        } else if !was_dashboard {
-            if let Some(hwnd) = self.hwnd {
-                if win32_window::is_window_visible(hwnd) {
-                    win32_window::hide_window(hwnd);
-                }
-            }
         }
 
         let ov = self.active_hotkey_override.take();
@@ -1626,6 +1636,8 @@ impl RustyShareApp {
                 self.set_status(format!("Capture failed: {err}"));
                 if was_dashboard {
                     self.show_dashboard(ctx, self.dashboard_page.clone());
+                } else if hide_before_capture {
+                    self.hide_to_tray(ctx);
                 }
             }
         }
@@ -1635,7 +1647,7 @@ impl RustyShareApp {
         log::info!("show_capture_notification (prev_mode={:?})", self.mode);
         set_crash_breadcrumb("show_capture_notification");
         self.mode = WindowMode::CaptureNotification;
-        self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+        self.is_hidden_in_tray.store(false, Ordering::Release);
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
@@ -1734,6 +1746,12 @@ impl RustyShareApp {
             CaptureToastEvent::CopyImage(img) => {
                 let _ = copy_image_to_clipboard(&img);
                 self.set_status("Copied captured image to clipboard");
+            }
+            CaptureToastEvent::CopyFile(path) => {
+                match copy_file_to_clipboard(&path) {
+                    Ok(()) => self.set_status("Copied screenshot file to clipboard"),
+                    Err(err) => self.set_status(format!("Could not copy screenshot file: {err}")),
+                }
             }
             CaptureToastEvent::CopyPath(path) => {
                 match copy_text_to_clipboard(&path.to_string_lossy()) {
@@ -2048,22 +2066,29 @@ impl RustyShareApp {
     ) {
         let cd = self.settings.video.countdown_secs;
         if cd > 0 && max_duration_secs.is_none() {
+            let start_at = Instant::now() + Duration::from_secs(u64::from(cd));
             let even_rect = rect.clamp_to_even();
             self.recording_border = Some(RecordingBorderOverlay::start(even_rect, true));
             self.pending_video_countdown = Some(PendingVideoCountdown {
                 rect: even_rect,
                 max_duration_secs,
                 total_secs: cd,
-                start_at: Instant::now() + Duration::from_secs(cd as u64),
+                start_at,
             });
             self.mode = WindowMode::RecordingCountdown;
-            self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+            self.is_hidden_in_tray.store(false, Ordering::Release);
             ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             if let Some(hwnd) = self.hwnd {
                 win32_window::set_exclude_from_capture(hwnd, true);
-                let mon = get_primary_monitor_rect();
+                let mon = enumerate_monitors()
+                    .into_iter()
+                    .find(|monitor| monitor.rect.contains_point(
+                        rect.x + (rect.width / 2) as i32,
+                        rect.y + (rect.height / 2) as i32,
+                    ))
+                    .map_or_else(get_primary_monitor_rect, |monitor| monitor.rect);
                 let hud_w = 270u32;
                 let hud_h = 185u32;
                 let x = mon.x + ((mon.width as i32 - hud_w as i32) / 2);
@@ -2180,7 +2205,7 @@ impl RustyShareApp {
             tray.set_recording(true, label);
         }
         self.mode = WindowMode::RecordingHud;
-        self.is_hidden_in_tray.store(false, Ordering::Relaxed);
+        self.is_hidden_in_tray.store(false, Ordering::Release);
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
@@ -2201,15 +2226,9 @@ impl RustyShareApp {
     }
 
     fn stop_active_recording(&mut self, ctx: &egui::Context) {
-        self.recording_border = None;
-        match self.recorder.stop() {
-            Ok(done) => {
-                let entry = self.finalize_completed_recording(ctx, done);
-                self.set_status(format!("Saved recording: {}", entry.file_name));
-            }
-            Err(err) => {
-                self.set_status(err);
-            }
+        if self.recorder.request_stop() {
+            self.set_status("Saving recording...");
+            ctx.request_repaint();
         }
     }
 
@@ -2219,10 +2238,23 @@ impl RustyShareApp {
         result: Result<CompletedRecording, String>,
     ) {
         self.recording_border = None;
+        let reply = self.pending_recording_stop_reply.take();
         match result {
             Ok(done) => {
                 let entry = self.finalize_completed_recording(ctx, done);
                 self.set_status(format!("Saved recording: {}", entry.file_name));
+                if let Some(reply) = reply {
+                    if reply.send(IpcResponse::Ok {
+                        message: "Recording stopped and saved".to_string(),
+                        output_path: Some(entry.file_path.clone()),
+                        entry: Some(entry),
+                        is_recording: false,
+                        recording_mode: None,
+                        elapsed_secs: None,
+                    }).is_err() {
+                        log::debug!("IPC client disconnected while the recording was saving");
+                    }
+                }
             }
             Err(err) => {
                 if let Some(ref tray) = self.tray {
@@ -2230,6 +2262,11 @@ impl RustyShareApp {
                 }
                 self.set_status(format!("Recording error: {err}"));
                 self.show_dashboard(ctx, DashboardPage::History(MediaFilter::All));
+                if let Some(reply) = reply {
+                    if reply.send(IpcResponse::Error { message: err }).is_err() {
+                        log::debug!("IPC client disconnected before receiving the recording error");
+                    }
+                }
             }
         }
     }
@@ -2267,7 +2304,7 @@ impl RustyShareApp {
                 self.settings.after_capture.auto_copy_uploaded_url,
             );
         }
-        self.viewer = Some(MediaViewerState::open(ctx, entry.clone()));
+        self.open_media_viewer(ctx, entry.clone());
         self.show_dashboard(ctx, DashboardPage::Viewer(entry.id.clone()));
         entry
     }
@@ -2321,7 +2358,7 @@ impl RustyShareApp {
         if self.recorder.is_recording() {
             let _ = self.recorder.stop();
         }
-        self.wake_stop.store(true, Ordering::Relaxed);
+        self.show_window_waiter = None;
         if let Some(tray) = self.tray.take() {
             tray.remove_icon();
             // Prevent muda-0.16.1 Windows MenuItem Drop Re-entrancy ("RefCell already borrowed") when exiting from menu callback.
@@ -2334,11 +2371,14 @@ impl RustyShareApp {
         std::process::exit(0);
     }
 
-    fn reload_ipc_server(&mut self, ctx: &egui::Context) {
+    fn reload_ipc_server(&mut self, _ctx: &egui::Context) {
         self.ipc_server = None;
         if self.settings.mcp_ipc_enabled {
-            let wake_fn = build_wake_fn(ctx.clone(), self.hwnd);
-            match IpcServer::start(self.settings.mcp_ipc_port, self.ipc_tx.clone(), wake_fn) {
+            match IpcServer::start(
+                self.settings.mcp_ipc_port,
+                self.ipc_tx.clone(),
+                Arc::clone(&self.ui_wake_fn),
+            ) {
                 Ok(srv) => self.ipc_server = Some(srv),
                 Err(err) => self.set_status(format!("IPC error: {err}")),
             }
@@ -2394,9 +2434,7 @@ impl eframe::App for RustyShareApp {
         match self.mode {
             WindowMode::HiddenInTray => {
                 if let Some(hwnd) = self.hwnd {
-                    if win32_window::is_window_visible(hwnd) {
-                        win32_window::hide_window(hwnd);
-                    }
+                    win32_window::park_hidden_window_offscreen(hwnd);
                 }
             }
             WindowMode::CaptureOverlay => {
@@ -2553,6 +2591,15 @@ impl eframe::App for RustyShareApp {
             }
             WindowMode::RecordingHud => {
                 if let Some(state) = self.recorder.state().cloned() {
+                    if state.is_stopping() {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.label("Saving recording...");
+                            });
+                        });
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
                     if state.mode == RecordingMode::Video {
                         render_live_drawing_overlay(
                             ctx,
@@ -2771,7 +2818,7 @@ impl RustyShareApp {
                 }
                 3 => {
                     if let Some(entry) = self.history.find_by_id(&st.sample_id).cloned() {
-                        self.viewer = Some(MediaViewerState::open(ctx, entry));
+                        self.open_media_viewer(ctx, entry);
                         self.dashboard_page = DashboardPage::Viewer(st.sample_id.clone());
                     }
                 }
@@ -2850,7 +2897,7 @@ impl RustyShareApp {
                 19 => {
                     if let Some(entry) = st.sample_video_entry.clone() {
                         let vid_id = entry.id.clone();
-                        self.viewer = Some(MediaViewerState::open(ctx, entry));
+                        self.open_media_viewer(ctx, entry);
                         self.dashboard_page = DashboardPage::Viewer(vid_id);
                     }
                 }
@@ -2888,7 +2935,7 @@ impl RustyShareApp {
     fn render_dashboard(&mut self, ctx: &egui::Context) {
         let palette = self.palette.clone();
 
-        // Integrated custom title bar: Logo + Title on left, [Theme] [Pin] | [Min] [Max] [Close] on right
+        // The app title is on the left and the dashboard controls are on the right.
         egui::TopBottomPanel::top("rustyshare_header")
             .exact_height(38.0)
             .frame(
@@ -2899,7 +2946,7 @@ impl RustyShareApp {
             )
             .show(ctx, |ui| {
                 let header_rect = ui.max_rect();
-                ui.horizontal_centered(|ui| {
+                let controls_left = ui.horizontal_centered(|ui| {
                     let (logo_rect, _) =
                         ui.allocate_exact_size(egui::Vec2::new(26.0, 26.0), egui::Sense::hover());
                     paint_rustyshare_emblem(ui.painter(), logo_rect.center(), 11.5_f32);
@@ -3046,13 +3093,26 @@ impl RustyShareApp {
                         ) {
                             self.toggle_theme(ctx);
                         }
-                    });
-                });
+
+                        if titlebar_icon_button(
+                            ui,
+                            &palette,
+                            SidebarIcon::About,
+                            self.show_about_dialog,
+                            false,
+                            "About RustyShare",
+                            "View version information and the session log.",
+                        ) {
+                            self.show_about_dialog = true;
+                        }
+                        ui.min_rect().left()
+                    }).inner
+                }).inner;
 
                 // Drag or double-click empty header space to move / maximize-restore window
                 let drag_rect = egui::Rect::from_min_max(
                     header_rect.min,
-                    egui::pos2((header_rect.max.x - 190.0).max(header_rect.min.x), header_rect.max.y),
+                    egui::pos2(controls_left.max(header_rect.min.x), header_rect.max.y),
                 );
                 let drag_resp =
                     ui.interact(drag_rect, egui::Id::new("titlebar_drag_area"), egui::Sense::click_and_drag());
@@ -3207,9 +3267,6 @@ impl RustyShareApp {
                             let _ = std::fs::create_dir_all(&self.settings.output_directory);
                             win32_window::open_path_in_explorer(&self.settings.output_directory);
                         }
-                        SidebarEvent::OpenAbout => {
-                            self.show_about_dialog = true;
-                        }
                         SidebarEvent::Navigate(page) => {
                             if let DashboardPage::History(filter) = page {
                                 self.history_grid.active_filter = filter;
@@ -3263,6 +3320,13 @@ impl RustyShareApp {
                         let ev = viewer.render(ui, ctx, &palette);
                         match ev {
                             None => self.viewer = Some(viewer),
+                            Some(MediaViewerEvent::AudioPlaybackVolume(volume)) => {
+                                self.settings.audio_playback_volume = volume;
+                                if let Err(error) = self.settings.save() {
+                                    log::warn!("Could not save audio playback volume: {error}");
+                                }
+                                self.viewer = Some(viewer);
+                            }
                             Some(MediaViewerEvent::BackToHistory) => {
                                 self.dashboard_page =
                                     DashboardPage::History(self.history_grid.active_filter);
@@ -3276,7 +3340,7 @@ impl RustyShareApp {
                                     let next_idx = ((cur_pos as isize + delta).rem_euclid(len)) as usize;
                                     let next_entry = entries[next_idx].clone();
                                     let next_id = next_entry.id.clone();
-                                    self.viewer = Some(MediaViewerState::open(ctx, next_entry));
+                                    self.open_media_viewer(ctx, next_entry);
                                     self.dashboard_page = DashboardPage::Viewer(next_id);
                                 } else {
                                     self.viewer = Some(viewer);
@@ -3360,12 +3424,13 @@ impl RustyShareApp {
                                 end_secs,
                             }) => {
                                 let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.ui_wake_fn);
                                 let out_res = self.settings.generate_output_path("mp4");
                                 self.set_status("Trimming MP4 video clip in background...");
                                 thread::spawn(move || {
                                     let res = out_res
                                         .and_then(|out| trim_mp4_clip(&source, &out, start_secs, end_secs));
-                                    let _ = tx.send(BackgroundJobResult::TrimmedMp4(res));
+                                    send_bg_job(&tx, &wake, BackgroundJobResult::TrimmedMp4(res));
                                 });
                                 self.viewer = Some(viewer);
                             }
@@ -3375,6 +3440,7 @@ impl RustyShareApp {
                                 last_frame,
                             }) => {
                                 let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.ui_wake_fn);
                                 let out_res = self.settings.generate_output_path("gif");
                                 self.set_status("Trimming GIF in background...");
                                 thread::spawn(move || {
@@ -3383,7 +3449,7 @@ impl RustyShareApp {
                                         let duration_secs = player.export_frames(&file_path, first_frame, last_frame)?;
                                         Ok(PostProcessResult { file_path, width, height, duration_secs })
                                     });
-                                    let _ = tx.send(BackgroundJobResult::ExportedGif(res));
+                                    send_bg_job(&tx, &wake, BackgroundJobResult::ExportedGif(res));
                                 });
                                 self.viewer = Some(viewer);
                             }
@@ -3395,13 +3461,14 @@ impl RustyShareApp {
                                 scale,
                             }) => {
                                 let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.ui_wake_fn);
                                 let out_res = self.settings.generate_output_path("gif");
                                 self.set_status("Exporting MP4 clip to animated GIF...");
                                 thread::spawn(move || {
                                     let res = out_res.and_then(|out| {
                                         convert_mp4_to_gif(&source, &out, start_secs, end_secs, fps, scale)
                                     });
-                                    let _ = tx.send(BackgroundJobResult::ExportedGif(res));
+                                    send_bg_job(&tx, &wake, BackgroundJobResult::ExportedGif(res));
                                 });
                                 self.viewer = Some(viewer);
                             }
@@ -3705,10 +3772,11 @@ impl RustyShareApp {
                             }
                             SettingsEvent::CheckUpdates => {
                                 let tx = self.bg_job_tx.clone();
+                                let wake = Arc::clone(&self.ui_wake_fn);
                                 self.set_status("Checking GitHub Releases for updates...");
                                 thread::spawn(move || {
                                     let res = check_github_latest_release("fmoghaddampoor/RustyShare");
-                                    let _ = tx.send(BackgroundJobResult::UpdateChecked(res));
+                                    send_bg_job(&tx, &wake, BackgroundJobResult::UpdateChecked(res));
                                 });
                             }
                             SettingsEvent::InstallFfmpeg => {
@@ -3716,12 +3784,15 @@ impl RustyShareApp {
                                     self.ffmpeg_installing = true;
                                     self.set_status("Downloading FFmpeg from Gyan.dev's GitHub release…");
                                     let tx = self.bg_job_tx.clone();
-                                    let ctx = ctx.clone();
+                                    let wake = Arc::clone(&self.ui_wake_fn);
                                     thread::spawn(move || {
                                         let root = AppSettings::config_directory().join("ffmpeg");
                                         let result = crate::tools::ffmpeg_setup::install_ffmpeg(&root);
-                                        let _ = tx.send(BackgroundJobResult::FfmpegInstalled(result));
-                                        ctx.request_repaint();
+                                        send_bg_job(
+                                            &tx,
+                                            &wake,
+                                            BackgroundJobResult::FfmpegInstalled(result),
+                                        );
                                     });
                                 }
                             }
@@ -4117,9 +4188,10 @@ impl RustyShareApp {
                     .clicked() {
                         self.update_downloading = true;
                         let tx = self.bg_job_tx.clone();
+                        let wake = Arc::clone(&self.ui_wake_fn);
                         thread::spawn(move || {
                             let result = crate::tools::updater::download_verified_installer(&info);
-                            let _ = tx.send(BackgroundJobResult::UpdateDownloaded(result));
+                            send_bg_job(&tx, &wake, BackgroundJobResult::UpdateDownloaded(result));
                         });
                     }
                 },
@@ -4197,7 +4269,7 @@ impl RustyShareApp {
         match ev {
             HistoryGridEvent::OpenViewer(id) => {
                 if let Some(entry) = self.history.find_by_id(&id).cloned() {
-                    self.viewer = Some(MediaViewerState::open(ctx, entry));
+                    self.open_media_viewer(ctx, entry);
                     self.dashboard_page = DashboardPage::Viewer(id);
                 }
             }
@@ -4310,6 +4382,14 @@ impl RustyShareApp {
                     if let Ok(img) = image::open(&entry.file_path) {
                         let _ = copy_image_to_clipboard(&img.to_rgba8());
                         self.set_status("Copied image to clipboard");
+                    }
+                }
+            }
+            HistoryGridEvent::CopyFile(id) => {
+                if let Some(entry) = self.history.find_by_id(&id) {
+                    match copy_file_to_clipboard(&entry.file_path) {
+                        Ok(()) => self.set_status("Copied file to clipboard"),
+                        Err(err) => self.set_status(format!("Could not copy file: {err}")),
                     }
                 }
             }
@@ -4525,6 +4605,7 @@ impl RustyShareApp {
         let shortener_api_key = self.settings.shortener_api_key.clone();
         let shortener_endpoint_url = self.settings.shortener_endpoint_url.clone();
         let tx = self.bg_job_tx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         up_settings.provider = provider;
         up_settings.text_provider = None;
         up_settings.file_provider = None;
@@ -4545,13 +4626,17 @@ impl RustyShareApp {
         ));
         thread::spawn(move || {
             if cancel_flag.load(Ordering::Relaxed) {
-                let _ = tx.send(BackgroundJobResult::Uploaded {
-                    queue_id,
-                    entry_id,
-                    copy_url,
-                    preferences,
-                    outcome: Err("Upload cancelled by user".to_string()),
-                });
+                send_bg_job(
+                    &tx,
+                    &wake,
+                    BackgroundJobResult::Uploaded {
+                        queue_id,
+                        entry_id,
+                        copy_url,
+                        preferences,
+                        outcome: Err("Upload cancelled by user".to_string()),
+                    },
+                );
                 return;
             }
             let mut outcome = (|| {
@@ -4562,9 +4647,15 @@ impl RustyShareApp {
                     {
                         if let Some(session) = session.refresh_if_needed(oauth_provider)? {
                             up_settings.oauth_access_token(oauth_provider).clone_from(&session.access_token);
-                            let _ = tx.send(BackgroundJobResult::OAuthRefreshed {
-                                provider: oauth_provider, previous_token, session,
-                            });
+                            send_bg_job(
+                                &tx,
+                                &wake,
+                                BackgroundJobResult::OAuthRefreshed {
+                                    provider: oauth_provider,
+                                    previous_token,
+                                    session,
+                                },
+                            );
                         }
                     }
                 }
@@ -4588,23 +4679,28 @@ impl RustyShareApp {
                     }
                 }
             }
-            let _ = tx.send(BackgroundJobResult::Uploaded {
-                queue_id,
-                entry_id,
-                copy_url,
-                preferences,
-                outcome,
-            });
+            send_bg_job(
+                &tx,
+                &wake,
+                BackgroundJobResult::Uploaded {
+                    queue_id,
+                    entry_id,
+                    copy_url,
+                    preferences,
+                    outcome,
+                },
+            );
         });
     }
 
     fn spawn_upload_url_download(&mut self, url: String) {
         let dest_dir = self.settings.output_directory.clone();
         let tx = self.bg_job_tx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         self.set_status(format!("Downloading {url}..."));
         thread::spawn(move || {
             let result = download_url_to_file(&url, &dest_dir);
-            let _ = tx.send(BackgroundJobResult::UrlDownloaded { url, result });
+            send_bg_job(&tx, &wake, BackgroundJobResult::UrlDownloaded { url, result });
         });
     }
 
@@ -4615,15 +4711,20 @@ impl RustyShareApp {
         client_secret: String,
     ) {
         let tx = self.bg_job_tx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         self.set_status(format!("Complete {} sign-in in browser...", provider.label()));
         thread::spawn(move || {
             let res = crate::uploader::oauth::browser_sign_in(
                 provider, &client_id, &client_secret, win32_window::open_url_in_browser,
             ).and_then(|tokens| OAuthSession::from_sign_in(tokens, client_id, client_secret));
-            let _ = tx.send(BackgroundJobResult::OAuthCompleted {
-                provider,
-                result: res,
-            });
+            send_bg_job(
+                &tx,
+                &wake,
+                BackgroundJobResult::OAuthCompleted {
+                    provider,
+                    result: res,
+                },
+            );
         });
     }
 
@@ -4988,14 +5089,14 @@ impl RustyShareApp {
         }
     }
 
-    fn prompt_and_upload_folder(&mut self, ctx: &egui::Context) {
+    fn prompt_and_upload_folder(&mut self, _ctx: &egui::Context) {
         let Some(folder) = rfd::FileDialog::new().pick_folder() else { return };
         let Ok(output) = self.settings.generate_output_path("zip") else {
             self.set_status("Could not create an output path for the folder archive");
             return;
         };
         let tx = self.bg_job_tx.clone();
-        let ctx = ctx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         self.set_status("Preparing folder archive…");
         thread::spawn(move || {
             use std::os::windows::process::CommandExt;
@@ -5014,8 +5115,7 @@ impl RustyShareApp {
                 Ok(output)
             })();
             let _ = std::fs::remove_file(&temporary);
-            let _ = tx.send(BackgroundJobResult::FolderArchived(result));
-            ctx.request_repaint();
+            send_bg_job(&tx, &wake, BackgroundJobResult::FolderArchived(result));
         });
     }
 
@@ -5061,9 +5161,14 @@ impl RustyShareApp {
         let api_key = self.settings.shortener_api_key.clone();
         let endpoint = self.settings.shortener_endpoint_url.clone();
         let tx = self.bg_job_tx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         thread::spawn(move || {
             let result = shorten_url_with_credentials(url.as_str(), &settings, &api_key, &endpoint);
-            let _ = tx.send(BackgroundJobResult::ShortenedClipboardUrl(result));
+            send_bg_job(
+                &tx,
+                &wake,
+                BackgroundJobResult::ShortenedClipboardUrl(result),
+            );
         });
     }
 
@@ -5097,6 +5202,7 @@ impl RustyShareApp {
             return;
         };
         let tx = self.bg_job_tx.clone();
+        let wake = Arc::clone(&self.ui_wake_fn);
         let fname = entry.file_name.clone();
         let extra_destinations = self.settings.uploader.extra_destinations.clone();
         self.set_status(format!("Requesting remote delete for {fname}..."));
@@ -5104,7 +5210,7 @@ impl RustyShareApp {
             let res = crate::uploader::privatebin::delete_if_paste_url(&del_url, &extra_destinations)
                 .unwrap_or_else(|| delete_remote_url(&del_url))
                 .map(|()| format!("Remote upload deleted for {fname}"));
-            let _ = tx.send(BackgroundJobResult::RemoteDeleted(res));
+            send_bg_job(&tx, &wake, BackgroundJobResult::RemoteDeleted(res));
         });
     }
 }
@@ -5153,7 +5259,10 @@ fn render_bottom_center_toast(
         return;
     }
 
-    ctx.request_repaint_after(Duration::from_millis(120));
+    let remaining = Duration::from_secs(4)
+        .saturating_sub(elapsed)
+        .max(Duration::from_millis(50));
+    ctx.request_repaint_after(remaining);
     egui::Area::new(egui::Id::new("rustyshare_bottom_toast"))
         .order(egui::Order::Tooltip)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::new(0.0, -24.0))
@@ -5190,6 +5299,7 @@ fn titlebar_icon_button(
     tip_usage: &str,
 ) -> bool {
     let (rect, raw_resp) = ui.allocate_exact_size(egui::Vec2::new(30.0, 26.0), egui::Sense::click());
+    raw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip_summary));
     let resp = with_usage_tip(raw_resp, tip_summary, tip_usage);
     let hovered = resp.hovered();
     let fill = if active {
@@ -5235,13 +5345,30 @@ fn titlebar_icon_button(
     resp.clicked()
 }
 
-fn build_wake_fn(ctx: egui::Context, hwnd: Option<isize>) -> Arc<dyn Fn() + Send + Sync> {
+fn build_ui_wake_fn(
+    ctx: egui::Context,
+    hwnd: Option<isize>,
+    is_hidden_in_tray: Arc<AtomicBool>,
+) -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(move || {
-        ctx.request_repaint();
-        if let Some(raw) = hwnd {
-            win32_window::wake_hidden_window(raw);
+        if is_hidden_in_tray.load(Ordering::Acquire) {
+            if let Some(raw) = hwnd {
+                if !win32_window::is_window_visible(raw) {
+                    win32_window::park_hidden_window_offscreen(raw);
+                }
+            }
         }
+        ctx.request_repaint();
     })
+}
+
+fn send_bg_job(
+    tx: &Sender<BackgroundJobResult>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    job: BackgroundJobResult,
+) {
+    let _ = tx.send(job);
+    wake();
 }
 
 fn create_sample_video_with_waveform(path: &std::path::Path) -> Result<(), String> {

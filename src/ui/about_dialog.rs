@@ -67,6 +67,7 @@ pub fn render_about_dialog(
 
     let mut toast: Option<&'static str> = None;
     let mut is_open = *open;
+    let content_style = ctx.style();
     let window = egui::Window::new("RustyShare - About")
         .open(&mut is_open)
         .collapsible(false)
@@ -80,9 +81,15 @@ pub fn render_about_dialog(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(20)),
         );
+    // Egui uses the context style for the title bar and a child style for the dialog body.
+    let mut title_style = content_style.as_ref().clone();
+    title_style.visuals.widgets.hovered.fg_stroke.color = palette.danger;
+    title_style.visuals.widgets.active.fg_stroke.color = palette.danger;
+    ctx.set_style(title_style);
     let (win_resp, placement) = show_dialog(
         ctx, "about", layout.dialogs.get("about").copied(), window, Vec2::new(560.0, 340.0),
         |ui| {
+            ui.set_style(content_style.clone());
             ui.vertical_centered(|ui| {
                 let (logo_rect, _) =
                     ui.allocate_exact_size(Vec2::new(88.0, 88.0), egui::Sense::hover());
@@ -227,6 +234,7 @@ pub fn render_about_dialog(
 
             paint_bottom_right_resize_grip(ui, palette);
         });
+    ctx.set_style(content_style);
     remember_dialog(layout, "about", placement);
 
     if let Some(ref resp) = win_resp {

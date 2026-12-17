@@ -129,6 +129,11 @@ impl RecordingState {
         self.paused_flag.load(Ordering::Relaxed)
     }
 
+    /// Returns whether the recording has been asked to stop and save.
+    pub fn is_stopping(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
     /// Returns whether desktop audio is muted during recording.
     pub fn is_desktop_muted(&self) -> bool {
         self.desktop_muted.load(Ordering::Relaxed)
@@ -360,7 +365,16 @@ impl RecordingManager {
         Some(next)
     }
 
-    /// Checks whether a background recording finished on its own (e.g., max duration reached).
+    /// Requests a stop while leaving finalization on the recording thread.
+    pub fn request_stop(&self) -> bool {
+        let Some(session) = self.active.as_ref() else {
+            return false;
+        };
+        session.state.stop_flag.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Checks whether a background recording has finished and its result is available.
     pub fn poll_finished(&mut self) -> Option<Result<CompletedRecording, String>> {
         let finished = self
             .active

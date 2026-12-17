@@ -136,6 +136,12 @@ impl WasapiCaptureStream {
         }
     }
 
+    pub(crate) fn discard_buffered_samples(&self) {
+        if let Ok(mut buffer) = self.buffer.lock() {
+            buffer.clear();
+        }
+    }
+
     /// Returns the most recent peak amplitude in `0.0..=1.0`.
     pub fn peak_level(&self) -> f32 {
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
@@ -174,10 +180,7 @@ fn capture_thread_main(
 ) {
     let setup = unsafe { init_wasapi_client(kind, device_id) };
     let (audio_client, capture_client, native_fmt) = match setup {
-        Ok(clients) => {
-            let _ = init_tx.send(Ok(()));
-            clients
-        }
+        Ok(clients) => clients,
         Err(err) => {
             let _ = init_tx.send(Err(err));
             return;
@@ -186,7 +189,15 @@ fn capture_thread_main(
 
     unsafe {
         if let Err(err) = audio_client.Start() {
-            log::warn!("WASAPI IAudioClient::Start failed: {err}");
+            if init_tx.send(Err(format!("WASAPI IAudioClient::Start failed: {err}"))).is_err() {
+                log::debug!("Capture startup receiver disconnected");
+            }
+            return;
+        }
+        if init_tx.send(Ok(())).is_err() {
+            if let Err(err) = audio_client.Stop() {
+                log::debug!("WASAPI stop after abandoned startup failed: {err}");
+            }
             return;
         }
 
@@ -423,11 +434,11 @@ unsafe fn init_wasapi_client(
         0
     };
 
-    // Use native device mix format directly so Remote Audio loopback never outputs garbled float bits.
+    // Keep the native format and allow extra room for delayed Remote Audio packets.
     let init_res = audio_client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         stream_flags,
-        1_000_000i64,
+        5_000_000i64,
         0,
         mix_ptr,
         None,

@@ -150,10 +150,18 @@ impl HotkeysViewState {
                     .spacing([14.0, 12.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        ui.add_sized([on_col_w, 20.0], egui::Label::new(RichText::new("On").strong().color(palette.text_secondary)));
-                        ui.add_sized([action_col_w, 20.0], egui::Label::new(RichText::new("Action").strong().color(palette.text_secondary)));
-                        ui.add_sized([shortcut_col_w, 20.0], egui::Label::new(RichText::new("Shortcut").strong().color(palette.text_secondary)));
-                        ui.add_sized([status_col_w, 20.0], egui::Label::new(RichText::new("Status").strong().color(palette.text_secondary)));
+                        let heading = |text| RichText::new(text).strong().color(palette.text_secondary);
+                        let left_aligned = egui::Layout::left_to_right(egui::Align::Center);
+                        ui.add_sized([on_col_w, 20.0], egui::Label::new(heading("On")));
+                        ui.allocate_ui_with_layout([action_col_w, 20.0].into(), left_aligned, |ui| {
+                            ui.set_min_width(action_col_w);
+                            ui.label(heading("Action"));
+                        });
+                        ui.add_sized([shortcut_col_w, 20.0], egui::Label::new(heading("Shortcut")));
+                        ui.allocate_ui_with_layout([status_col_w, 20.0].into(), left_aligned, |ui| {
+                            ui.set_min_width(status_col_w);
+                            ui.label(heading("Status"));
+                        });
                         ui.add_sized([clear_col_w, 20.0], egui::Label::new(""));
                         ui.end_row();
 
@@ -255,7 +263,7 @@ impl HotkeysViewState {
                                 };
                             ui.allocate_ui_with_layout(
                                 egui::Vec2::new(status_col_w, 28.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
+                                left_aligned,
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
@@ -347,28 +355,35 @@ impl HotkeysViewState {
         }
 
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Custom Workflows (Unlimited Hotkey Profiles)")
-                    .size(16.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            if with_usage_tip(
-                ui.button("+ Add Custom Workflow"),
-                "Create custom ShareX-style hotkey workflow",
-                "Bind any action (Scrolling Capture, Color Picker, Light Region, Upload Clipboard, etc.) with custom overrides.",
-            )
-            .clicked()
-            {
-                let idx = settings.hotkeys.custom_workflows.len() + 1;
-                settings.hotkeys.custom_workflows.push(CustomWorkflow {
-                    name: format!("Workflow #{idx}"),
-                    ..CustomWorkflow::default()
-                });
-                changed = true;
-            }
-        });
+        let button_height = (ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y)
+            .max(ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), button_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Custom Workflows (Unlimited Hotkey Profiles)")
+                        .size(16.0)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                if with_usage_tip(
+                    ui.button("+ Add Custom Workflow"),
+                    "Create custom ShareX-style hotkey workflow",
+                    "Bind any action (Scrolling Capture, Color Picker, Light Region, Upload Clipboard, etc.) with custom overrides.",
+                )
+                .clicked()
+                {
+                    let idx = settings.hotkeys.custom_workflows.len() + 1;
+                    settings.hotkeys.custom_workflows.push(CustomWorkflow {
+                        name: format!("Workflow #{idx}"),
+                        ..CustomWorkflow::default()
+                    });
+                    changed = true;
+                }
+            },
+        );
 
         let mut remove_wf_id: Option<String> = None;
         for wf in &mut settings.hotkeys.custom_workflows {

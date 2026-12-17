@@ -1,5 +1,6 @@
 /// Audio playback controls and waveform data.
 pub mod audio_player;
+mod noise_reduction;
 /// Animated GIF loading, seeking, playback, and trim export.
 pub mod gif_player;
 /// Video decoding, playback, and waveform extraction.

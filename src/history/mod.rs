@@ -150,6 +150,7 @@ pub struct HistoryStore {
     store_path: PathBuf,
     entries: Vec<HistoryEntry>,
     last_modified: Option<SystemTime>,
+    revision: u64,
 }
 
 impl HistoryStore {
@@ -164,7 +165,13 @@ impl HistoryStore {
             store_path: Self::default_store_path(),
             entries: Vec::new(),
             last_modified: None,
+            revision: 0,
         })
+    }
+
+    /// Returns a monotonic revision counter incremented whenever entries change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Loads a history store from an explicit JSON file path.
@@ -174,6 +181,7 @@ impl HistoryStore {
                 store_path,
                 entries: Vec::new(),
                 last_modified: None,
+                revision: 0,
             });
         }
         let content = fs::read_to_string(&store_path).map_err(|err| {
@@ -193,6 +201,7 @@ impl HistoryStore {
             store_path,
             entries,
             last_modified,
+            revision: 0,
         })
     }
 
@@ -207,6 +216,7 @@ impl HistoryStore {
         if let Ok(reloaded) = Self::load_from_path(self.store_path.clone()) {
             self.entries = reloaded.entries;
             self.last_modified = reloaded.last_modified;
+            self.revision = self.revision.wrapping_add(1);
             return true;
         }
         false
@@ -265,6 +275,7 @@ impl HistoryStore {
     /// Prepends a new entry (newest first) and persists to disk.
     pub fn add_entry(&mut self, entry: HistoryEntry) -> Result<HistoryEntry, String> {
         self.entries.insert(0, entry.clone());
+        self.revision = self.revision.wrapping_add(1);
         self.save()?;
         Ok(entry)
     }
@@ -292,6 +303,7 @@ impl HistoryStore {
             }
         }
         if updated.is_some() {
+            self.revision = self.revision.wrapping_add(1);
             self.save()?;
         }
         Ok(updated)
@@ -320,6 +332,7 @@ impl HistoryStore {
         if removed.is_empty() {
             return Ok(0);
         }
+        self.revision = self.revision.wrapping_add(1);
         if delete_files {
             for entry in &removed {
                 if entry.file_path.exists() {
@@ -343,6 +356,7 @@ impl HistoryStore {
         };
         entry.favorite = !entry.favorite;
         let new_val = entry.favorite;
+        self.revision = self.revision.wrapping_add(1);
         self.save()?;
         Ok(new_val)
     }
@@ -353,6 +367,7 @@ impl HistoryStore {
             return Ok(false);
         };
         entry.tags = tags;
+        self.revision = self.revision.wrapping_add(1);
         self.save()?;
         Ok(true)
     }
@@ -376,6 +391,7 @@ impl HistoryStore {
         if deletion_url.is_some() {
             entry.deletion_url = deletion_url;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.save()?;
         Ok(true)
     }
@@ -512,6 +528,7 @@ impl HistoryStore {
         }
         if added > 0 {
             self.entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            self.revision = self.revision.wrapping_add(1);
             self.save()?;
         }
         Ok(added)

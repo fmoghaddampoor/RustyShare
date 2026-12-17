@@ -171,7 +171,11 @@ struct SessionFileLogger {
 
 impl Log for SessionFileLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Info
+        if metadata.target().starts_with("rustyshare") {
+            metadata.level() <= log::Level::Info
+        } else {
+            metadata.level() <= log::Level::Warn
+        }
     }
 
     fn log(&self, record: &Record<'_>) {
