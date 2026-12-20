@@ -1,66 +1,41 @@
-//! Phase 1 GPUI desktop application shell, event-driven tray/hotkey/IPC loop, and dashboard frame.
+//! GPUI desktop application core: event-driven tray/hotkey/IPC loop, window orchestration, and workflows.
 
-use crate::audio::{sounds, AudioControlCmd, AUDIO_SAMPLE_RATE};
 use crate::capture::{
-    capture_active_window, capture_monitor, capture_primary_monitor, capture_rect,
-    capture_scrolling_region_with_options, capture_virtual_screen, copy_file_to_clipboard,
-    copy_image_to_clipboard, copy_text_to_clipboard, draw_cursor_onto_rgba, enumerate_monitors,
-    enumerate_visible_windows, generate_thumbnail, get_cursor_screen_pos, get_foreground_window_meta,
-    get_primary_monitor_rect, get_virtual_screen_rect, read_image_from_clipboard,
-    read_text_from_clipboard, save_image_to_file, save_image_with_options, CaptureRect,
-    ScrollingCaptureUpdate, ScrollingOptions,
+    copy_file_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard, enumerate_monitors,
+    enumerate_visible_windows, get_cursor_screen_pos, get_primary_monitor_rect,
+    get_virtual_screen_rect, read_image_from_clipboard, read_text_from_clipboard,
+    CaptureRect, MonitorInfo, WindowInfo,
 };
-use crate::config::settings::DashboardPlacement;
-use crate::config::{
-    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting,
-    ThemeMode, TrayClickAction, WindowLayout, WorkflowActionKind,
-};
-use crate::editor::{rasterize_annotations, Annotation};
-use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
+use crate::config::settings::{DashboardPlacement, WindowLayout};
+use crate::config::{AppSettings, HotkeyAction, HotkeyTaskOverride, ThemeMode, ThemePreset, TrayClickAction, WorkflowActionKind};
+use crate::history::{HistoryStore, MediaFilter};
 use crate::hotkeys::HotkeyManager;
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, PendingIpcCommand};
 use crate::logging::set_crash_breadcrumb;
-use crate::ocr::{recognize_rgba_image, OcrExtractionResult};
-use crate::recording::{
-    convert_mp4_to_gif, trim_mp4_clip, CompletedRecording, PostProcessResult, RecordingManager,
-    RecordingMode,
-};
-use crate::tools::{
-    apply_effect_layer, apply_effect_preset, apply_effect_stack, check_github_latest_release,
-    create_thumbnail_image, decode_qr_from_image, ImageEffectLayer, UpdateCheckInfo, WatermarkCorner,
-};
+use crate::recording::{CompletedRecording, RecordingManager, RecordingMode};
+use crate::tools::{check_github_latest_release, UpdateCheckInfo};
 use crate::tray::{TrayAction, TrayClickKind, TrayController};
-use crate::ui::capture_overlay_gpui::{CaptureOverlayView, CapturePurpose};
-use crate::ui::capture_toast::{NOTIFICATION_WINDOW_HEIGHT, NOTIFICATION_WINDOW_WIDTH};
-use crate::ui::hud_window_gpui::RecordingHudView;
-use crate::ui::icons::{rustyshare_emblem, sidebar_icon, SidebarIcon};
-use crate::ui::pinned_window_gpui::open_pinned_snip_window;
-use crate::ui::toast_window_gpui::CaptureToastView;
-use crate::ui::widgets::{
-    accent_button, bind_text_input_keys, modal_backdrop, section_card, status_badge, styled_button,
-    usage_tooltip, TextInput,
-};
-use crate::ui::{
-    apply_theme_with_custom, configure_fonts, rgb_u8, rgba_u8, win32_window, AppPalette,
-};
-use crate::uploader::http_client::{track_upload, UploadTransfer};
-use crate::uploader::oauth::OAuthSession;
+use crate::ui::capture_overlay_gpui::CapturePurpose;
+use crate::ui::dashboard::DashboardView;
+use crate::ui::editor_page::EditorSession;
+use crate::ui::viewer_page::ViewerState;
+use crate::ui::gpui_image::ThumbnailCache;
+use crate::ui::win32_window;
+use crate::ui::{apply_theme_preset_with_custom, AppPalette};
 use crate::uploader::queue::UploadPreferences;
+use crate::uploader::oauth::OAuthSession;
 use crate::uploader::{
-    delete_remote_url, download_url_to_file, format_uploaded_url, resolve_provider_for_kind,
-    run_external_cli_action, shorten_url_with_credentials, upload_file_with_settings,
-    OAuthProvider, UploadContentKind, UploadOutcome, UploadQueueManager, UploaderProvider,
-    UrlShortenerProvider, UrlShortenerSettings, WatchFolderHit, WatchFolderTracker,
+    OAuthProvider, UploadQueueManager, UploaderProvider, WatchFolderTracker,
 };
 use crossbeam_channel::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context,
-    Entity, FontWeight, MouseButton, Point, QuitMode, Size, Subscription, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity,
+    Point, QuitMode, Size, TaskExt as _, TitlebarOptions, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions,
 };
-use image::{ImageFormat, RgbaImage};
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use image::RgbaImage;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -81,9 +56,8 @@ pub enum DashboardPage {
 /// Sub-tab of the GPUI Tools & Utilities workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsTab {
-    UploadQueue,
-    Effects,
     QrCode,
+    Effects,
     Colors,
     Combine,
     Split,
@@ -94,8 +68,56 @@ pub enum ToolsTab {
     CodeShot,
     DnsChanger,
     Network,
+    AutoCapture,
     BackgroundRemover,
     PhotoEditor,
+    UploadQueue,
+}
+
+impl ToolsTab {
+    /// Returns all tools tabs in sidebar display order.
+    pub fn all() -> &'static [ToolsTab] {
+        &[
+            ToolsTab::QrCode,
+            ToolsTab::Effects,
+            ToolsTab::Colors,
+            ToolsTab::Combine,
+            ToolsTab::Split,
+            ToolsTab::BatchConvert,
+            ToolsTab::HashCheck,
+            ToolsTab::DirIndexer,
+            ToolsTab::Ocr,
+            ToolsTab::CodeShot,
+            ToolsTab::DnsChanger,
+            ToolsTab::Network,
+            ToolsTab::AutoCapture,
+            ToolsTab::BackgroundRemover,
+            ToolsTab::PhotoEditor,
+            ToolsTab::UploadQueue,
+        ]
+    }
+
+    /// Human-readable tab label.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolsTab::QrCode => "QR Code",
+            ToolsTab::Effects => "Image Effects",
+            ToolsTab::Colors => "Color Tools",
+            ToolsTab::Combine => "Image Combiner",
+            ToolsTab::Split => "Image Splitter",
+            ToolsTab::BatchConvert => "Batch Convert",
+            ToolsTab::HashCheck => "Hash Checker",
+            ToolsTab::DirIndexer => "Directory Index",
+            ToolsTab::Ocr => "OCR Text",
+            ToolsTab::CodeShot => "Code Shot",
+            ToolsTab::DnsChanger => "DNS Changer",
+            ToolsTab::Network => "Network Adapters",
+            ToolsTab::AutoCapture => "Auto Capture",
+            ToolsTab::BackgroundRemover => "Background Remover",
+            ToolsTab::PhotoEditor => "Photo Editor",
+            ToolsTab::UploadQueue => "Upload Queue",
+        }
+    }
 }
 
 /// Sub-tab of the GPUI Settings workspace.
@@ -109,6 +131,32 @@ pub enum SettingsTab {
     Updates,
 }
 
+impl SettingsTab {
+    /// Returns all settings tabs in display order.
+    pub fn all() -> &'static [SettingsTab] {
+        &[
+            SettingsTab::General,
+            SettingsTab::Image,
+            SettingsTab::VideoAudio,
+            SettingsTab::Uploaders,
+            SettingsTab::McpControl,
+            SettingsTab::Updates,
+        ]
+    }
+
+    /// Human-readable tab label.
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General & Output",
+            SettingsTab::Image => "Image & GIF",
+            SettingsTab::VideoAudio => "Video & Audio",
+            SettingsTab::Uploaders => "Uploaders & Watch",
+            SettingsTab::McpControl => "MCP / IPC",
+            SettingsTab::Updates => "Updates & FFmpeg",
+        }
+    }
+}
+
 /// Display style for the capture history page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryViewMode {
@@ -116,23 +164,80 @@ pub enum HistoryViewMode {
     List,
 }
 
+/// Sort order for the capture history page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WakeSignal {
+pub enum HistorySortOrder {
+    Newest,
+    Oldest,
+    Largest,
+    Name,
+}
+
+impl HistorySortOrder {
+    /// Returns all sort orders.
+    pub fn all() -> &'static [HistorySortOrder] {
+        &[
+            HistorySortOrder::Newest,
+            HistorySortOrder::Oldest,
+            HistorySortOrder::Largest,
+            HistorySortOrder::Name,
+        ]
+    }
+
+    /// Human-readable label.
+    pub fn label(self) -> &'static str {
+        match self {
+            HistorySortOrder::Newest => "Newest first",
+            HistorySortOrder::Oldest => "Oldest first",
+            HistorySortOrder::Largest => "Largest first",
+            HistorySortOrder::Name => "File name (A-Z)",
+        }
+    }
+}
+
+/// Pending screenshot launch for the GPUI capture overlay window.
+#[derive(Clone)]
+pub struct OverlayLaunch {
+    pub id: u64,
+    pub purpose: CapturePurpose,
+    pub image: Arc<RgbaImage>,
+    pub virtual_rect: CaptureRect,
+    pub monitors: Vec<MonitorInfo>,
+    pub windows: Vec<WindowInfo>,
+}
+
+/// Data shown inside the post-capture toast window.
+#[derive(Clone)]
+pub struct ToastData {
+    pub id: u64,
+    pub entry: crate::history::HistoryEntry,
+    pub image: Arc<RgbaImage>,
+}
+
+/// Pending floating pinned-image window request.
+pub struct PinRequest {
+    pub image: RgbaImage,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeSignal {
     TrayEvent,
     HotkeyEvent,
     IpcEvent,
     ShowWindowEvent,
     BackgroundJob,
+    Tick,
     ExitRequested,
 }
 
-enum BackgroundJobResult {
+pub(crate) enum BackgroundJobResult {
     Uploaded {
         queue_id: String,
         entry_id: String,
         copy_url: bool,
         preferences: UploadPreferences,
-        outcome: Result<UploadOutcome, String>,
+        outcome: Result<crate::uploader::UploadOutcome, String>,
     },
     UrlDownloaded {
         url: String,
@@ -151,14 +256,85 @@ enum BackgroundJobResult {
     UpdateDownloaded(Result<PathBuf, String>),
     FfmpegInstalled(Result<PathBuf, String>),
     FolderArchived(Result<PathBuf, String>),
-    TrimmedMp4(Result<PostProcessResult, String>),
-    ExportedGif(Result<PostProcessResult, String>),
+    TrimmedMp4(Result<crate::recording::PostProcessResult, String>),
+    ExportedGif(Result<crate::recording::PostProcessResult, String>),
     ShortenedClipboardUrl(Result<String, String>),
     RemoteDeleted(Result<String, String>),
     OcrFinished {
         name: String,
-        result: Result<OcrExtractionResult, String>,
+        result: Result<crate::ocr::OcrExtractionResult, String>,
     },
+}
+
+/// Win32 placement commands executed on a dedicated worker thread so synchronous
+/// `WM_MOVE`/`WM_SIZE` callbacks never re-enter a borrowed GPUI `App`.
+pub(crate) enum WinOp {
+    PlaceDashboard { hwnd: isize, bounds: CaptureRect, maximized: bool, always_on_top: bool },
+    MaximizeDashboard { hwnd: isize, always_on_top: bool },
+    RestoreCentered { hwnd: isize, width: u32, height: u32, always_on_top: bool },
+    BringToForeground(isize),
+    HideWindow(isize),
+    OverlayBounds { hwnd: isize, x: i32, y: i32, width: u32, height: u32 },
+    ToastPlace { hwnd: isize, logical_w: f32, logical_h: f32 },
+    HudBounds { hwnd: isize, x: i32, y: i32, width: u32, height: u32, exclude: bool },
+    PinSetup { hwnd: isize, x: i32, y: i32, width: i32, height: i32 },
+    SetAlwaysOnTop { hwnd: isize, on_top: bool },
+    SetExcludeFromCapture { hwnd: isize, exclude: bool },
+    SetToolWindow { hwnd: isize, toolwindow: bool },
+    OpenFolder(PathBuf),
+    RevealFile(PathBuf),
+}
+
+pub(crate) fn spawn_winop_worker(rx: Receiver<WinOp>) {
+    let _ = thread::Builder::new()
+        .name("rustyshare-winops".into())
+        .spawn(move || {
+            for op in rx {
+                match op {
+                    WinOp::PlaceDashboard { hwnd, bounds, maximized, always_on_top } => {
+                        win32_window::place_dashboard(hwnd, bounds, maximized, always_on_top);
+                    }
+                    WinOp::MaximizeDashboard { hwnd, always_on_top } => {
+                        win32_window::maximize_to_work_area(hwnd, always_on_top);
+                    }
+                    WinOp::RestoreCentered { hwnd, width, height, always_on_top } => {
+                        win32_window::restore_centered_window(hwnd, width, height, always_on_top);
+                    }
+                    WinOp::BringToForeground(hwnd) => win32_window::bring_to_foreground(hwnd),
+                    WinOp::HideWindow(hwnd) => win32_window::hide_window(hwnd),
+                    WinOp::OverlayBounds { hwnd, x, y, width, height } => {
+                        win32_window::set_overlay_window_bounds(hwnd, x, y, width, height);
+                    }
+                    WinOp::ToastPlace { hwnd, logical_w, logical_h } => {
+                        win32_window::show_notification_window_bottom_right(hwnd, logical_w, logical_h);
+                    }
+                    WinOp::HudBounds { hwnd, x, y, width, height, exclude } => {
+                        win32_window::set_exclude_from_capture(hwnd, exclude);
+                        win32_window::set_hud_window_bounds(hwnd, x, y, width, height);
+                    }
+                    WinOp::PinSetup { hwnd, x, y, width, height } => {
+                        win32_window::set_window_always_on_top(hwnd, true);
+                        win32_window::set_exclude_from_capture(hwnd, true);
+                        win32_window::set_toolwindow_style(hwnd, true);
+                        win32_window::set_hud_window_bounds(hwnd, x, y, width as u32, height as u32);
+                    }
+                    WinOp::SetAlwaysOnTop { hwnd, on_top } => {
+                        win32_window::set_window_always_on_top(hwnd, on_top);
+                    }
+                    WinOp::SetExcludeFromCapture { hwnd, exclude } => {
+                        win32_window::set_exclude_from_capture(hwnd, exclude);
+                    }
+                    WinOp::SetToolWindow { hwnd, toolwindow } => {
+                        win32_window::set_toolwindow_style(hwnd, toolwindow);
+                    }
+                    WinOp::OpenFolder(dir) => {
+                        let _ = std::fs::create_dir_all(&dir);
+                        win32_window::open_path_in_explorer(&dir);
+                    }
+                    WinOp::RevealFile(path) => win32_window::reveal_file_in_explorer(&path),
+                }
+            }
+        });
 }
 
 /// Pending video recording delayed by the configured countdown.
@@ -205,32 +381,74 @@ pub fn run_gpui_app(
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            configure_fonts(cx);
-            bind_text_input_keys(cx);
+            crate::ui::configure_fonts(cx);
+            crate::ui::widgets::bind_text_input_keys(cx);
 
             let (wake_tx, wake_rx) = async_channel::unbounded::<WakeSignal>();
             let app_exited = Arc::new(AtomicBool::new(false));
+            let (winop_tx, winop_rx) = crossbeam_channel::unbounded::<WinOp>();
+            spawn_winop_worker(winop_rx);
+
             let core = cx.new(|_| {
                 RustyShareCore::new(
                     start_minimized_override,
                     pending_startup_cli,
                     wake_tx.clone(),
                     Arc::clone(&app_exited),
+                    winop_tx,
                 )
             });
 
-            let start_minimized = core.read(cx).settings.start_minimized_to_tray;
+            // Periodic timer thread driving delayed capture, auto capture, HUD repaint, watch folders.
+            {
+                let tx = wake_tx.clone();
+                let fast = Arc::clone(&core.read(cx).tick_fast);
+                let exited = Arc::clone(&app_exited);
+                let _ = thread::Builder::new()
+                    .name("rustyshare-ticker".into())
+                    .spawn(move || {
+                        while !exited.load(Ordering::Acquire) {
+                            let dur = if fast.load(Ordering::Relaxed) {
+                                Duration::from_millis(100)
+                            } else {
+                                Duration::from_millis(500)
+                            };
+                            thread::sleep(dur);
+                            let _ = tx.try_send(WakeSignal::Tick);
+                        }
+                    });
+            }
+
             let window_closed_sub = cx.on_window_closed({
                 let core = core.clone();
                 move |cx, window_id| {
                     core.update(cx, |core, cx| {
-                        let matches_dashboard = core
-                            .dashboard_window
-                            .as_ref()
-                            .is_some_and(|handle| handle.window_id() == window_id);
-                        if matches_dashboard {
+                        let mut changed = false;
+                        if core.dashboard_window.is_some_and(|h| h.window_id() == window_id) {
                             core.dashboard_window = None;
                             core.dashboard_hwnd = None;
+                            changed = true;
+                        }
+                        if core.overlay_window.is_some_and(|h| h.window_id() == window_id) {
+                            core.overlay_window = None;
+                            core.overlay_hwnd = None;
+                            changed = true;
+                            if !core.exiting {
+                                core.cancel_capture_overlay();
+                            }
+                        }
+                        if core.toast_window.is_some_and(|h| h.window_id() == window_id) {
+                            core.toast_window = None;
+                            core.toast_hwnd = None;
+                            core.toast_shown_id = None;
+                            changed = true;
+                        }
+                        if core.hud_window.is_some_and(|h| h.window_id() == window_id) {
+                            core.hud_window = None;
+                            core.hud_hwnd = None;
+                            changed = true;
+                        }
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -240,19 +458,20 @@ pub fn run_gpui_app(
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let _window_closed_guard = window_closed_sub;
 
-                if !start_minimized {
+                if !start_minimized_override {
                     if let Err(err) = open_or_focus_dashboard(&core, cx).await {
                         log::error!("Failed to open initial GPUI dashboard: {err:#}");
                     }
                 } else {
-                    log::info!(
-                        "RustyShare GPUI shell started minimized in tray (0 windows open)"
-                    );
+                    log::info!("RustyShare GPUI started minimized in tray (0 windows open)");
                 }
 
                 let has_cli = cx.update(|cx| core.read(cx).pending_startup_cli.is_some());
                 if has_cli {
                     process_startup_cli(&core, cx).await;
+                }
+                if let Err(err) = sync_windows(&core, cx).await {
+                    log::error!("Window sync error: {err:#}");
                 }
 
                 while let Ok(first_signal) = wake_rx.recv().await {
@@ -261,19 +480,24 @@ pub fn run_gpui_app(
                         signals.push(extra);
                     }
 
-                    let mut exit_now = signals.contains(&WakeSignal::ExitRequested);
-                    if !exit_now {
-                        exit_now = handle_wake_batch(&core, &signals, cx).await;
-                    }
+                    let exit_now = if signals.contains(&WakeSignal::ExitRequested) {
+                        true
+                    } else {
+                        cx.update(|cx| {
+                            core.update(cx, |core, cx| core.process_signals(&signals, cx))
+                        })
+                    };
 
                     if exit_now {
                         cx.update(|cx| {
-                            core.update(cx, |core, _| {
-                                core.shutdown();
-                            });
+                            core.update(cx, |core, _| core.shutdown());
                             cx.quit();
                         });
                         break;
+                    }
+
+                    if let Err(err) = sync_windows(&core, cx).await {
+                        log::error!("Window sync error: {err:#}");
                     }
                 }
                 anyhow::Ok(())
@@ -282,112 +506,684 @@ pub fn run_gpui_app(
         });
 }
 
-struct RustyShareCore {
-    settings: AppSettings,
-    palette: AppPalette,
-    history: HistoryStore,
-    recorder: RecordingManager,
-    tray: Option<TrayController>,
-    hotkey_mgr: Option<HotkeyManager>,
-    ipc_server: Option<IpcServer>,
-    ipc_tx: Sender<PendingIpcCommand>,
+/// Processes any `--upload` or `--edit` path supplied on cold startup.
+async fn process_startup_cli(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) {
+    let action = cx.update(|cx| core.update(cx, |core, _| core.pending_startup_cli.take()));
+    let Some((is_upload, path)) = action else {
+        return;
+    };
+    if is_upload {
+        cx.update(|cx| {
+            core.update(cx, |core, cx| {
+                match core.ingest_external_file(&path, true) {
+                    Ok(entry) => core.set_status(format!("Uploading {}", entry.file_name)),
+                    Err(err) => core.set_status(format!("Upload failed: {err}")),
+                }
+                cx.notify();
+            });
+        });
+    } else {
+        cx.update(|cx| {
+            core.update(cx, |core, cx| {
+                core.open_image_file_in_editor(&path);
+                cx.notify();
+            });
+        });
+        if let Err(err) = open_or_focus_dashboard(core, cx).await {
+            log::error!("Failed to open dashboard for --edit: {err:#}");
+        }
+    }
+}
+
+/// Opens the GPUI dashboard window if closed, or focuses and restores it if already open.
+pub(crate) async fn open_or_focus_dashboard(
+    core: &Entity<RustyShareCore>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let (existing, hwnd_opt, always_on_top, saved, is_maximized, winop_tx) = cx.update(|cx| {
+        let c = core.read(cx);
+        (
+            c.dashboard_window,
+            c.dashboard_hwnd,
+            c.settings.always_on_top,
+            c.saved_window_layout.dashboard,
+            c.is_dashboard_maximized,
+            c.winop_tx.clone(),
+        )
+    });
+
+    if let Some(handle) = existing {
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        });
+        if let Some(raw_hwnd) = hwnd_opt {
+            if let Some(placement) = saved {
+                let _ = winop_tx.send(WinOp::PlaceDashboard {
+                    hwnd: raw_hwnd,
+                    bounds: placement.bounds,
+                    maximized: placement.maximized || is_maximized,
+                    always_on_top,
+                });
+            } else {
+                let _ = winop_tx.send(WinOp::BringToForeground(raw_hwnd));
+            }
+        }
+        return Ok(());
+    }
+
+    let (work_x, work_y, work_w, work_h) = win32_window::get_primary_monitor_work_area_logical();
+    let default_bounds = Bounds {
+        origin: Point {
+            x: px(work_x),
+            y: px(work_y),
+        },
+        size: Size {
+            width: px(work_w),
+            height: px(work_h),
+        },
+    };
+    let window_bounds = if is_maximized {
+        WindowBounds::Maximized(default_bounds)
+    } else {
+        WindowBounds::Windowed(default_bounds)
+    };
+
+    let options = WindowOptions {
+        window_bounds: Some(window_bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some(concat!("RustyShare v", env!("CARGO_PKG_VERSION")).into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        window_min_size: Some(size(px(860.0), px(560.0))),
+        ..Default::default()
+    };
+
+    let core_for_view = core.clone();
+    let core_for_close = core.clone();
+    let handle: WindowHandle<DashboardView> = cx
+        .open_window(options, move |window, cx| {
+            let core_close = core_for_close.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                core_close.update(cx, |core, _| {
+                    core.is_dashboard_maximized = window.is_maximized();
+                    core.remember_dashboard_placement();
+                    if !core.settings.close_to_tray && !core.exiting {
+                        core.request_exit();
+                    }
+                });
+                true
+            });
+            cx.new(|cx| DashboardView::new(core_for_view.clone(), cx))
+        })
+        .await?;
+
+    let any_handle: AnyWindowHandle = handle.into();
+    cx.update(|cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            let hwnd = win32_window::extract_hwnd(window);
+            core.update(cx, |core, cx| {
+                core.dashboard_window = Some(any_handle);
+                core.dashboard_hwnd = hwnd;
+                core.show_window_requested = false;
+                cx.notify();
+            });
+            window.activate_window();
+        });
+        anyhow::Ok(())
+    })?;
+
+    if let Some(raw_hwnd) = cx.update(|cx| core.read(cx).dashboard_hwnd) {
+        if let Some(placement) = saved {
+            let _ = winop_tx.send(WinOp::PlaceDashboard {
+                hwnd: raw_hwnd,
+                bounds: placement.bounds,
+                maximized: placement.maximized || is_maximized,
+                always_on_top,
+            });
+        } else if is_maximized {
+            let _ = winop_tx.send(WinOp::MaximizeDashboard { hwnd: raw_hwnd, always_on_top });
+        } else {
+            let _ = winop_tx.send(WinOp::RestoreCentered {
+                hwnd: raw_hwnd,
+                width: 1200,
+                height: 780,
+                always_on_top,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reconciles auxiliary GPUI windows (overlay, toast, recording HUD, pinned snips) with core state.
+pub(crate) async fn sync_windows(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    // 1. Dashboard show requests (tray/hotkey/IPC).
+    let show_req = cx.update(|cx| {
+        let req = core.read(cx).show_window_requested;
+        if req {
+            core.update(cx, |c, _| c.show_window_requested = false);
+        }
+        req
+    });
+    if show_req {
+        open_or_focus_dashboard(core, cx).await?;
+    }
+
+    // 2. Capture overlay launch.
+    let launch = cx.update(|cx| core.update(cx, |c, _| c.overlay_launch.take()));
+    if let Some(launch) = launch {
+        open_overlay_window(core, launch, cx).await?;
+    }
+
+    // 3. Toast window.
+    sync_toast_window(core, cx).await?;
+
+    // 4. Recording HUD / countdown window.
+    sync_hud_window(core, cx).await?;
+
+    // 5. Pinned snip windows.
+    loop {
+        let pin = cx.update(|cx| core.update(cx, |c, _| c.pending_pins.pop_front()));
+        let Some(pin) = pin else { break };
+        open_pin_window(core, pin, cx).await?;
+    }
+
+    Ok(())
+}
+
+async fn open_overlay_window(
+    core: &Entity<RustyShareCore>,
+    launch: OverlayLaunch,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let vr = launch.virtual_rect;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(vr.x as f32), px(vr.y as f32)),
+            size: size(px(vr.width.max(64) as f32), px(vr.height.max(64) as f32)),
+        })),
+        titlebar: None,
+        kind: WindowKind::PopUp,
+        focus: true,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let core_for_view = core.clone();
+    let handle: WindowHandle<crate::ui::capture_overlay_gpui::CaptureOverlayView> = cx
+        .open_window(options, move |_window, cx| {
+            cx.new(|cx| {
+                crate::ui::capture_overlay_gpui::CaptureOverlayView::new(
+                    core_for_view.clone(),
+                    launch,
+                    cx,
+                )
+            })
+        })
+        .await?;
+    let any_handle: AnyWindowHandle = handle.into();
+    let hwnd = cx.update(|cx| {
+        let mut out = None;
+        let _ = handle.update(cx, |_, window, cx| {
+            out = win32_window::extract_hwnd(window);
+            window.activate_window();
+            core.update(cx, |core, cx| {
+                core.overlay_window = Some(any_handle);
+                core.overlay_hwnd = out;
+                cx.notify();
+            });
+        });
+        out
+    });
+    let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
+    if let Some(hwnd) = hwnd {
+        let _ = winop_tx.send(WinOp::OverlayBounds {
+            hwnd,
+            x: vr.x,
+            y: vr.y,
+            width: vr.width,
+            height: vr.height,
+        });
+    }
+    Ok(())
+}
+
+async fn sync_toast_window(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (toast, shown_id, handle) = cx.update(|cx| {
+        let c = core.read(cx);
+        (c.toast_data.clone(), c.toast_shown_id, c.toast_window)
+    });
+
+    match (&toast, handle) {
+        (Some(data), Some(_)) if shown_id == Some(data.id) => {}
+        (Some(data), existing) => {
+            if let Some(old) = existing {
+                cx.update(|cx| {
+                    let _ = old.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(40.0), px(40.0)),
+                    size: size(px(420.0), px(210.0)),
+                })),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                focus: false,
+                show: true,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            };
+            let core_view = core.clone();
+            let data_for_view = data.clone();
+            let new_handle: WindowHandle<crate::ui::toast_window_gpui::CaptureToastView> = cx
+                .open_window(options, move |window, cx| {
+                    cx.new(|cx| {
+                        crate::ui::toast_window_gpui::CaptureToastView::new(
+                            core_view.clone(),
+                            data_for_view.clone(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .await?;
+            let any_handle: AnyWindowHandle = new_handle.into();
+            let hwnd = cx.update(|cx| {
+                let mut out = None;
+                let _ = new_handle.update(cx, |_, window, cx| {
+                    out = win32_window::extract_hwnd(window);
+                    core.update(cx, |core, cx| {
+                        core.toast_window = Some(any_handle);
+                        core.toast_hwnd = out;
+                        core.toast_shown_id = Some(data.id);
+                        cx.notify();
+                    });
+                });
+                out
+            });
+            let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
+            if let Some(hwnd) = hwnd {
+                let _ = winop_tx.send(WinOp::ToastPlace {
+                    hwnd,
+                    logical_w: 420.0,
+                    logical_h: 210.0,
+                });
+            }
+        }
+        (None, Some(old)) => {
+            cx.update(|cx| {
+                let _ = old.update(cx, |_, window, _| window.remove_window());
+                core.update(cx, |core, cx| {
+                    core.toast_window = None;
+                    core.toast_hwnd = None;
+                    core.toast_shown_id = None;
+                    cx.notify();
+                });
+            });
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+async fn sync_hud_window(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (needed, handle, countdown, mode, hwnd) = cx.update(|cx| {
+        let c = core.read(cx);
+        (
+            c.recorder.is_recording() || c.pending_video_countdown.is_some(),
+            c.hud_window,
+            c.pending_video_countdown.is_some(),
+            c.recorder.state().map(|s| s.mode),
+            c.hud_hwnd,
+        )
+    });
+
+    if needed && handle.is_none() {
+        let (w, h) = if countdown {
+            (270.0, 185.0)
+        } else {
+            match mode.unwrap_or(RecordingMode::Video) {
+                RecordingMode::Video => (640.0, 46.0),
+                RecordingMode::Audio => (480.0, 46.0),
+                RecordingMode::Gif => (300.0, 46.0),
+            }
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(60.0), px(60.0)),
+                size: size(px(w), px(h)),
+            })),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let core_view = core.clone();
+        let new_handle: WindowHandle<crate::ui::hud_window_gpui::RecordingHudView> = cx
+            .open_window(options, move |_window, cx| {
+                cx.new(|cx| {
+                    crate::ui::hud_window_gpui::RecordingHudView::new(core_view.clone(), cx)
+                })
+            })
+            .await?;
+        let any_handle: AnyWindowHandle = new_handle.into();
+        let hwnd = cx.update(|cx| {
+            let mut out = None;
+            let _ = new_handle.update(cx, |_, window, cx| {
+                out = win32_window::extract_hwnd(window);
+                core.update(cx, |core, cx| {
+                    core.hud_window = Some(any_handle);
+                    core.hud_hwnd = out;
+                    cx.notify();
+                });
+            });
+            out
+        });
+        if let Some(hwnd) = hwnd {
+            send_hud_bounds(core, hwnd, countdown, mode, cx);
+        }
+    } else if needed {
+        if let Some(hwnd) = hwnd {
+            send_hud_bounds(core, hwnd, countdown, mode, cx);
+        }
+    } else if let Some(old) = handle {
+        cx.update(|cx| {
+            let _ = old.update(cx, |_, window, _| window.remove_window());
+            core.update(cx, |core, cx| {
+                core.hud_window = None;
+                core.hud_hwnd = None;
+                cx.notify();
+            });
+        });
+    }
+    Ok(())
+}
+
+fn send_hud_bounds(
+    core: &Entity<RustyShareCore>,
+    hwnd: isize,
+    countdown: bool,
+    mode: Option<RecordingMode>,
+    cx: &mut AsyncApp,
+) {
+    let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
+    if countdown {
+        let (rect, w, h) = cx.update(|cx| {
+            let c = core.read(cx);
+            let rect = c.pending_video_countdown.as_ref().map(|cd| cd.rect).unwrap_or_else(get_primary_monitor_rect);
+            (rect, 270i32, 185i32)
+        });
+        let mon = enumerate_monitors()
+            .into_iter()
+            .find(|m| m.rect.contains_point(rect.x + (rect.width / 2) as i32, rect.y + (rect.height / 2) as i32))
+            .map_or_else(get_primary_monitor_rect, |m| m.rect);
+        let x = mon.x + (mon.width as i32 - w) / 2;
+        let y = mon.y + (mon.height as i32 - h) / 2;
+        let _ = winop_tx.send(WinOp::HudBounds { hwnd, x, y, width: w as u32, height: h as u32, exclude: true });
+    } else {
+        let (w, h) = match mode.unwrap_or(RecordingMode::Video) {
+            RecordingMode::Video => (640u32, 46u32),
+            RecordingMode::Audio => (480, 46),
+            RecordingMode::Gif => (300, 46),
+        };
+        let mon = get_primary_monitor_rect();
+        let x = mon.x + (mon.width as i32 - w as i32) / 2;
+        let y = mon.y + 12;
+        let _ = winop_tx.send(WinOp::HudBounds { hwnd, x, y, width: w, height: h, exclude: true });
+    }
+}
+
+async fn open_pin_window(
+    core: &Entity<RustyShareCore>,
+    pin: PinRequest,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let img_w = pin.image.width().max(1) as f32;
+    let img_h = pin.image.height().max(1) as f32;
+    let (work_x, work_y, work_w, work_h) = win32_window::get_primary_monitor_work_area_logical();
+    let max_w = (work_w * 0.72).max(160.0);
+    let max_h = (work_h * 0.72).max(120.0);
+    let scale = (max_w / img_w).min(max_h / img_h).min(1.0);
+    let win_w = (img_w * scale).max(180.0);
+    let win_h = (img_h * scale + 28.0).max(120.0);
+    let offset_idx = cx.update(|cx| {
+        core.update(cx, |c, _| {
+            c.next_pin_offset = (c.next_pin_offset + 1) % 5;
+            c.next_pin_offset
+        })
+    });
+    let offset = offset_idx as f32 * 30.0;
+    let x = (work_x + (work_w - win_w) * 0.5 + offset - 60.0).max(work_x);
+    let y = (work_y + (work_h - win_h) * 0.5 + offset - 60.0).max(work_y);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(win_w), px(win_h)),
+        })),
+        titlebar: None,
+        kind: WindowKind::Normal,
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_min_size: Some(size(px(120.0), px(90.0))),
+        ..Default::default()
+    };
+    let core_view = core.clone();
+    let handle: WindowHandle<crate::ui::pinned_window_gpui::PinnedSnipView> = cx
+        .open_window(options, move |window, cx| {
+            let core_close = core_view.clone();
+            window.on_window_should_close(cx, move |_, _| {
+                let _ = core_close;
+                true
+            });
+            cx.new(|cx| {
+                crate::ui::pinned_window_gpui::PinnedSnipView::new(
+                    core_view.clone(),
+                    pin.title.clone(),
+                    pin.image,
+                    cx,
+                )
+            })
+        })
+        .await?;
+    let hwnd = cx.update(|cx| {
+        let mut out = None;
+        let _ = handle.update(cx, |_, window, _| {
+            out = win32_window::extract_hwnd(window);
+            window.activate_window();
+        });
+        out
+    });
+    let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
+    if let Some(hwnd) = hwnd {
+        let dpi_scale = 1.0f32;
+        let _ = winop_tx.send(WinOp::PinSetup {
+            hwnd,
+            x: (x * dpi_scale) as i32,
+            y: (y * dpi_scale) as i32,
+            width: (win_w * dpi_scale) as i32,
+            height: (win_h * dpi_scale) as i32,
+        });
+    }
+    Ok(())
+}
+
+/// Identifies the inline text field currently being edited inside the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineEdit {
+    pub key: String,
+    pub value: String,
+    pub hint: String,
+    pub password: bool,
+}
+
+/// Target of an in-progress hotkey recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyCapture {
+    Action(HotkeyAction),
+    Workflow(String),
+}
+
+/// Central application state shared by all GPUI windows.
+pub struct RustyShareCore {
+    pub settings: AppSettings,
+    pub palette: AppPalette,
+    pub history: HistoryStore,
+    pub recorder: RecordingManager,
+    pub tray: Option<TrayController>,
+    pub hotkey_mgr: Option<HotkeyManager>,
+    pub ipc_server: Option<IpcServer>,
+    pub ipc_tx: Sender<PendingIpcCommand>,
     ipc_rx: Receiver<PendingIpcCommand>,
     ipc_wake_fn: Arc<dyn Fn() + Send + Sync>,
     _show_window_waiter: Option<win32_window::ShowWindowWaiter>,
-    wake_tx: async_channel::Sender<WakeSignal>,
+    pub(crate) wake_tx: async_channel::Sender<WakeSignal>,
     app_exited: Arc<AtomicBool>,
-    dashboard_window: Option<AnyWindowHandle>,
-    dashboard_hwnd: Option<isize>,
-    dashboard_page: DashboardPage,
-    is_dashboard_maximized: bool,
+    pub winop_tx: Sender<WinOp>,
+    pub tick_fast: Arc<AtomicBool>,
+    // Windows
+    pub dashboard_window: Option<AnyWindowHandle>,
+    pub dashboard_hwnd: Option<isize>,
+    pub dashboard_page: DashboardPage,
+    pub is_dashboard_maximized: bool,
     saved_window_layout: WindowLayout,
-    show_about_dialog: bool,
-    status_message: Option<String>,
-    available_update: Option<UpdateCheckInfo>,
-    bg_job_tx: Sender<BackgroundJobResult>,
+    pub show_about_dialog: bool,
+    pub show_theme_picker: bool,
+    pub status_message: Option<(String, Instant)>,
+    pub available_update: Option<UpdateCheckInfo>,
+    pub(crate) bg_job_tx: Sender<BackgroundJobResult>,
     bg_job_rx: Receiver<BackgroundJobResult>,
-    pending_startup_cli: Option<(bool, PathBuf)>,
-    exiting: bool,
-    show_window_requested: bool,
+    pub pending_startup_cli: Option<(bool, PathBuf)>,
+    pub exiting: bool,
+    pub show_window_requested: bool,
     // Auxiliary windows
-    overlay_window: Option<AnyWindowHandle>,
-    overlay_hwnd: Option<isize>,
-    overlay_opened_from_dashboard: bool,
-    toast_window: Option<AnyWindowHandle>,
-    toast_hwnd: Option<isize>,
-    hud_window: Option<AnyWindowHandle>,
-    hud_hwnd: Option<isize>,
-    next_pin_offset: usize,
-    // Capture / recording workflow state
-    capture_delay_secs: u64,
-    pending_delayed_capture: Option<(Instant, CapturePurpose)>,
-    last_capture_region: Option<CaptureRect>,
-    active_hotkey_override: Option<HotkeyTaskOverride>,
-    scrolling_rx: Option<Receiver<ScrollingCaptureUpdate>>,
-    scrolling_preview: Option<RgbaImage>,
-    auto_capture_region: Option<CaptureRect>,
-    auto_capture_next_at: Option<Instant>,
-    auto_capture_count: u32,
-    pending_recording_stop_reply: Option<Sender<IpcResponse>>,
-    recording_border: Option<crate::ui::recording_border::RecordingBorderOverlay>,
-    pending_video_countdown: Option<PendingVideoCountdown>,
+    pub overlay_window: Option<AnyWindowHandle>,
+    pub overlay_hwnd: Option<isize>,
+    pub overlay_opened_from_dashboard: bool,
+    pub overlay_hid_dashboard: bool,
+    pub overlay_launch: Option<OverlayLaunch>,
+    pub overlay_seq: u64,
+    pub toast_window: Option<AnyWindowHandle>,
+    pub toast_hwnd: Option<isize>,
+    pub toast_data: Option<ToastData>,
+    pub toast_shown_id: Option<u64>,
+    pub toast_hide_at: Option<Instant>,
+    pub toast_seq: u64,
+    pub hud_window: Option<AnyWindowHandle>,
+    pub hud_hwnd: Option<isize>,
+    pub next_pin_offset: usize,
+    pub pending_pins: VecDeque<PinRequest>,
+    // Capture / recording workflow
+    pub capture_delay_secs: u64,
+    pub pending_delayed_capture: Option<(Instant, CapturePurpose)>,
+    pub last_capture_region: Option<CaptureRect>,
+    pub active_hotkey_override: Option<HotkeyTaskOverride>,
+    pub scrolling_rx: Option<Receiver<crate::capture::ScrollingCaptureUpdate>>,
+    pub scrolling_preview: Option<RgbaImage>,
+    pub auto_capture_region: Option<CaptureRect>,
+    pub auto_capture_next_at: Option<Instant>,
+    pub auto_capture_count: u32,
+    pub pending_recording_stop_reply: Option<Sender<IpcResponse>>,
+    pub recording_border: Option<crate::ui::recording_border::RecordingBorderOverlay>,
+    pub pending_video_countdown: Option<PendingVideoCountdown>,
     // Uploads and watch folders
-    upload_queue: UploadQueueManager,
-    pending_uploads: VecDeque<PendingUpload>,
-    upload_results: VecDeque<(String, String)>,
+    pub upload_queue: UploadQueueManager,
+    pub pending_uploads: VecDeque<PendingUpload>,
+    pub upload_results: VecDeque<(String, String)>,
     watch_tracker: WatchFolderTracker,
     next_watch_poll_at: Instant,
     next_history_check_at: Instant,
-    // Modals and panel state
-    upload_text_modal: Option<String>,
-    upload_url_modal: Option<String>,
-    oauth_modal: Option<(OAuthProvider, String, String)>,
-    after_capture_menu: Option<(HistoryEntry, RgbaImage)>,
-    show_ocr_dialog: bool,
-    ocr_busy: bool,
-    ocr_source_name: String,
-    ocr_result: Option<Result<OcrExtractionResult, String>>,
-    update_downloading: bool,
-    ffmpeg_installing: bool,
-    downloaded_update: Option<PathBuf>,
-    history_view_mode: HistoryViewMode,
-    history_search: String,
-    history_selected: std::collections::HashSet<String>,
-    history_show_favorites: bool,
-    settings_tab: SettingsTab,
-    tools_tab: ToolsTab,
-    tools_status: Option<String>,
-    tools_qr_text: String,
-    tools_qr_image: Option<RgbaImage>,
-    tools_qr_decode: Option<Result<Vec<String>, String>>,
-    tools_preview_image: Option<RgbaImage>,
-    tools_preview_name: String,
-    tools_effect_preview: Option<RgbaImage>,
-    tools_effect_source: Option<RgbaImage>,
-    tools_combine_images: Vec<(String, RgbaImage)>,
-    tools_split_images: Vec<RgbaImage>,
-    tools_color_input: String,
-    tools_color_result: Option<crate::tools::ColorVariants>,
-    tools_hash_result: Option<Result<crate::tools::FileHashReport, String>>,
-    tools_index_html: Option<String>,
-    tools_code_text: String,
-    tools_code_title: String,
-    tools_network_adapters: Vec<String>,
-    tools_selected_adapter: usize,
-    tools_dns_status: Option<String>,
-    tools_background_image: Option<(String, RgbaImage)>,
-    tools_background_preview: Option<RgbaImage>,
-    tools_background_tolerance: u8,
-    pending_editor_image: Option<(Option<PathBuf>, RgbaImage)>,
-    editor_view: Option<Entity<crate::ui::editor_gpui::EditorCanvasView>>,
+    // Modals
+    pub upload_text_modal: Option<String>,
+    pub upload_url_modal: Option<String>,
+    pub oauth_modal: Option<(OAuthProvider, String, String)>,
+    pub after_capture_menu: Option<(crate::history::HistoryEntry, RgbaImage)>,
+    pub show_ocr_dialog: bool,
+    pub ocr_busy: bool,
+    pub ocr_source_name: String,
+    pub ocr_result: Option<Result<crate::ocr::OcrExtractionResult, String>>,
+    pub ocr_auto_copy_pending: bool,
+    pub update_downloading: bool,
+    pub ffmpeg_installing: bool,
+    pub downloaded_update: Option<PathBuf>,
+    // Inline text editing
+    pub inline_edit: Option<InlineEdit>,
+    pub edit_seq: u64,
+    pub hotkey_capture: Option<HotkeyCapture>,
+    // History page state
+    pub history_view_mode: HistoryViewMode,
+    pub history_filter: MediaFilter,
+    pub history_search: String,
+    pub history_sort: HistorySortOrder,
+    pub history_selected: HashSet<String>,
+    pub history_show_favorites: bool,
+    pub history_thumbs: ThumbnailCache,
+    pub history_tag_edit: Option<(String, String)>,
+    pub history_limit: usize,
+    // Settings page state
+    pub settings_tab: SettingsTab,
+    // Tools page state
+    pub tools_tab: ToolsTab,
+    pub tools_status: Option<String>,
+    pub tools_qr_text: String,
+    pub tools_qr_image: Option<RgbaImage>,
+    pub tools_qr_decode: Option<Result<Vec<String>, String>>,
+    pub tools_preview_image: Option<RgbaImage>,
+    pub tools_preview_name: String,
+    pub tools_effect_source: Option<RgbaImage>,
+    pub tools_effect_preview: Option<RgbaImage>,
+    pub tools_combine_images: Vec<(String, RgbaImage)>,
+    pub tools_split_images: Vec<(String, RgbaImage)>,
+    pub tools_color_rgb: [u8; 3],
+    pub tools_color_history: Vec<[u8; 3]>,
+    pub tools_hash_result: Option<Result<crate::tools::FileHashReport, String>>,
+    pub tools_index_html: Option<String>,
+    pub tools_code_text: String,
+    pub tools_code_title: String,
+    pub tools_code_dark: bool,
+    pub tools_network_adapters: Vec<String>,
+    pub tools_selected_adapter: usize,
+    pub tools_dns_status: Option<String>,
+    pub tools_background_image: Option<(String, RgbaImage)>,
+    pub tools_background_preview: Option<RgbaImage>,
+    pub tools_background_tolerance: u8,
+    pub tools_photo_source: Option<(String, RgbaImage)>,
+    pub tools_photo_preview: Option<RgbaImage>,
+    pub tools_photo_brightness: i32,
+    pub tools_photo_contrast: f32,
+    pub tools_photo_blur: f32,
+    pub tools_photo_grayscale: bool,
+    pub tools_photo_sepia: bool,
+    pub tools_photo_invert: bool,
+    pub tools_ui: crate::ui::tools_page::ToolsUiState,
+    // Viewer & editor sessions
+    pub viewer: Option<ViewerState>,
+    pub editor: Option<EditorSession>,
 }
 
 impl RustyShareCore {
-    fn new(
+    pub(crate) fn new(
         start_minimized_override: bool,
         pending_startup_cli: Option<(bool, PathBuf)>,
         wake_tx: async_channel::Sender<WakeSignal>,
         app_exited: Arc<AtomicBool>,
+        winop_tx: Sender<WinOp>,
     ) -> Self {
         let mut settings = AppSettings::load();
         if start_minimized_override {
@@ -395,7 +1191,7 @@ impl RustyShareCore {
         }
         let saved_window_layout = settings.window_layout.clone();
         let is_dashboard_maximized = saved_window_layout.dashboard.is_none_or(|d| d.maximized);
-        let palette = apply_theme_with_custom(settings.theme, Some(&settings.custom_theme));
+        let palette = apply_theme_preset_with_custom(settings.effective_preset(), Some(&settings.custom_theme));
 
         let tx_show = wake_tx.clone();
         let show_window_waiter = win32_window::ShowWindowEvent::create_default().and_then(|ev| {
@@ -445,7 +1241,7 @@ impl RustyShareCore {
             let _ = tx_ipc_wake.try_send(WakeSignal::IpcEvent);
         });
         let ipc_server = if settings.mcp_ipc_enabled {
-            match IpcServer::start(settings.mcp_ipc_port, ipc_tx, ipc_wake_fn) {
+            match IpcServer::start(settings.mcp_ipc_port, ipc_tx.clone(), Arc::clone(&ipc_wake_fn)) {
                 Ok(srv) => Some(srv),
                 Err(err) => {
                     log::warn!("Failed to start MCP IPC server: {err}");
@@ -477,6 +1273,7 @@ impl RustyShareCore {
             settings.start_minimized_to_tray
         );
 
+        let tick_fast = Arc::new(AtomicBool::new(false));
         Self {
             settings,
             palette,
@@ -485,87 +1282,247 @@ impl RustyShareCore {
             tray,
             hotkey_mgr,
             ipc_server,
+            ipc_tx,
             ipc_rx,
+            ipc_wake_fn,
             _show_window_waiter: show_window_waiter,
             wake_tx,
             app_exited,
+            winop_tx,
+            tick_fast,
             dashboard_window: None,
             dashboard_hwnd: None,
             dashboard_page: DashboardPage::Home,
             is_dashboard_maximized,
             saved_window_layout,
             show_about_dialog: false,
+            show_theme_picker: false,
             status_message: None,
             available_update: None,
+            bg_job_tx,
             bg_job_rx,
             pending_startup_cli,
             exiting: false,
+            show_window_requested: false,
+            overlay_window: None,
+            overlay_hwnd: None,
+            overlay_opened_from_dashboard: false,
+            overlay_hid_dashboard: false,
+            overlay_launch: None,
+            overlay_seq: 0,
+            toast_window: None,
+            toast_hwnd: None,
+            toast_data: None,
+            toast_shown_id: None,
+            toast_hide_at: None,
+            toast_seq: 0,
+            hud_window: None,
+            hud_hwnd: None,
+            next_pin_offset: 0,
+            pending_pins: VecDeque::new(),
+            capture_delay_secs: 0,
+            pending_delayed_capture: None,
+            last_capture_region: None,
+            active_hotkey_override: None,
+            scrolling_rx: None,
+            scrolling_preview: None,
+            auto_capture_region: None,
+            auto_capture_next_at: None,
+            auto_capture_count: 0,
+            pending_recording_stop_reply: None,
+            recording_border: None,
+            pending_video_countdown: None,
+            upload_queue: UploadQueueManager::new(),
+            pending_uploads: VecDeque::new(),
+            upload_results: VecDeque::new(),
+            watch_tracker: WatchFolderTracker::new(),
+            next_watch_poll_at: Instant::now() + Duration::from_secs(2),
+            next_history_check_at: Instant::now() + Duration::from_secs(2),
+            upload_text_modal: None,
+            upload_url_modal: None,
+            oauth_modal: None,
+            after_capture_menu: None,
+            show_ocr_dialog: false,
+            ocr_busy: false,
+            ocr_source_name: String::new(),
+            ocr_result: None,
+            ocr_auto_copy_pending: false,
+            update_downloading: false,
+            ffmpeg_installing: false,
+            downloaded_update: None,
+            inline_edit: None,
+            edit_seq: 0,
+            hotkey_capture: None,
+            history_view_mode: HistoryViewMode::Grid,
+            history_filter: MediaFilter::All,
+            history_search: String::new(),
+            history_sort: HistorySortOrder::Newest,
+            history_selected: HashSet::new(),
+            history_show_favorites: false,
+            history_thumbs: ThumbnailCache::new(),
+            history_tag_edit: None,
+            history_limit: 120,
+            settings_tab: SettingsTab::General,
+            tools_tab: ToolsTab::QrCode,
+            tools_status: None,
+            tools_qr_text: "https://github.com/fmoghaddampoor/RustyShare".to_string(),
+            tools_qr_image: None,
+            tools_qr_decode: None,
+            tools_preview_image: None,
+            tools_preview_name: String::new(),
+            tools_effect_source: None,
+            tools_effect_preview: None,
+            tools_combine_images: Vec::new(),
+            tools_split_images: Vec::new(),
+            tools_color_rgb: [47, 124, 246],
+            tools_color_history: vec![[47, 124, 246], [235, 64, 52], [48, 164, 108], [250, 204, 21]],
+            tools_hash_result: None,
+            tools_index_html: None,
+            tools_code_text: "fn main() {\n    println!(\"Hello, RustyShare!\");\n}".to_string(),
+            tools_code_title: "main.rs".to_string(),
+            tools_code_dark: true,
+            tools_network_adapters: Vec::new(),
+            tools_selected_adapter: 0,
+            tools_dns_status: None,
+            tools_background_image: None,
+            tools_background_preview: None,
+            tools_background_tolerance: 32,
+            tools_photo_source: None,
+            tools_photo_preview: None,
+            tools_photo_brightness: 0,
+            tools_photo_contrast: 1.0,
+            tools_photo_blur: 0.0,
+            tools_photo_grayscale: false,
+            tools_photo_sepia: false,
+            tools_photo_invert: false,
+            tools_ui: crate::ui::tools_page::ToolsUiState::default(),
+            viewer: None,
+            editor: None,
         }
     }
 
-    fn toggle_theme(&mut self) {
-        self.settings.theme = match self.settings.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
-        self.palette =
-            apply_theme_with_custom(self.settings.theme, Some(&self.settings.custom_theme));
+    /// Updates the transient status banner text.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+    }
+
+    /// Saves settings, reporting failures through the status banner.
+    pub fn persist_settings(&mut self) {
         if let Err(err) = self.settings.save() {
-            log::warn!("Failed to persist theme toggle: {err}");
+            self.set_status(format!("Could not save settings: {err}"));
         }
     }
 
-    fn set_status(&mut self, msg: impl Into<String>) {
-        self.status_message = Some(msg.into());
+    /// Toggles between the default dark (Graphite) and light (Snow) themes.
+    pub fn toggle_theme(&mut self) {
+        let next = if self.settings.effective_preset().is_dark() {
+            ThemePreset::Snow
+        } else {
+            ThemePreset::Graphite
+        };
+        self.set_theme_preset(next);
     }
 
-    fn request_exit(&mut self) {
+    /// Selects a named theme preset, refreshes the palette, and persists settings.
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.settings.set_theme_preset(preset);
+        self.refresh_palette();
+        self.persist_settings();
+    }
+
+    /// Rebuilds the palette after the theme or custom theme colors changed.
+    pub fn refresh_palette(&mut self) {
+        self.palette = apply_theme_preset_with_custom(
+            self.settings.effective_preset(),
+            Some(&self.settings.custom_theme),
+        );
+    }
+
+    /// Requests a clean process exit through the event loop.
+    pub fn request_exit(&mut self) {
         self.exiting = true;
         self.shutdown();
         let _ = self.wake_tx.try_send(WakeSignal::ExitRequested);
     }
 
-    fn shutdown(&mut self) {
+    /// Releases tray/hotkey/IPC resources.
+    pub fn shutdown(&mut self) {
         self.exiting = true;
         self.app_exited.store(true, Ordering::Release);
         self.save_dashboard_placement();
         if let Some(tray) = self.tray.take() {
             tray.remove_icon();
+            std::mem::forget(tray);
         }
         self.ipc_server.take();
         self.hotkey_mgr.take();
         self._show_window_waiter.take();
     }
 
-    fn save_dashboard_placement(&mut self) {
-        let Some(hwnd) = self.dashboard_hwnd else {
-            return;
-        };
-        if let Some(bounds) = win32_window::dashboard_bounds(hwnd) {
-            let previous_restored = self
-                .saved_window_layout
-                .dashboard
-                .and_then(|d| d.restored_bounds)
-                .or_else(|| self.saved_window_layout.dashboard.map(|d| d.bounds));
-            let restored_bounds = if self.is_dashboard_maximized {
-                previous_restored.or(Some(bounds))
-            } else {
-                Some(bounds)
-            };
-            let placement = DashboardPlacement {
-                bounds,
-                restored_bounds,
-                maximized: self.is_dashboard_maximized,
-            };
-            self.saved_window_layout.dashboard = Some(placement);
-            self.settings.window_layout.dashboard = Some(placement);
+    /// Shows the dashboard (or switches its active page) and requests the window be opened/focused.
+    pub fn show_dashboard(&mut self, page: DashboardPage) {
+        self.dashboard_page = page;
+        self.show_window_requested = true;
+    }
+
+    /// Saves the dashboard's physical bounds into the persisted window layout.
+    pub fn save_dashboard_placement(&mut self) {
+        self.remember_dashboard_placement();
+        if self.settings.window_layout != self.saved_window_layout {
             if let Err(err) = self.settings.save() {
-                log::warn!("Failed to persist dashboard window layout: {err}");
+                log::warn!("Could not save window placement: {err}");
+            } else {
+                self.saved_window_layout = self.settings.window_layout.clone();
             }
         }
     }
 
-    fn build_status_response(&self, message: &str) -> IpcResponse {
+    pub(crate) fn remember_dashboard_placement_pub(&mut self) {
+        self.remember_dashboard_placement();
+    }
+
+    fn remember_dashboard_placement(&mut self) {
+        let Some(hwnd) = self.dashboard_hwnd else { return };
+        let Some(bounds) = win32_window::dashboard_bounds(hwnd) else { return };
+        let previous_restored = self
+            .saved_window_layout
+            .dashboard
+            .and_then(|d| d.restored_bounds)
+            .or_else(|| self.saved_window_layout.dashboard.map(|d| d.bounds));
+        let restored_bounds = if self.is_dashboard_maximized {
+            previous_restored.or(Some(bounds))
+        } else {
+            Some(bounds)
+        };
+        let placement = DashboardPlacement {
+            bounds,
+            restored_bounds,
+            maximized: self.is_dashboard_maximized,
+        };
+        self.saved_window_layout.dashboard = Some(placement);
+        self.settings.window_layout.dashboard = Some(placement);
+    }
+
+    /// Rebuilds the IPC server after MCP settings change.
+    pub fn reload_ipc_server(&mut self) {
+        self.ipc_server = None;
+        if self.settings.mcp_ipc_enabled {
+            match IpcServer::start(self.settings.mcp_ipc_port, self.ipc_tx.clone(), Arc::clone(&self.ipc_wake_fn)) {
+                Ok(srv) => self.ipc_server = Some(srv),
+                Err(err) => self.set_status(format!("IPC error: {err}")),
+            }
+        }
+    }
+
+    /// Reloads hotkey bindings after the user edited them.
+    pub fn reload_hotkeys(&mut self) {
+        if let Some(mgr) = self.hotkey_mgr.as_mut() {
+            mgr.reload(&self.settings.hotkeys);
+        }
+    }
+
+    /// Builds a standard `IpcResponse::Ok` carrying current recording state.
+    pub fn build_status_response(&self, message: &str) -> IpcResponse {
         IpcResponse::Ok {
             message: message.to_string(),
             entry: None,
@@ -575,998 +1532,580 @@ impl RustyShareCore {
             elapsed_secs: self.recorder.state().map(|s| s.elapsed_secs()),
         }
     }
-}
 
-struct DashboardView {
-    core: Entity<RustyShareCore>,
-    quick_filter_input: Entity<TextInput>,
-    _core_sub: Subscription,
-}
+    /// Processes a coalesced batch of wake signals; returns `true` when the app should quit.
+    pub(crate) fn process_signals(&mut self, signals: &[WakeSignal], cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
 
-impl DashboardView {
-    fn new(core: Entity<RustyShareCore>, cx: &mut Context<Self>) -> Self {
-        let palette = core.read(cx).palette.clone();
-        let quick_filter_input = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "",
-                "Quick command or filter (Phases 2-4 wire full views)...",
-                palette,
-            )
-        });
-        let _core_sub = cx.observe(&core, |this, core_entity, cx| {
-            let palette = core_entity.read(cx).palette.clone();
-            this.quick_filter_input.update(cx, |input, cx| {
-                input.set_palette(palette, cx);
-            });
+        if signals.contains(&WakeSignal::ShowWindowEvent) {
+            self.show_window_requested = true;
+            dirty = true;
+        }
+
+        if signals.contains(&WakeSignal::TrayEvent) {
+            let actions = self.tray.as_ref().map(|t| t.poll_actions()).unwrap_or_default();
+            for action in actions {
+                dirty = true;
+                if matches!(action, TrayAction::Exit) {
+                    self.request_exit();
+                    return true;
+                }
+                self.handle_tray_action(action);
+            }
+        }
+
+        if signals.contains(&WakeSignal::HotkeyEvent) {
+            if self.hotkey_capture.is_none() {
+                let hotkeys = self.hotkey_mgr.as_ref().map(|m| m.poll_triggered()).unwrap_or_default();
+                for hk in hotkeys {
+                    self.handle_hotkey_action(hk);
+                    dirty = true;
+                }
+                let wf_ids = self.hotkey_mgr.as_ref().map(|m| m.poll_triggered_workflows()).unwrap_or_default();
+                for wf_id in wf_ids {
+                    self.handle_custom_workflow(&wf_id);
+                    dirty = true;
+                }
+            }
+        }
+
+        if signals.contains(&WakeSignal::IpcEvent) {
+            while let Ok(cmd) = self.ipc_rx.try_recv() {
+                if matches!(&cmd.request, IpcRequest::StopRecording)
+                    && self.pending_recording_stop_reply.is_none()
+                    && self.recorder.is_recording()
+                {
+                    self.pending_recording_stop_reply = Some(cmd.reply_tx);
+                    self.stop_active_recording();
+                    dirty = true;
+                    continue;
+                }
+                let response = self.handle_ipc_request(cmd.request);
+                let _ = cmd.reply_tx.send(response);
+                dirty = true;
+            }
+        }
+
+        if signals.contains(&WakeSignal::BackgroundJob) {
+            while let Ok(job) = self.bg_job_rx.try_recv() {
+                self.process_bg_job(job);
+                dirty = true;
+            }
+        }
+
+        if signals.contains(&WakeSignal::Tick) {
+            dirty |= self.tick();
+        }
+
+        if dirty {
             cx.notify();
-        });
-        Self {
-            core,
-            quick_filter_input,
-            _core_sub,
         }
+        self.exiting
     }
 
-    fn render_titlebar(
-        &self,
-        palette: &AppPalette,
-        is_dark: bool,
-        is_maximized: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_maximized = window.is_maximized() || is_maximized;
-        let core_theme = self.core.clone();
-        let core_close = self.core.clone();
+    fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let mut dirty = false;
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .h(px(38.0))
-            .px(px(12.0))
-            .bg(palette.header_bg)
-            .border_b_1()
-            .border_color(palette.card_border)
-            .child(
-                div()
-                    .id("titlebar-drag-area")
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .gap(px(8.0))
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .child(rustyshare_emblem(18.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child(concat!("RustyShare v", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(status_badge(
-                        "GPUI Phase 1",
-                        rgba_u8(47, 124, 246, 36),
-                        palette.accent,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child({
-                        let tip_palette = palette.clone();
-                        let hover_bg = palette.hover_bg;
-                        div()
-                            .id("titlebar-theme-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .tooltip(move |_window, cx| {
-                                usage_tooltip(
-                                    &tip_palette,
-                                    "Toggle Color Theme",
-                                    "Switch between Dark Mode and Light Mode.",
-                                    cx,
-                                )
-                            })
-                            .on_click(move |_, _, cx| {
-                                core_theme.update(cx, |core, cx| {
-                                    core.toggle_theme();
-                                    cx.notify();
-                                });
-                            })
-                            .child(sidebar_icon(
-                                if is_dark {
-                                    SidebarIcon::ThemeSun
-                                } else {
-                                    SidebarIcon::ThemeMoon
-                                },
-                                15.0,
-                                palette.text_primary,
-                            ))
-                    })
-                    .child({
-                        let hover = palette.hover_bg;
-                        let fg = palette.text_primary;
-                        div()
-                            .id("titlebar-min-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(|_, window, _| {
-                                window.minimize_window();
-                            })
-                            .child(sidebar_icon(SidebarIcon::WindowMinimize, 14.0, fg))
-                    })
-                    .child({
-                        let hover = palette.hover_bg;
-                        let fg = palette.text_primary;
-                        let core_max = self.core.clone();
-                        div()
-                            .id("titlebar-max-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(move |_, window, cx| {
-                                window.zoom_window();
-                                core_max.update(cx, |core, cx| {
-                                    core.is_dashboard_maximized = window.is_maximized();
-                                    core.save_dashboard_placement();
-                                    cx.notify();
-                                });
-                            })
-                            .child(sidebar_icon(
-                                if is_maximized {
-                                    SidebarIcon::WindowRestore
-                                } else {
-                                    SidebarIcon::WindowMaximize
-                                },
-                                14.0,
-                                fg,
-                            ))
-                    })
-                    .child({
-                        let danger = palette.danger;
-                        let fg = palette.text_primary;
-                        div()
-                            .id("titlebar-close-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(danger))
-                            .on_click(move |_, window, cx| {
-                                let close_to_tray = core_close.update(cx, |core, _| {
-                                    core.save_dashboard_placement();
-                                    core.settings.close_to_tray
-                                });
-                                if close_to_tray {
-                                    window.remove_window();
-                                } else {
-                                    core_close.update(cx, |core, _| {
-                                        core.shutdown();
-                                    });
-                                    cx.quit();
-                                }
-                            })
-                            .child(sidebar_icon(SidebarIcon::WindowClose, 14.0, fg))
-                    }),
-            )
-    }
-
-    fn render_sidebar_rail(
-        &self,
-        palette: &AppPalette,
-        current_page: &DashboardPage,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let nav_items: &[(DashboardPage, SidebarIcon, &str, &str)] = &[
-            (
-                DashboardPage::Home,
-                SidebarIcon::HomeShortcuts,
-                "Home",
-                "nav-home",
-            ),
-            (
-                DashboardPage::History(MediaFilter::All),
-                SidebarIcon::History,
-                "History",
-                "nav-history",
-            ),
-            (
-                DashboardPage::Tools,
-                SidebarIcon::Tools,
-                "Tools",
-                "nav-tools",
-            ),
-            (
-                DashboardPage::Hotkeys,
-                SidebarIcon::Hotkeys,
-                "Hotkeys",
-                "nav-hotkeys",
-            ),
-            (
-                DashboardPage::Settings,
-                SidebarIcon::Settings,
-                "Settings",
-                "nav-settings",
-            ),
-        ];
-
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .w(px(210.0))
-            .h_full()
-            .p(px(12.0))
-            .bg(palette.sidebar_bg)
-            .border_r_1()
-            .border_color(palette.card_border);
-
-        let mut top = div().flex().flex_col().gap(px(6.0)).child(
-            div()
-                .px(px(8.0))
-                .pb(px(4.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_secondary)
-                .child("DASHBOARD (PHASE 1 SHELL)"),
-        );
-
-        for (page, icon, label, id_str) in nav_items {
-            let active = matches_page(current_page, page);
-            let target_page = page.clone();
-            let core_nav = self.core.clone();
-            let bg = if active {
-                palette.accent
-            } else {
-                rgba_u8(0, 0, 0, 0)
-            };
-            let hover_bg = if active {
-                palette.accent_hover()
-            } else {
-                palette.hover_bg
-            };
-            let fg = if active {
-                rgb_u8(255, 255, 255)
-            } else {
-                palette.text_primary
-            };
-
-            top = top.child(
-                div()
-                    .id(*id_str)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded_md()
-                    .bg(bg)
-                    .text_size(px(13.0))
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, _, cx| {
-                        core_nav.update(cx, |core, cx| {
-                            core.dashboard_page = target_page.clone();
-                            cx.notify();
-                        });
-                    })
-                    .child(sidebar_icon(*icon, 16.0, fg))
-                    .child(*label),
-            );
+        if let Some((_, at)) = &self.status_message {
+            if now.duration_since(*at) > Duration::from_secs(9) {
+                self.status_message = None;
+                dirty = true;
+            }
         }
 
-        let core_about = self.core.clone();
-        let core_folder = self.core.clone();
-        let bottom = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(palette.card_border)
-            .child(
-                styled_button("nav-folder", "Screenshots Folder", palette).on_click(
-                    move |_, _, cx| {
-                        let dir = core_folder.read(cx).settings.output_directory.clone();
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-about", "About RustyShare", palette).on_click(move |_, _, cx| {
-                    core_about.update(cx, |core, cx| {
-                        core.show_about_dialog = true;
-                        cx.notify();
-                    });
-                }),
-            );
-
-        rail = rail.child(top).child(bottom);
-        let _ = cx;
-        rail
-    }
-}
-
-impl Render for DashboardView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            palette,
-            page,
-            page_title,
-            tray_ok,
-            hk_ok,
-            ipc_port,
-            ipc_enabled,
-            ipc_running,
-            history_count,
-            status_msg,
-            show_about,
-            update_tag,
-            is_dark,
-            core_is_maximized,
-        ) = {
-            let core_ref = self.core.read(cx);
-            (
-                core_ref.palette.clone(),
-                core_ref.dashboard_page.clone(),
-                page_heading(&core_ref.dashboard_page),
-                core_ref.tray.is_some(),
-                core_ref.hotkey_mgr.is_some(),
-                core_ref.settings.mcp_ipc_port,
-                core_ref.settings.mcp_ipc_enabled,
-                core_ref.ipc_server.is_some(),
-                core_ref.history.entries().len(),
-                core_ref.status_message.clone(),
-                core_ref.show_about_dialog,
-                core_ref
-                    .available_update
-                    .as_ref()
-                    .map(|u| u.latest_version.clone()),
-                core_ref.settings.theme == ThemeMode::Dark,
-                core_ref.is_dashboard_maximized,
-            )
-        };
-
-        let tray_badge = if tray_ok {
-            status_badge("Tray: Active", rgba_u8(48, 164, 108, 36), palette.success)
-        } else {
-            status_badge(
-                "Tray: Unavailable",
-                rgba_u8(229, 72, 77, 36),
-                palette.danger,
-            )
-        };
-        let hk_badge = if hk_ok {
-            status_badge(
-                "Hotkeys: Registered",
-                rgba_u8(48, 164, 108, 36),
-                palette.success,
-            )
-        } else {
-            status_badge("Hotkeys: Failed", rgba_u8(245, 166, 35, 36), palette.warning)
-        };
-        let ipc_label = if !ipc_enabled {
-            "IPC: Disabled".to_string()
-        } else if ipc_running {
-            format!("IPC: 127.0.0.1:{ipc_port}")
-        } else {
-            format!("IPC: Failed ({ipc_port})")
-        };
-        let ipc_badge = if ipc_running {
-            status_badge(ipc_label, rgba_u8(47, 124, 246, 36), palette.accent)
-        } else {
-            status_badge(ipc_label, rgba_u8(245, 166, 35, 36), palette.warning)
-        };
-
-        let core_hide = self.core.clone();
-        let core_quit = self.core.clone();
-        let core_about_close = self.core.clone();
-        let tip_hide_palette = palette.clone();
-
-        let body = div()
-            .flex()
-            .flex_1()
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .child(self.render_sidebar_rail(&palette, &page, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .h_full()
-                    .p(px(20.0))
-                    .gap(px(16.0))
-                    .bg(palette.window_bg)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(20.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(page_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(palette.text_secondary)
-                                            .child(format!(
-                                                "Retained-mode GPUI 0.3.0 / Direct3D 11 runtime • {history_count} history entries loaded"
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(tray_badge)
-                                    .child(hk_badge)
-                                    .child(ipc_badge),
-                            ),
-                    )
-                    .child(
-                        section_card(
-                            "Event-Driven Architecture Active",
-                            Some(
-                                "0% idle CPU via QuitMode::Explicit and async_channel background wakeups."
-                                    .into(),
-                            ),
-                            &palette,
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(palette.text_primary)
-                                .child("Phase 1 establishes the core GPUI foundation (fonts, theme tokens, vector icons, controls, tray/hotkey/IPC loop, and single-instance wakeup). Phases 2-4 port all dashboard pages, overlays, editor canvas, and dialogs onto GPUI."),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(palette.text_secondary)
-                                        .child("GPUI TextInput check (supports cursor, selection, Ctrl+A/C/X/V):"),
-                                )
-                                .child(self.quick_filter_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .pt(px(4.0))
-                                .child(
-                                    accent_button("btn-hide-tray", "Close to Tray (Zero Windows)", &palette)
-                                        .tooltip(move |_w, cx| {
-                                            usage_tooltip(
-                                                &tip_hide_palette,
-                                                "Hide Dashboard to System Tray",
-                                                "Removes the GPUI window cleanly while tray, hotkeys, and MCP IPC stay active at 0% idle CPU.",
-                                                cx,
-                                            )
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            core_hide.update(cx, |core, _| {
-                                                core.save_dashboard_placement();
-                                            });
-                                            window.remove_window();
-                                        }),
-                                )
-                                .child(
-                                    styled_button("btn-quit-app", "Quit RustyShare", &palette)
-                                        .on_click(move |_, _, cx| {
-                                            core_quit.update(cx, |core, _| {
-                                                core.shutdown();
-                                            });
-                                            cx.quit();
-                                        }),
-                                ),
-                        ),
-                    )
-                    .when_some(status_msg, |d, msg| {
-                        d.child(
-                            div()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded_md()
-                                .bg(palette.card_header_bg)
-                                .border_1()
-                                .border_color(palette.accent)
-                                .text_size(px(12.5))
-                                .text_color(palette.text_primary)
-                                .child(msg),
-                        )
-                    })
-                    .when_some(update_tag, |d, tag| {
-                        d.child(
-                            div()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded_md()
-                                .bg(palette.card_bg)
-                                .border_1()
-                                .border_color(palette.card_border)
-                                .text_size(px(12.0))
-                                .text_color(palette.text_secondary)
-                                .child(format!("Release tag detected on GitHub: {tag}")),
-                        )
-                    }),
-            );
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(palette.window_bg)
-            .text_color(palette.text_primary)
-            .child(self.render_titlebar(&palette, is_dark, core_is_maximized, window, cx))
-            .child(body)
-            .when(show_about, |d| {
-                d.child(
-                    modal_backdrop("about-modal-backdrop", &palette).child(
-                        section_card(
-                            concat!("About RustyShare v", env!("CARGO_PKG_VERSION")),
-                            Some("Native Rust screenshot, video/GIF recording, OCR, and uploader suite.".into()),
-                            &palette,
-                        )
-                        .w(px(420.0))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(palette.text_secondary)
-                                .child("GPUI 0.3.0 hardware-accelerated Direct3D 11 interface (Phase 1 runtime verified)."),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .pt(px(6.0))
-                                .child(
-                                    accent_button("about-close-btn", "Close", &palette).on_click(
-                                        move |_, _, cx| {
-                                            core_about_close.update(cx, |core, cx| {
-                                                core.show_about_dialog = false;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                ),
-                        ),
-                    ),
-                )
-            })
-    }
-}
-
-/// Processes a coalesced batch of background wake signals and returns `true` if exit was requested.
-async fn handle_wake_batch(
-    core: &Entity<RustyShareCore>,
-    signals: &[WakeSignal],
-    cx: &mut AsyncApp,
-) -> bool {
-    let mut need_dashboard = false;
-
-    if signals.contains(&WakeSignal::ShowWindowEvent) {
-        need_dashboard = true;
-    }
-
-    if signals.contains(&WakeSignal::TrayEvent) {
-        let tray_actions = cx.update(|cx| {
-            core.read(cx)
-                .tray
-                .as_ref()
-                .map(|t| t.poll_actions())
-                .unwrap_or_default()
-        });
-        for action in tray_actions {
-            match action {
-                TrayAction::Exit => return true,
-                TrayAction::OpenDashboard => {
-                    need_dashboard = true;
-                }
-                TrayAction::TrayClick(kind) => {
-                    let click_action = cx.update(|cx| {
-                        let c = core.read(cx);
-                        match kind {
-                            TrayClickKind::LeftClick => c.settings.tray_left_click,
-                            TrayClickKind::MiddleClick => c.settings.tray_middle_click,
-                            TrayClickKind::DoubleClick => c.settings.tray_double_click,
-                        }
-                    });
-                    if click_action == TrayClickAction::OpenDashboard {
-                        need_dashboard = true;
-                    } else if click_action != TrayClickAction::None {
-                        cx.update(|cx| {
-                            core.update(cx, |core, cx| {
-                                core.set_status(format!(
-                                    "Tray click action {:?} is queued for Phase 2 UI port.",
-                                    click_action
-                                ));
-                                cx.notify();
-                            });
-                        });
-                    }
-                }
-                TrayAction::OpenTools => {
-                    cx.update(|cx| {
-                        core.update(cx, |core, _| {
-                            core.dashboard_page = DashboardPage::Tools;
-                        });
-                    });
-                    need_dashboard = true;
-                }
-                TrayAction::OpenHotkeys => {
-                    cx.update(|cx| {
-                        core.update(cx, |core, _| {
-                            core.dashboard_page = DashboardPage::Hotkeys;
-                        });
-                    });
-                    need_dashboard = true;
-                }
-                TrayAction::OpenSettings => {
-                    cx.update(|cx| {
-                        core.update(cx, |core, _| {
-                            core.dashboard_page = DashboardPage::Settings;
-                        });
-                    });
-                    need_dashboard = true;
-                }
-                TrayAction::OpenAbout => {
-                    cx.update(|cx| {
-                        core.update(cx, |core, _| {
-                            core.show_about_dialog = true;
-                        });
-                    });
-                    need_dashboard = true;
-                }
-                TrayAction::OpenScreenshotsFolder => {
-                    let dir = cx.update(|cx| core.read(cx).settings.output_directory.clone());
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-                }
-                other => {
-                    cx.update(|cx| {
-                        core.update(cx, |core, cx| {
-                            core.set_status(format!(
-                                "{other:?} will be enabled when Phases 2-3 complete."
-                            ));
-                            cx.notify();
-                        });
-                    });
+        if let Some(at) = self.toast_hide_at {
+            if now >= at {
+                self.toast_hide_at = None;
+                if self.toast_data.is_some() {
+                    self.toast_data = None;
+                    dirty = true;
                 }
             }
         }
-    }
 
-    if signals.contains(&WakeSignal::HotkeyEvent) {
-        let (hotkeys, workflows) = cx.update(|cx| {
-            if let Some(hk) = core.read(cx).hotkey_mgr.as_ref() {
-                (hk.poll_triggered(), hk.poll_triggered_workflows())
+        if let Some((target_at, purpose)) = self.pending_delayed_capture {
+            if now >= target_at {
+                self.pending_delayed_capture = None;
+                self.status_message = None;
+                self.open_capture_overlay(purpose);
+                dirty = true;
             } else {
-                (Vec::new(), Vec::new())
+                let rem = (target_at - now).as_secs_f64().ceil() as u64;
+                let msg = format!("Capturing in {rem}s...");
+                if self.status_text() != msg {
+                    self.set_status(msg);
+                    dirty = true;
+                }
             }
-        });
-        for action in hotkeys {
-            if matches!(action, HotkeyAction::OpenLastInEditor) {
-                need_dashboard = true;
-            }
-            cx.update(|cx| {
-                core.update(cx, |core, cx| {
-                    core.set_status(format!(
-                        "Global hotkey {action:?} captured (Phases 2-3 wire capture flows)."
-                    ));
-                    cx.notify();
-                });
-            });
         }
-        for wf in workflows {
-            cx.update(|cx| {
-                core.update(cx, |core, cx| {
-                    core.set_status(format!(
-                        "Workflow hotkey '{wf}' captured (Phases 2-3 wire execution)."
-                    ));
-                    cx.notify();
-                });
-            });
-        }
-    }
 
-    if signals.contains(&WakeSignal::IpcEvent) {
-        let commands: Vec<PendingIpcCommand> = cx.update(|cx| {
-            let core_ref = core.read(cx);
-            let mut batch = Vec::new();
-            while let Ok(cmd) = core_ref.ipc_rx.try_recv() {
-                batch.push(cmd);
+        if let Some(cd) = &self.pending_video_countdown {
+            if now >= cd.start_at {
+                if let Some(cd) = self.pending_video_countdown.take() {
+                    self.start_video_recording_now(cd.rect, cd.max_duration_secs);
+                }
+                dirty = true;
+            } else {
+                dirty = true;
             }
-            batch
-        });
-        for cmd in commands {
-            let (reply, open_window) = cx.update(|cx| {
-                core.update(cx, |core, cx| match cmd.request {
-                    IpcRequest::Ping => (core.build_status_response("pong"), false),
-                    IpcRequest::GetStatus => (core.build_status_response("ok"), false),
-                    IpcRequest::ReloadFromDisk => {
-                        let reloaded = core.history.reload_if_modified();
-                        cx.notify();
-                        (
-                            core.build_status_response(if reloaded {
-                                "Reloaded history from disk"
-                            } else {
-                                "History already up to date"
-                            }),
-                            false,
-                        )
-                    }
-                    IpcRequest::OpenEditor { file_path } => {
-                        core.set_status(format!(
-                            "Editor requested for {} (Phase 3 wires editor canvas).",
-                            file_path.display()
+        }
+
+        if let (Some(region), Some(next_at)) = (self.auto_capture_region, self.auto_capture_next_at) {
+            if now >= next_at {
+                let interval = Duration::from_secs(self.settings.auto_capture_interval_secs.max(1));
+                self.auto_capture_next_at = Some(now + interval);
+                match self.capture_snapshot_with_image("region", Some(region), None, false, &[]) {
+                    Ok((entry, _img)) => {
+                        self.auto_capture_count += 1;
+                        self.set_status(format!(
+                            "Auto Capture #{}: {}",
+                            self.auto_capture_count, entry.file_name
                         ));
-                        cx.notify();
-                        (
-                            core.build_status_response("GPUI Phase 1 acknowledged OpenEditor"),
-                            true,
-                        )
                     }
-                    other => (
-                        IpcResponse::Error {
-                            message: format!(
-                                "Operation {:?} is not yet wired in GPUI Phase 1 shell.",
-                                std::mem::discriminant(&other)
-                            ),
-                        },
-                        false,
-                    ),
-                })
-            });
-            let _ = cmd.reply_tx.send(reply);
-            if open_window {
-                need_dashboard = true;
+                    Err(err) => self.set_status(format!("Auto capture failed: {err}")),
+                }
+                dirty = true;
+            }
+        }
+
+        if self.scrolling_rx.is_some() {
+            dirty |= self.poll_scrolling_capture();
+        }
+
+        if let Some(finished) = self.recorder.poll_finished() {
+            self.on_recording_finished(finished);
+            dirty = true;
+        }
+
+        if self.recorder.is_recording() {
+            dirty = true;
+        }
+
+        if !self.settings.watch_folders.is_empty() && now >= self.next_watch_poll_at {
+            self.next_watch_poll_at = now + Duration::from_millis(1500);
+            let hits = self.watch_tracker.poll_new_files(&self.settings.watch_folders);
+            for hit in hits {
+                self.process_watch_folder_hit(hit);
+                dirty = true;
+            }
+        }
+
+        if self.dashboard_window.is_some() && now >= self.next_history_check_at {
+            self.next_history_check_at = now + Duration::from_secs(2);
+            if self.history.reload_if_modified() {
+                dirty = true;
+            }
+        }
+
+        if self.upload_queue.active_count() > 0 && self.dashboard_window.is_some() {
+            dirty = true;
+        }
+
+        let fast = self.pending_delayed_capture.is_some()
+            || self.pending_video_countdown.is_some()
+            || self.recorder.is_recording()
+            || self.scrolling_rx.is_some()
+            || self.upload_queue.active_count() > 0
+            || self.auto_capture_region.is_some()
+            || !self.settings.watch_folders.is_empty();
+        self.tick_fast.store(fast, Ordering::Relaxed);
+
+        dirty
+    }
+
+    /// Current status banner text, if any.
+    pub fn status_text(&self) -> String {
+        self.status_message.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) {
+        log::info!("TrayAction dispatched: {:?}", action);
+        set_crash_breadcrumb(format!("tray_action:{action:?}"));
+        match action {
+            TrayAction::OpenDashboard => self.show_dashboard(self.dashboard_page.clone()),
+            TrayAction::TrayClick(kind) => {
+                let configured = match kind {
+                    TrayClickKind::LeftClick => self.settings.tray_left_click,
+                    TrayClickKind::MiddleClick => self.settings.tray_middle_click,
+                    TrayClickKind::DoubleClick => self.settings.tray_double_click,
+                };
+                self.dispatch_tray_click_action(configured);
+            }
+            TrayAction::CaptureRegion => self.open_capture_overlay(CapturePurpose::SnapshotAnnotate),
+            TrayAction::CaptureRegionLight => self.open_capture_overlay(CapturePurpose::SnapshotLight),
+            TrayAction::PinRegion => self.open_capture_overlay(CapturePurpose::PinRegion),
+            TrayAction::CaptureFullscreen => self.capture_non_interactive("fullscreen", None, None),
+            TrayAction::CaptureActiveWindow => self.capture_non_interactive("active_window", None, None),
+            TrayAction::ScrollingCapture => self.open_capture_overlay(CapturePurpose::PickScrollingRegion),
+            TrayAction::ScreenRuler => self.open_capture_overlay(CapturePurpose::ScreenRuler),
+            TrayAction::ScanQr => self.open_capture_overlay(CapturePurpose::ScanQrRegion),
+            TrayAction::OcrRegion => self.open_capture_overlay(CapturePurpose::OcrRegion),
+            TrayAction::ColorPicker => self.open_capture_overlay(CapturePurpose::ColorPicker),
+            TrayAction::UploadFile => self.prompt_and_upload_file(),
+            TrayAction::UploadClipboard => self.upload_clipboard_content(),
+            TrayAction::UploadText => {
+                self.upload_text_modal = Some(String::new());
+                self.begin_edit("modal.upload_text", "", "Paste or type the text to upload...", false);
+                self.show_dashboard(self.dashboard_page.clone());
+            }
+            TrayAction::RecordVideoRegion => self.open_capture_overlay(CapturePurpose::PickVideoRegion),
+            TrayAction::RecordVideoFullscreen => {
+                let rect = get_primary_monitor_rect();
+                self.begin_video_recording(rect, None);
+            }
+            TrayAction::RecordGifRegion => self.open_capture_overlay(CapturePurpose::PickGifRegion),
+            TrayAction::RecordAudio => self.begin_audio_recording(),
+            TrayAction::StopRecording => self.stop_active_recording(),
+            TrayAction::OpenEditor => {
+                if let Some(latest) = self.history.latest_image().cloned() {
+                    self.open_image_file_in_editor(&latest.file_path);
+                } else {
+                    self.open_capture_overlay(CapturePurpose::SnapshotAnnotate);
+                }
+            }
+            TrayAction::OpenScreenshotsFolder => {
+                let dir = self.settings.output_directory.clone();
+                let _ = self.winop_tx.send(WinOp::OpenFolder(dir));
+            }
+            TrayAction::OpenTools => self.show_dashboard(DashboardPage::Tools),
+            TrayAction::OpenHotkeys => self.show_dashboard(DashboardPage::Hotkeys),
+            TrayAction::OpenSettings => self.show_dashboard(DashboardPage::Settings),
+            TrayAction::OpenAbout => {
+                self.show_about_dialog = true;
+                self.show_dashboard(self.dashboard_page.clone());
+            }
+            TrayAction::Exit => self.request_exit(),
+        }
+    }
+
+    fn handle_hotkey_action(&mut self, action: HotkeyAction) {
+        if self.overlay_window.is_some()
+            && matches!(
+                action,
+                HotkeyAction::CaptureRegion
+                    | HotkeyAction::OcrRegion
+                    | HotkeyAction::RecordVideoRegion
+                    | HotkeyAction::RecordGifRegion
+            )
+        {
+            log::info!("Ignoring {:?} hotkey while capture overlay is already active", action);
+            return;
+        }
+        log::info!("HotkeyAction triggered: {:?}", action);
+        set_crash_breadcrumb(format!("hotkey:{action:?}"));
+        self.active_hotkey_override = self
+            .settings
+            .hotkeys
+            .get(action)
+            .task_override
+            .clone()
+            .filter(|ov| ov.enabled);
+        match action {
+            HotkeyAction::CaptureRegion => self.open_capture_overlay(CapturePurpose::SnapshotAnnotate),
+            HotkeyAction::RepeatLastRegion => {
+                if let Some(rect) = self.last_capture_region {
+                    self.capture_non_interactive("region", Some(rect), None);
+                } else {
+                    self.open_capture_overlay(CapturePurpose::SnapshotAnnotate);
+                }
+            }
+            HotkeyAction::CaptureFullscreen => self.capture_non_interactive("fullscreen", None, None),
+            HotkeyAction::CaptureMonitor => {
+                let idx = self.settings.capture_monitor_index;
+                self.capture_non_interactive("monitor", None, Some(idx));
+            }
+            HotkeyAction::CaptureActiveWindow => self.capture_non_interactive("active_window", None, None),
+            HotkeyAction::OcrRegion => self.open_capture_overlay(CapturePurpose::OcrRegion),
+            HotkeyAction::RecordVideoRegion => self.open_capture_overlay(CapturePurpose::PickVideoRegion),
+            HotkeyAction::RecordVideoFullscreen => {
+                let rect = get_primary_monitor_rect();
+                self.begin_video_recording(rect, None);
+            }
+            HotkeyAction::RecordGifRegion => self.open_capture_overlay(CapturePurpose::PickGifRegion),
+            HotkeyAction::RecordAudio => self.begin_audio_recording(),
+            HotkeyAction::StopRecording => {
+                self.active_hotkey_override = None;
+                self.stop_active_recording();
+            }
+            HotkeyAction::OpenLastInEditor => {
+                self.active_hotkey_override = None;
+                if let Some(latest) = self.history.latest_image().cloned() {
+                    self.open_image_file_in_editor(&latest.file_path);
+                }
             }
         }
     }
 
-    if signals.contains(&WakeSignal::BackgroundJob) {
-        let jobs: Vec<BackgroundJobResult> = cx.update(|cx| {
-            let core_ref = core.read(cx);
-            let mut batch = Vec::new();
-            while let Ok(job) = core_ref.bg_job_rx.try_recv() {
-                batch.push(job);
+    fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Ping => self.build_status_response("pong"),
+            IpcRequest::GetStatus => self.build_status_response("ok"),
+            IpcRequest::CaptureSnapshot {
+                mode,
+                rect,
+                monitor_index,
+                copy_to_clipboard,
+                annotations,
+            } => {
+                if mode == "interactive" {
+                    self.open_capture_overlay(CapturePurpose::SnapshotAnnotate);
+                    return IpcResponse::Ok {
+                        message: "Interactive capture overlay opened".to_string(),
+                        entry: None,
+                        is_recording: self.recorder.is_recording(),
+                        recording_mode: None,
+                        output_path: None,
+                        elapsed_secs: None,
+                    };
+                }
+                match self.capture_snapshot_sync(&mode, rect, monitor_index, copy_to_clipboard, &annotations) {
+                    Ok(entry) => IpcResponse::Ok {
+                        message: "Snapshot captured".to_string(),
+                        output_path: Some(entry.file_path.clone()),
+                        entry: Some(entry),
+                        is_recording: self.recorder.is_recording(),
+                        recording_mode: self.recorder.state().map(|s| s.mode),
+                        elapsed_secs: None,
+                    },
+                    Err(message) => IpcResponse::Error { message },
+                }
             }
-            batch
-        });
-        cx.update(|cx| {
-            core.update(cx, |core, cx| {
-                for job in jobs {
-                    match job {
-                        BackgroundJobResult::UpdateChecked(Ok(info)) => {
-                            core.available_update = Some(info);
-                        }
-                        BackgroundJobResult::UpdateChecked(Err(err)) => {
-                            log::debug!("Startup update check skipped/failed: {err}");
+            IpcRequest::StartVideoRecording {
+                rect,
+                monitor_index,
+                fps,
+                record_desktop_audio,
+                record_microphone,
+                desktop_device,
+                mic_device,
+                duration_seconds,
+            } => {
+                let mut temp_settings = self.settings.clone();
+                if let Some(v) = fps {
+                    temp_settings.video.fps = v.clamp(5, 60);
+                }
+                if let Some(v) = record_desktop_audio {
+                    temp_settings.video.record_desktop_audio = v;
+                }
+                if let Some(v) = record_microphone {
+                    temp_settings.video.record_microphone = v;
+                }
+                if desktop_device.is_some() {
+                    temp_settings.video.desktop_audio_device = desktop_device;
+                }
+                if mic_device.is_some() {
+                    temp_settings.video.microphone_device = mic_device;
+                }
+                let target_rect = resolve_rect(rect, monitor_index);
+                match self.recorder.start_video(target_rect, &temp_settings, duration_seconds) {
+                    Ok(path) => {
+                        self.on_recording_started(target_rect, RecordingMode::Video);
+                        IpcResponse::Ok {
+                            message: "Video recording started".to_string(),
+                            entry: None,
+                            is_recording: true,
+                            recording_mode: Some(RecordingMode::Video),
+                            output_path: Some(path),
+                            elapsed_secs: Some(0.0),
                         }
                     }
+                    Err(message) => IpcResponse::Error { message },
                 }
-                cx.notify();
-            });
-        });
-    }
-
-    if need_dashboard {
-        if let Err(err) = open_or_focus_dashboard(core, cx).await {
-            log::error!("Failed to open or focus dashboard window: {err:#}");
+            }
+            IpcRequest::StartGifRecording {
+                rect,
+                monitor_index,
+                fps,
+                scale,
+                duration_seconds,
+            } => {
+                let mut temp_settings = self.settings.clone();
+                if let Some(v) = fps {
+                    temp_settings.gif.fps = v.clamp(2, 30);
+                }
+                if let Some(v) = scale {
+                    temp_settings.gif.scale = v.clamp(0.25, 1.0);
+                }
+                let target_rect = resolve_rect(rect, monitor_index);
+                match self.recorder.start_gif(target_rect, &temp_settings, duration_seconds) {
+                    Ok(path) => {
+                        self.on_recording_started(target_rect, RecordingMode::Gif);
+                        IpcResponse::Ok {
+                            message: "GIF recording started".to_string(),
+                            entry: None,
+                            is_recording: true,
+                            recording_mode: Some(RecordingMode::Gif),
+                            output_path: Some(path),
+                            elapsed_secs: Some(0.0),
+                        }
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::StopRecording => IpcResponse::Error {
+                message: if self.recorder.is_recording() {
+                    "Recording is already being saved".to_string()
+                } else {
+                    "No active recording to stop".to_string()
+                },
+            },
+            IpcRequest::OpenEditor { file_path } => {
+                self.open_image_file_in_editor(&file_path);
+                self.show_window_requested = true;
+                IpcResponse::Ok {
+                    message: "Opened in RustyShare editor".to_string(),
+                    entry: None,
+                    is_recording: self.recorder.is_recording(),
+                    recording_mode: self.recorder.state().map(|s| s.mode),
+                    output_path: Some(file_path),
+                    elapsed_secs: None,
+                }
+            }
+            IpcRequest::UploadFile { file_path } => match self.ingest_external_file(&file_path, true) {
+                Ok(entry) => IpcResponse::Ok {
+                    message: format!("Uploading {}", entry.file_name),
+                    entry: Some(entry),
+                    is_recording: self.recorder.is_recording(),
+                    recording_mode: self.recorder.state().map(|s| s.mode),
+                    output_path: Some(file_path),
+                    elapsed_secs: None,
+                },
+                Err(message) => IpcResponse::Error { message },
+            },
+            IpcRequest::UploadFromBrowser { url } => {
+                if self.settings.browser_extension_id.is_empty() || !crate::browser::is_web_url(&url) {
+                    return IpcResponse::Error {
+                        message: "Browser uploads are not configured or the URL is invalid".into(),
+                    };
+                }
+                self.spawn_upload_url_download(url);
+                IpcResponse::Ok {
+                    message: "Download queued in RustyShare".into(),
+                    entry: None,
+                    is_recording: self.recorder.is_recording(),
+                    recording_mode: self.recorder.state().map(|state| state.mode),
+                    output_path: None,
+                    elapsed_secs: None,
+                }
+            }
+            IpcRequest::ReloadFromDisk => {
+                let reloaded = AppSettings::load();
+                let theme_changed = reloaded.theme != self.settings.theme
+                    || reloaded.custom_theme != self.settings.custom_theme;
+                let hotkeys_changed = reloaded.hotkeys != self.settings.hotkeys;
+                self.settings = reloaded;
+                if theme_changed {
+                    self.refresh_palette();
+                }
+                if hotkeys_changed {
+                    self.reload_hotkeys();
+                }
+                let _ = self.history.reload_if_modified();
+                self.build_status_response("Reloaded settings and history")
+            }
         }
     }
 
-    cx.update(|cx| core.read(cx).exiting)
-}
-
-/// Processes any `--upload` or `--edit` path supplied on cold startup.
-async fn process_startup_cli(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) {
-    let action = cx.update(|cx| core.update(cx, |core, _| core.pending_startup_cli.take()));
-    let Some((is_upload, path)) = action else {
-        return;
-    };
-    cx.update(|cx| {
-        core.update(cx, |core, cx| {
-            let verb = if is_upload { "Upload" } else { "Edit" };
-            core.set_status(format!(
-                "Startup {verb} queued for {} (Phases 2-3 complete workflow).",
-                path.display()
-            ));
-            cx.notify();
-        });
-    });
-    if !is_upload {
-        let _ = open_or_focus_dashboard(core, cx).await;
-    }
-}
-
-/// Opens the GPUI dashboard window if closed, or focuses and restores it if already open.
-async fn open_or_focus_dashboard(
-    core: &Entity<RustyShareCore>,
-    cx: &mut AsyncApp,
-) -> anyhow::Result<()> {
-    let existing = cx.update(|cx| {
-        let c = core.read(cx);
-        (c.dashboard_window, c.dashboard_hwnd, c.saved_window_layout.dashboard)
-    });
-
-    if let (Some(handle), hwnd_opt, saved_placement) = existing {
-        cx.update(|cx| {
-            if let Some(raw_hwnd) = hwnd_opt {
-                if let Some(placement) = saved_placement {
-                    let always_on_top = core.read(cx).settings.always_on_top;
-                    win32_window::place_dashboard(
-                        raw_hwnd,
-                        placement.bounds,
-                        placement.maximized,
-                        always_on_top,
-                    );
-                } else {
-                    win32_window::bring_to_foreground(raw_hwnd);
-                }
-            }
-            cx.activate(true);
-            let _ = handle.update(cx, |_, window, _| {
-                window.activate_window();
-            });
-        });
-        return Ok(());
-    }
-
-    let (work_x, work_y, work_w, work_h) = win32_window::get_primary_monitor_work_area_logical();
-    let is_maximized = cx.update(|cx| core.read(cx).is_dashboard_maximized);
-    let default_bounds = Bounds {
-        origin: Point {
-            x: px(work_x),
-            y: px(work_y),
-        },
-        size: Size {
-            width: px(work_w),
-            height: px(work_h),
-        },
-    };
-    let window_bounds = if is_maximized {
-        WindowBounds::Maximized(default_bounds)
-    } else {
-        WindowBounds::Windowed(default_bounds)
-    };
-
-    let options = WindowOptions {
-        window_bounds: Some(window_bounds),
-        titlebar: Some(TitlebarOptions {
-            title: Some(concat!("RustyShare v", env!("CARGO_PKG_VERSION")).into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        }),
-        focus: true,
-        show: true,
-        window_min_size: Some(size(px(800.0), px(520.0))),
-        ..Default::default()
-    };
-
-    let core_for_view = core.clone();
-    let handle: WindowHandle<DashboardView> = cx
-        .open_window(options, move |_, cx| {
-            cx.new(|cx| DashboardView::new(core_for_view.clone(), cx))
-        })
-        .await?;
-
-    let core_for_close = core.clone();
-    let core_for_state = core.clone();
-    let any_handle: AnyWindowHandle = handle.into();
-    cx.update(|cx| {
-        cx.activate(true);
-        handle.update(cx, |_, window, cx| {
-            let hwnd = win32_window::extract_hwnd(window);
-            let (saved, always_on_top) = core_for_state.update(cx, |core, cx| {
-                core.dashboard_window = Some(any_handle);
-                core.dashboard_hwnd = hwnd;
-                cx.notify();
-                (core.saved_window_layout.dashboard, core.settings.always_on_top)
-            });
-
-            if let Some(raw_hwnd) = hwnd {
-                if let Some(placement) = saved {
-                    win32_window::place_dashboard(
-                        raw_hwnd,
-                        placement.bounds,
-                        placement.maximized,
-                        always_on_top,
-                    );
-                } else {
-                    win32_window::set_window_always_on_top(raw_hwnd, always_on_top);
-                }
-            }
-
-            window.on_window_should_close(cx, move |window, cx| {
-                core_for_close.update(cx, |core, _| {
-                    core.is_dashboard_maximized = window.is_maximized();
-                    core.save_dashboard_placement();
-                    if !core.settings.close_to_tray && !core.exiting {
-                        core.request_exit();
+    fn process_bg_job(&mut self, job: BackgroundJobResult) {
+        match job {
+            BackgroundJobResult::OcrFinished { name, result } => {
+                self.ocr_busy = false;
+                self.show_ocr_dialog = true;
+                self.ocr_source_name = name;
+                if let Ok(res) = &result {
+                    if self.ocr_auto_copy_pending && !res.full_text.trim().is_empty() {
+                        let _ = copy_text_to_clipboard(&res.full_text);
+                        self.set_status("OCR complete (copied text to clipboard)");
+                    } else {
+                        self.set_status("OCR complete");
                     }
-                });
-                true
-            });
+                } else if let Err(err) = &result {
+                    self.set_status(format!("OCR failed: {err}"));
+                }
+                self.ocr_auto_copy_pending = false;
+                self.ocr_result = Some(result);
+            }
+            other => self.process_bg_job_actions(other),
+        }
+    }
 
-            window.activate_window();
-        })?;
-        anyhow::Ok(())
-    })?;
+    /// Applies an inline text edit initiated with [`Self::begin_edit`].
+    pub fn begin_edit(&mut self, key: &str, initial: &str, hint: &str, password: bool) {
+        self.edit_seq += 1;
+        self.inline_edit = Some(InlineEdit {
+            key: key.to_string(),
+            value: initial.to_string(),
+            hint: hint.to_string(),
+            password,
+        });
+    }
 
-    Ok(())
-}
+    /// Cancels any active inline text edit.
+    pub fn cancel_edit(&mut self) {
+        self.inline_edit = None;
+    }
 
-/// Checks whether a sidebar navigation entry matches the active `DashboardPage`.
-fn matches_page(current: &DashboardPage, target: &DashboardPage) -> bool {
-    match (current, target) {
-        (DashboardPage::Home, DashboardPage::Home) => true,
-        (DashboardPage::History(_), DashboardPage::History(_)) => true,
-        (DashboardPage::Tools, DashboardPage::Tools) => true,
-        (DashboardPage::Hotkeys, DashboardPage::Hotkeys) => true,
-        (DashboardPage::Settings, DashboardPage::Settings) => true,
-        _ => false,
+    /// Applies edited text to the state identified by the inline edit key.
+    pub fn apply_inline_edit(&mut self, text: &str) {
+        let Some(edit) = self.inline_edit.as_ref() else { return };
+        let key = edit.key.clone();
+        if key == "modal.upload_text" {
+            if let Some(slot) = self.upload_text_modal.as_mut() {
+                *slot = text.to_string();
+            }
+            return;
+        }
+        if key == "modal.upload_url" {
+            if let Some(slot) = self.upload_url_modal.as_mut() {
+                *slot = text.to_string();
+            }
+            return;
+        }
+        if let Some(id) = key.strip_prefix("history.tags.") {
+            self.history_tag_edit = Some((id.to_string(), text.to_string()));
+            return;
+        }
+        if let Some(rest) = key.strip_prefix("oauth.") {
+            let mut parts = rest.splitn(2, '.');
+            let provider_tag = parts.next().unwrap_or_default();
+            let field = parts.next().unwrap_or_default();
+            if let Some((provider, client_id, client_secret)) = self.oauth_modal.as_mut() {
+                if format!("{provider:?}") == provider_tag {
+                    if field == "id" {
+                        *client_id = text.to_string();
+                    } else {
+                        *client_secret = text.to_string();
+                    }
+                }
+            }
+            return;
+        }
+        self.apply_inline_edit_to_state(&key, text);
+    }
+
+    /// Runs a global hotkey action programmatically (used by the Home shortcuts list).
+    pub fn trigger_hotkey_action(&mut self, action: HotkeyAction) {
+        self.handle_hotkey_action(action);
+    }
+
+    /// Handles `--upload <path>` from an Explorer right-click without a dashboard.
+    pub fn ingest_for_external_action(&mut self, path: &std::path::Path) {
+        match self.ingest_external_file(path, true) {
+            Ok(entry) => self.set_status(format!("Uploading {}", entry.file_name)),
+            Err(err) => self.set_status(format!("Upload failed: {err}")),
+        }
     }
 }
 
-/// Returns the header title displayed for the active `DashboardPage`.
-fn page_heading(page: &DashboardPage) -> &'static str {
-    match page {
-        DashboardPage::Home => "Dashboard Home",
-        DashboardPage::History(_) => "Capture History",
-        DashboardPage::Tools => "Productivity Tools",
-        DashboardPage::Hotkeys => "Global Hotkeys",
-        DashboardPage::Settings => "Settings",
+fn resolve_rect(rect: Option<CaptureRect>, monitor_index: Option<usize>) -> CaptureRect {
+    if let Some(r) = rect {
+        return r;
     }
+    let index = monitor_index.unwrap_or(0);
+    enumerate_monitors()
+        .into_iter()
+        .find(|m| m.index == index)
+        .map(|m| m.rect)
+        .unwrap_or_else(get_primary_monitor_rect)
 }

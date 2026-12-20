@@ -34,6 +34,87 @@ impl Default for ThemeMode {
     }
 }
 
+/// Named color theme preset shown in the theme picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Current dark, baseline.
+    #[default]
+    Graphite,
+    /// Deep navy, periwinkle accent.
+    Abyss,
+    /// Warm charcoal, orange accent.
+    Ember,
+    /// True black for OLED, teal glow.
+    Void,
+    /// Arctic blue-grey, frost accent.
+    Fjord,
+    /// Forest dark, low eye strain.
+    Moss,
+    /// Warm light, sepia ink.
+    Paper,
+    /// Cool light, crisp blue.
+    Snow,
+}
+
+impl ThemePreset {
+    /// Returns all presets in picker order.
+    pub fn all() -> &'static [ThemePreset] {
+        &[
+            ThemePreset::Graphite,
+            ThemePreset::Abyss,
+            ThemePreset::Ember,
+            ThemePreset::Void,
+            ThemePreset::Fjord,
+            ThemePreset::Moss,
+            ThemePreset::Paper,
+            ThemePreset::Snow,
+        ]
+    }
+
+    /// Display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::Graphite => "Graphite",
+            ThemePreset::Abyss => "Abyss",
+            ThemePreset::Ember => "Ember",
+            ThemePreset::Void => "Void",
+            ThemePreset::Fjord => "Fjord",
+            ThemePreset::Moss => "Moss",
+            ThemePreset::Paper => "Paper",
+            ThemePreset::Snow => "Snow",
+        }
+    }
+
+    /// Short tagline shown under the preset name.
+    pub fn description(self) -> &'static str {
+        match self {
+            ThemePreset::Graphite => "Current dark, baseline",
+            ThemePreset::Abyss => "Deep navy, periwinkle accent",
+            ThemePreset::Ember => "Warm charcoal, orange accent",
+            ThemePreset::Void => "True black for OLED, teal glow",
+            ThemePreset::Fjord => "Arctic blue-grey, frost accent",
+            ThemePreset::Moss => "Forest dark, low eye strain",
+            ThemePreset::Paper => "Warm light, sepia ink",
+            ThemePreset::Snow => "Cool light, crisp blue",
+        }
+    }
+
+    /// Whether the preset is a dark theme.
+    pub fn is_dark(self) -> bool {
+        !matches!(self, ThemePreset::Paper | ThemePreset::Snow)
+    }
+
+    /// Corresponding coarse light/dark mode.
+    pub fn mode(self) -> ThemeMode {
+        if self.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        }
+    }
+}
+
 /// Output image file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
@@ -650,6 +731,9 @@ pub struct DialogPlacement {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    /// Selected named color theme preset; `None` derives from `theme` (Dark → Graphite, Light → Snow).
+    #[serde(default)]
+    pub theme_preset: Option<ThemePreset>,
     pub window_layout: WindowLayout,
     #[serde(default)]
     pub custom_theme: CustomThemeColors,
@@ -770,6 +854,7 @@ impl Default for AppSettings {
         Self {
             window_layout: WindowLayout::default(),
             theme: ThemeMode::Dark,
+            theme_preset: None,
             custom_theme: CustomThemeColors::default(),
             ui_language: UiLanguage::English,
             always_on_top: false,
@@ -838,6 +923,20 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Resolves the active theme preset, deriving one from `theme` when none was chosen explicitly.
+    pub fn effective_preset(&self) -> ThemePreset {
+        self.theme_preset.unwrap_or(match self.theme {
+            ThemeMode::Dark => ThemePreset::Graphite,
+            ThemeMode::Light => ThemePreset::Snow,
+        })
+    }
+
+    /// Applies a named theme preset, keeping `theme` in sync for coarse dark/light checks.
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme_preset = Some(preset);
+        self.theme = preset.mode();
+    }
+
     /// Returns `true` when portable mode marker (`portable.txt` or `RustyShare_Data`) sits beside the exe.
     pub fn is_portable_mode() -> bool {
         if let Ok(exe) = std::env::current_exe() {

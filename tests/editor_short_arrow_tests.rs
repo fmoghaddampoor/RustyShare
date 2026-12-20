@@ -1,8 +1,6 @@
 use image::RgbaImage;
-use rustyshare::config::ThemeMode;
 use rustyshare::editor::{rasterize_annotations, Annotation};
-use rustyshare::ui::editor_canvas::AnnotationEditorState;
-use rustyshare::ui::theme::apply_theme;
+use rustyshare::ui::editor_page::EditorSession;
 
 #[test]
 fn short_arrow_preview_and_rasterize_do_not_panic() {
@@ -62,16 +60,11 @@ fn short_arrow_preview_and_rasterize_do_not_panic() {
     assert_eq!(rasterized.width(), 320);
     assert_eq!(rasterized.height(), 240);
 
-    let ctx = egui::Context::default();
-    let palette = apply_theme(&ctx, ThemeMode::Dark);
-    let mut editor = AnnotationEditorState::new(&ctx, base, None);
+    let mut session = EditorSession::new(base, None);
     for arrow in arrows {
-        editor.document.push_annotation(arrow);
+        session.doc.push_annotation(arrow);
     }
-
-    let _ = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = editor.render(ui, ctx, &palette);
-        });
-    });
+    let flat = session.doc.render_flattened();
+    assert_eq!(flat.dimensions(), (320, 240));
+    assert_eq!(session.doc.annotations.len(), 6);
 }

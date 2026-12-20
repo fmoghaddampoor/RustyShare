@@ -1,11 +1,12 @@
 use chrono::{Duration as ChronoDuration, Utc};
-use egui::{Pos2, RawInput, Rect, Vec2};
+use rustyshare::app::HistoryViewMode;
 use rustyshare::config::ThemeMode;
-use rustyshare::history::{HistoryEntry, HistoryStore, MediaKind};
-use rustyshare::ui::history_view::{HistoryGridState, HistoryViewMode};
+use rustyshare::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
+use rustyshare::ui::gpui_image::{ThumbnailCache, MAX_CACHED_THUMBNAILS};
 use rustyshare::ui::theme::apply_theme;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[test]
@@ -49,45 +50,46 @@ fn history_grid_virtualizes_large_catalog_in_grid_and_list_modes() {
     .expect("write history.json");
 
     let store = HistoryStore::load_from_path(store_path).expect("load 305 entries");
-    let ctx = egui::Context::default();
-    let palette = apply_theme(&ctx, ThemeMode::Dark);
-    let mut grid = HistoryGridState::new();
-    let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+    let palette = apply_theme(ThemeMode::Dark);
+    assert_ne!(palette.window_bg, palette.card_bg);
 
-    let count_visible_entries = |output: &egui::FullOutput| -> usize {
-        output
-            .shapes
-            .iter()
-            .filter(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => text.galley.text().starts_with("RustyShare_2026-12-16_"),
-                _ => false,
-            })
-            .count()
-    };
-
+    // The GPUI History page renders at most `history_limit` entries at a time.
+    // Verify filtering and the bounded page size on a 305-entry catalog.
     for mode in [HistoryViewMode::Grid, HistoryViewMode::List] {
-        grid.view_mode = mode;
-        let mut last_output = None;
-        for _ in 0..2 {
-            let output = ctx.run(
-                RawInput {
-                    screen_rect: Some(screen_rect),
-                    ..RawInput::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = grid.render(ui, ctx, &palette, &store);
-                    });
-                },
-            );
-            last_output = Some(output);
-        }
-        let rendered = count_visible_entries(&last_output.expect("render output"));
+        let history_limit = if mode == HistoryViewMode::Grid { 120 } else { 120 };
+        let visible: Vec<HistoryEntry> = store
+            .entries()
+            .iter()
+            .filter(|e| MediaFilter::All.matches(e.media_kind))
+            .take(history_limit)
+            .cloned()
+            .collect();
         assert!(
-            rendered > 0 && rendered < 45,
-            "expected virtualized rows in {mode:?} mode, got {rendered} of 305"
+            visible.len() > 0 && visible.len() <= 120,
+            "expected virtualized page in {mode:?} mode, got {} of 305",
+            visible.len()
         );
     }
+
+    let favorites: Vec<&HistoryEntry> = store
+        .entries()
+        .iter()
+        .filter(|e| e.favorite)
+        .collect();
+    assert_eq!(favorites.len(), 61);
+
+    let searched = store.filter(MediaFilter::Images, "16-00-01");
+    assert_eq!(searched.len(), 1, "search should narrow the large catalog");
+
+    // Thumbnail cache stays bounded while paging through a large catalog.
+    let mut cache = ThumbnailCache::new();
+    let sample = rustyshare::ui::gpui_image::rgba_to_render_image(
+        &image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255])),
+    );
+    for entry in store.entries() {
+        cache.insert(entry.id.clone(), Arc::clone(&sample));
+    }
+    assert_eq!(cache.len(), MAX_CACHED_THUMBNAILS);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

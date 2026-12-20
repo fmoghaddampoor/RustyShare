@@ -104,6 +104,23 @@ impl TextInput {
         self
     }
 
+    /// Updates bullet masking on an existing input.
+    pub fn set_password(&mut self, password: bool, cx: &mut Context<Self>) {
+        if self.password != password {
+            self.password = password;
+            cx.notify();
+        }
+    }
+
+    /// Replaces the placeholder copy shown while the input is empty.
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let next = placeholder.into();
+        if self.placeholder != next {
+            self.placeholder = next;
+            cx.notify();
+        }
+    }
+
     /// Attaches a change listener invoked after every edit.
     pub fn on_change(mut self, callback: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_change_cb = Some(Rc::new(callback));
@@ -1340,6 +1357,153 @@ pub fn modal_backdrop(id: impl Into<ElementId>, palette: &AppPalette) -> Statefu
         .justify_center()
         .bg(rgba_u8(0, 0, 0, 148))
         .occlude()
+}
+
+
+/// Section heading text with the primary foreground color.
+pub fn heading(text: impl Into<SharedString>, palette: &AppPalette) -> Div {
+    div()
+        .text_size(px(19.0))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(palette.text_primary)
+        .child(text.into())
+}
+
+/// Card or panel title text.
+pub fn panel_title(text: impl Into<SharedString>, palette: &AppPalette) -> Div {
+    div()
+        .text_size(px(13.5))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(palette.text_primary)
+        .child(text.into())
+}
+
+/// Standard body copy with the primary foreground color.
+pub fn body(text: impl Into<SharedString>, palette: &AppPalette) -> Div {
+    div()
+        .text_size(px(12.5))
+        .text_color(palette.text_primary)
+        .child(text.into())
+}
+
+/// Secondary muted caption text.
+pub fn muted(text: impl Into<SharedString>, palette: &AppPalette) -> Div {
+    div()
+        .text_size(px(11.5))
+        .text_color(palette.text_secondary)
+        .child(text.into())
+}
+
+/// Plain padded card surface without a header.
+pub fn plain_card(palette: &AppPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded_lg()
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+}
+
+/// Compact "−  value  +" numeric stepper with decrement and increment callbacks.
+pub fn stepper(
+    id_prefix: &'static str,
+    value_label: impl Into<SharedString>,
+    palette: &AppPalette,
+    on_dec: impl Fn(&mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let dec = mini_icon_button(
+        SharedString::from(format!("{id_prefix}-dec")),
+        "−",
+        palette,
+    )
+    .on_click(move |_, window, cx| on_dec(window, cx));
+    let inc = mini_icon_button(
+        SharedString::from(format!("{id_prefix}-inc")),
+        "+",
+        palette,
+    )
+    .on_click(move |_, window, cx| on_inc(window, cx));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(dec)
+        .child(
+            div()
+                .min_w(px(44.0))
+                .text_align(gpui::TextAlign::Center)
+                .text_size(px(12.5))
+                .text_color(palette.text_primary)
+                .child(value_label.into()),
+        )
+        .child(inc)
+}
+
+/// Small square button showing a single glyph, used by steppers and compact toolbars.
+pub fn mini_icon_button(
+    id: impl Into<ElementId>,
+    glyph: impl Into<SharedString>,
+    palette: &AppPalette,
+) -> Stateful<Div> {
+    let hover = palette.hover_bg;
+    let bg = palette.control_bg();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(24.0))
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(palette.button_border())
+        .text_size(px(12.5))
+        .text_color(palette.text_primary)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(glyph.into())
+}
+
+/// Compact chip-style button for dense action rows.
+pub fn chip_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: &AppPalette,
+    active: bool,
+) -> Stateful<Div> {
+    let bg = if active { palette.accent } else { palette.control_bg() };
+    let hover = if active { palette.accent_hover() } else { palette.hover_bg };
+    let fg = if active {
+        rgb_u8(255, 255, 255)
+    } else {
+        palette.text_primary
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(if active {
+            palette.accent
+        } else {
+            palette.card_border
+        })
+        .text_size(px(11.5))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label.into())
 }
 
 /// Maps a UTF-8 byte index in `content` to a UTF-8 byte index in its `*`-masked string.

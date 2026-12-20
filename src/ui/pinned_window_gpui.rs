@@ -1,12 +1,12 @@
 //! GPUI always-on-top pinned screenshot windows.
 
 use crate::app::RustyShareCore;
-use crate::capture::{copy_image_to_clipboard, copy_text_to_clipboard, get_primary_monitor_rect};
-use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
-use crate::ui::win32_window;
+use crate::capture::{copy_image_to_clipboard, copy_text_to_clipboard};
+use crate::ui::gpui_image::rgba_to_render_image;
+use crate::ui::theme::AppPalette;
 use gpui::{
-    div, img, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    MouseButton, ObjectFit, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, MouseButton, ObjectFit,
+    Render, Window,
 };
 use image::RgbaImage;
 use std::sync::Arc;
@@ -22,14 +22,15 @@ pub struct PinnedSnipView {
 }
 
 impl PinnedSnipView {
-    fn new(
+    /// Creates a pinned snapshot view.
+    pub fn new(
         core: Entity<RustyShareCore>,
-        palette: AppPalette,
         title: String,
         image: RgbaImage,
         cx: &mut Context<Self>,
     ) -> Self {
-        let render_image = crate::ui::gpui_image::rgba_to_render_image(&image);
+        let palette = core.read(cx).palette.clone();
+        let render_image = rgba_to_render_image(&image);
         Self {
             core,
             palette,
@@ -39,14 +40,43 @@ impl PinnedSnipView {
             focus_handle: cx.focus_handle(),
         }
     }
+
+    /// Focus handle used to route Escape to close the pin.
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    fn header_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        palette: &AppPalette,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let hover = palette.hover_bg;
+        let fg = palette.text_primary;
+        div()
+            .id(id)
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded_sm()
+            .text_size(px(11.0))
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, window, cx| on_click(window, cx))
+            .child(label)
+    }
 }
 
 impl Render for PinnedSnipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let core_copy = self.core.clone();
+        let core_save = self.core.clone();
         let raw_for_copy = Arc::clone(&self.raw_image);
         let raw_for_path = Arc::clone(&self.raw_image);
+        let title_for_copy = self.title.clone();
 
         div()
             .relative()
@@ -80,6 +110,7 @@ impl Render for PinnedSnipView {
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
+                            .overflow_hidden()
                             .child(self.title.clone()),
                     )
                     .child(
@@ -87,47 +118,19 @@ impl Render for PinnedSnipView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id("pin-copy")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .text_size(px(11.0))
-                                    .text_color(palette.text_primary)
-                                    .cursor_pointer()
-                                    .hover({
-                                        let hover = palette.hover_bg;
-                                        move |s| s.bg(hover)
-                                    })
-                                    .on_click(move |_, _, _| {
-                                        let _ = copy_image_to_clipboard(&raw_for_copy);
-                                    })
-                                    .child("Copy"),
-                            )
-                            .child(
-                                div()
-                                    .id("pin-path")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .text_size(px(11.0))
-                                    .text_color(palette.text_primary)
-                                    .cursor_pointer()
-                                    .hover({
-                                        let hover = palette.hover_bg;
-                                        move |s| s.bg(hover)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        core_copy.update(cx, |core, cx| {
-                                            core.pin_image_to_disk(
-                                                &raw_for_path,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child("Save"),
-                            )
+                            .child(self.header_chip("pin-copy", "Copy", &palette, move |_, cx| {
+                                let _ = copy_image_to_clipboard(&raw_for_copy);
+                                core_copy.update(cx, |core, cx| {
+                                    core.set_status(format!("Copied pinned image '{title_for_copy}'"));
+                                    cx.notify();
+                                });
+                            }))
+                            .child(self.header_chip("pin-save", "Save", &palette, move |_, cx| {
+                                core_save.update(cx, |core, cx| {
+                                    core.pin_image_to_disk(&raw_for_path);
+                                    cx.notify();
+                                });
+                            }))
                             .child(
                                 div()
                                     .id("pin-close")
@@ -137,7 +140,7 @@ impl Render for PinnedSnipView {
                                     .size(px(20.0))
                                     .rounded_sm()
                                     .text_size(px(12.0))
-                                    .text_color(rgb_u8(255, 255, 255))
+                                    .text_color(crate::ui::theme::rgb_u8(255, 255, 255))
                                     .bg(palette.danger)
                                     .cursor_pointer()
                                     .on_click(|_, window, _| window.remove_window())
@@ -146,11 +149,18 @@ impl Render for PinnedSnipView {
                     ),
             )
             .child(
-                div().flex_1().w_full().overflow_hidden().child(
-                    img(Arc::clone(&self.render_image))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                ),
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
+                    .child(
+                        img(Arc::clone(&self.render_image))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
             )
     }
 }
@@ -161,70 +171,7 @@ impl Focusable for PinnedSnipView {
     }
 }
 
-/// Opens a new pinned screenshot window centered near the primary monitor.
-pub fn open_pinned_snip_window(
-    core: Entity<RustyShareCore>,
-    image: RgbaImage,
-    title: String,
-    palette: AppPalette,
-    cx: &mut App,
-) -> anyhow::Result<()> {
-    let img_w = image.width().max(1) as f32;
-    let img_h = image.height().max(1) as f32;
-    let (work_x, work_y, work_w, work_h) = win32_window::get_primary_monitor_work_area_logical();
-    let max_w = (work_w * 0.72).max(160.0);
-    let max_h = (work_h * 0.72).max(120.0);
-    let scale = (max_w / img_w).min(max_h / img_h).min(1.0);
-    let win_w = (img_w * scale).max(180.0);
-    let win_h = (img_h * scale + 28.0).max(120.0);
-    let offset = (rand_offset(core.clone(), cx) * 36.0).clamp(0.0, 180.0);
-    let x = (work_x + (work_w - win_w) * 0.5 + offset - 18.0).max(work_x);
-    let y = (work_y + (work_h - win_h) * 0.5 + offset - 18.0).max(work_y);
-
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(x), px(y)),
-            size: size(px(win_w), px(win_h)),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some("RustyShare Pin".into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        }),
-        focus: true,
-        show: true,
-        is_movable: true,
-        is_resizable: true,
-        window_min_size: Some(size(px(120.0), px(90.0))),
-        ..Default::default()
-    };
-
-    let task = cx.open_window(options, move |window, cx| {
-        let hwnd = win32_window::extract_hwnd(window);
-        cx.new(|cx| PinnedSnipView::new(core, palette, title, image, cx))
-    });
-    cx.spawn(async move |cx| {
-        if let Ok(handle) = task.await {
-            cx.update(|cx| {
-                let _ = handle.update(cx, |_, window, _| {
-                    if let Some(hwnd) = win32_window::extract_hwnd(window) {
-                        win32_window::set_window_always_on_top(hwnd, true);
-                        win32_window::set_exclude_from_capture(hwnd, true);
-                        win32_window::set_toolwindow_style(hwnd, true);
-                    }
-                    window.activate_window();
-                });
-            });
-        }
-    })
-    .detach();
-    let _ = (get_primary_monitor_rect(), rgba_u8(0, 0, 0, 0));
-    Ok(())
-}
-
-fn rand_offset(core: Entity<RustyShareCore>, cx: &mut App) -> f32 {
-    core.update(cx, |core, _| {
-        core.next_pin_offset = (core.next_pin_offset + 1) % 5;
-        core.next_pin_offset as f32
-    })
+/// Helper used by the pin header to copy plain text (kept for API parity).
+pub fn copy_pin_path_text(path: &str) {
+    let _ = copy_text_to_clipboard(path);
 }

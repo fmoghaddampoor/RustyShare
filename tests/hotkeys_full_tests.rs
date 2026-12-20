@@ -1,7 +1,7 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use rustyshare::config::{
-    egui_key_to_binding_name, parse_key_code, HotkeyAction, HotkeyBinding, HotkeySettings,
+    gpui_key_to_binding_name, parse_key_code, HotkeyAction, HotkeyBinding, HotkeySettings,
     HotkeyTaskOverride,
 };
 use rustyshare::hotkeys::HotkeyManager;
@@ -55,90 +55,23 @@ fn all_hotkey_actions_have_metadata_distinct_defaults_and_mutable_accessors() {
 }
 
 #[test]
-fn egui_key_mapping_and_parse_key_code_roundtrip_all_supported_keys() {
-    let supported_egui_keys = [
-        egui::Key::A,
-        egui::Key::B,
-        egui::Key::C,
-        egui::Key::D,
-        egui::Key::E,
-        egui::Key::F,
-        egui::Key::G,
-        egui::Key::H,
-        egui::Key::I,
-        egui::Key::J,
-        egui::Key::K,
-        egui::Key::L,
-        egui::Key::M,
-        egui::Key::N,
-        egui::Key::O,
-        egui::Key::P,
-        egui::Key::Q,
-        egui::Key::R,
-        egui::Key::S,
-        egui::Key::T,
-        egui::Key::U,
-        egui::Key::V,
-        egui::Key::W,
-        egui::Key::X,
-        egui::Key::Y,
-        egui::Key::Z,
-        egui::Key::Num0,
-        egui::Key::Num1,
-        egui::Key::Num2,
-        egui::Key::Num3,
-        egui::Key::Num4,
-        egui::Key::Num5,
-        egui::Key::Num6,
-        egui::Key::Num7,
-        egui::Key::Num8,
-        egui::Key::Num9,
-        egui::Key::F1,
-        egui::Key::F2,
-        egui::Key::F3,
-        egui::Key::F4,
-        egui::Key::F5,
-        egui::Key::F6,
-        egui::Key::F7,
-        egui::Key::F8,
-        egui::Key::F9,
-        egui::Key::F10,
-        egui::Key::F11,
-        egui::Key::F12,
-        egui::Key::Space,
-        egui::Key::Tab,
-        egui::Key::Insert,
-        egui::Key::Delete,
-        egui::Key::Home,
-        egui::Key::End,
-        egui::Key::PageUp,
-        egui::Key::PageDown,
-        egui::Key::ArrowUp,
-        egui::Key::ArrowDown,
-        egui::Key::ArrowLeft,
-        egui::Key::ArrowRight,
-        egui::Key::Minus,
-        egui::Key::Equals,
-        egui::Key::Plus,
-        egui::Key::OpenBracket,
-        egui::Key::CloseBracket,
-        egui::Key::Backslash,
-        egui::Key::Semicolon,
-        egui::Key::Quote,
-        egui::Key::Comma,
-        egui::Key::Period,
-        egui::Key::Slash,
-        egui::Key::Backtick,
+fn gpui_key_mapping_and_parse_key_code_roundtrip_all_supported_keys() {
+    let supported_keys = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+        "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+        "space", "tab", "insert", "delete", "home", "end", "pageup", "pagedown", "up", "down",
+        "left", "right", "-", "=", "+", "[", "]", "\\", ";", "'", ",", ".", "/", "`",
     ];
 
-    for key in supported_egui_keys {
-        let name = egui_key_to_binding_name(key)
+    for key in supported_keys {
+        let name = gpui_key_to_binding_name(key)
             .unwrap_or_else(|| panic!("Expected binding name for {key:?}"));
         parse_key_code(&name)
             .unwrap_or_else(|err| panic!("Expected parse_key_code({name:?}) to succeed: {err}"));
     }
 
-    assert_eq!(egui_key_to_binding_name(egui::Key::Num1).as_deref(), Some("1"));
+    assert_eq!(gpui_key_to_binding_name("1").as_deref(), Some("1"));
     assert_eq!(parse_key_code("1").unwrap(), Code::Digit1);
     assert_eq!(parse_key_code("digit1").unwrap(), Code::Digit1);
     assert_eq!(parse_key_code(" PrtSc ").unwrap(), Code::PrintScreen);
@@ -149,7 +82,7 @@ fn egui_key_mapping_and_parse_key_code_roundtrip_all_supported_keys() {
     assert_eq!(parse_key_code("pause").unwrap(), Code::Pause);
     assert_eq!(parse_key_code("scrolllock").unwrap(), Code::ScrollLock);
 
-    assert_eq!(egui_key_to_binding_name(egui::Key::Escape), None);
+    assert_eq!(gpui_key_to_binding_name("escape"), None);
     assert!(parse_key_code("NotARealKey").is_err());
 }
 

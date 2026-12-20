@@ -1,12 +1,13 @@
 //! RustyShare's Windows capture, recording, editing, and sharing components.
 //!
-//! [`app::RustyShareApp`] coordinates the desktop UI and system tray. Capture and
+//! [`app::RustyShareCore`] coordinates the GPUI desktop UI and system tray. Capture and
 //! recording write files to the configured output folder, and [`history`] stores
 //! their metadata for playback, editing, and sharing. The MCP server uses [`ipc`]
 //! for commands that require the desktop process.
 
 /// Desktop application state, workflows, and background job dispatch.
 pub mod app;
+mod app_actions;
 /// Audio endpoints, WASAPI capture, mixing, playback, and notification sounds.
 pub mod audio;
 /// Native browser messaging and browser extension integration.

@@ -3,7 +3,7 @@ use rustyshare::capture::{
     enumerate_detailed_windows, get_primary_monitor_rect, CaptureRect, ScreenRegionCapturer,
     ScrollMethod, ScrollingOptions,
 };
-use rustyshare::ui::capture_overlay::{bounding_rect_from_points, mask_image_to_shape, RegionShape};
+use rustyshare::ui::capture_shapes::{bounding_rect_from_points, mask_image_to_shape, RegionShape};
 
 #[test]
 fn screen_capturer_gdi_fallback_captures_non_empty_frame() {

@@ -1,5 +1,5 @@
 use rustyshare::config::{
-    default_output_directory, egui_key_to_binding_name, AppSettings, HotkeyAction, HotkeyBinding,
+    default_output_directory, gpui_key_to_binding_name, AppSettings, HotkeyAction, HotkeyBinding,
     HotkeySettings, ThemeMode,
 };
 use rustyshare::logging::build_session_log_path;
@@ -97,6 +97,6 @@ fn hotkey_bindings_display_and_convert_to_global_hotkey() {
     assert_eq!(disabled.display_string(), "None");
     assert!(disabled.to_global_hotkey().unwrap().is_none());
 
-    assert_eq!(egui_key_to_binding_name(egui::Key::S).as_deref(), Some("S"));
-    assert_eq!(egui_key_to_binding_name(egui::Key::F9).as_deref(), Some("F9"));
+    assert_eq!(gpui_key_to_binding_name("s").as_deref(), Some("S"));
+    assert_eq!(gpui_key_to_binding_name("f9").as_deref(), Some("F9"));
 }

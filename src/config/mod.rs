@@ -13,6 +13,6 @@ pub use i18n::{tr, UiLanguage};
 pub use settings::{
     default_output_directory, expand_filename_template, AfterCaptureTasks, AfterUploadTasks,
     AppSettings, AudioOnlyFormat, CustomThemeColors, FfmpegVideoCodec, FilenameContext,
-    GifSettings, ImageFormatSetting, ScrollMethodSetting, ThemeMode, TrayClickAction,
+    GifSettings, ImageFormatSetting, ScrollMethodSetting, ThemeMode, ThemePreset, TrayClickAction,
     UrlCopyFormat, VideoCodec, VideoContainer, VideoSettings, WebcamCorner,
 };

@@ -4,7 +4,16 @@ use rustyshare::editor::{Annotation, EditorDocument, FontFamilyChoice};
 use rustyshare::tools::{
     apply_effect_layer, render_code_snippet_image, ImageEffectLayer, WatermarkCorner,
 };
-use rustyshare::ui::AppPalette;
+use rustyshare::ui::{rgba_u8, AppPalette};
+
+fn rgba_bytes(color: gpui::Rgba) -> [u8; 4] {
+    [
+        (color.r * 255.0).round() as u8,
+        (color.g * 255.0).round() as u8,
+        (color.b * 255.0).round() as u8,
+        (color.a * 255.0).round() as u8,
+    ]
+}
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,7 +110,7 @@ fn code_shot_custom_theme_fonts_and_undo_history() {
         ..CustomThemeColors::default()
     };
     let default_pal = AppPalette::for_mode_with_custom(ThemeMode::Dark, Some(&disabled_custom));
-    assert_ne!(default_pal.accent.to_array(), [255, 0, 128, 255]);
+    assert_ne!(rgba_bytes(default_pal.accent), [255, 0, 128, 255]);
 
     let enabled_custom = CustomThemeColors {
         enabled: true,
@@ -110,8 +119,8 @@ fn code_shot_custom_theme_fonts_and_undo_history() {
         ..CustomThemeColors::default()
     };
     let custom_pal = AppPalette::for_mode_with_custom(ThemeMode::Dark, Some(&enabled_custom));
-    assert_eq!(custom_pal.accent.to_array(), [220, 38, 38, 255]);
-    assert_eq!(custom_pal.window_bg.to_array(), [12, 14, 18, 255]);
+    assert_eq!(rgba_bytes(custom_pal.accent), rgba_bytes(rgba_u8(220, 38, 38, 255)));
+    assert_eq!(rgba_bytes(custom_pal.window_bg), rgba_bytes(rgba_u8(12, 14, 18, 255)));
 
     for (legacy, fallback) in [
         ("segoe_ui", FontFamilyChoice::Inter),

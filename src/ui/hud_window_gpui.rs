@@ -4,30 +4,58 @@ use crate::app::RustyShareCore;
 use crate::recording::RecordingMode;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, Render, Window,
+    div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window,
 };
 
 /// Compact always-on-top HUD showing recording status, elapsed time, and controls.
 pub struct RecordingHudView {
     core: Entity<RustyShareCore>,
-    palette: AppPalette,
     focus_handle: FocusHandle,
+    _sub: Subscription,
 }
 
 impl RecordingHudView {
     /// Creates a HUD view bound to the shared core state.
-    pub fn new(core: Entity<RustyShareCore>, palette: AppPalette, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Entity<RustyShareCore>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&core, |_, _, cx| cx.notify());
         Self {
             core,
-            palette,
             focus_handle: cx.focus_handle(),
+            _sub: sub,
         }
+    }
+
+    fn action_button(
+        &self,
+        id: &'static str,
+        label: impl Into<gpui::SharedString>,
+        palette: &AppPalette,
+        bg: gpui::Rgba,
+        fg: gpui::Rgba,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let hover = palette.hover_bg;
+        div()
+            .id(id)
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded_md()
+            .bg(bg)
+            .border_1()
+            .border_color(palette.card_border)
+            .text_size(px(11.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, window, cx| on_click(window, cx))
+            .child(label.into())
     }
 }
 
 impl Render for RecordingHudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, countdown, recording, elapsed_ms, paused, stopping, mode, desktop_muted, mic_muted) = {
+        let (palette, countdown, recording, elapsed_ms, paused, stopping, mode, desktop_muted, mic_muted, desktop_available, mic_available) = {
             let core = self.core.read(cx);
             let countdown = core.pending_video_countdown.as_ref().map(|cd| {
                 let rem = cd.start_at.saturating_duration_since(std::time::Instant::now());
@@ -44,9 +72,23 @@ impl Render for RecordingHudView {
                     Some(state.mode),
                     state.is_desktop_muted(),
                     state.is_mic_muted(),
+                    state.is_desktop_available(),
+                    state.is_mic_available(),
                 )
             } else {
-                (core.palette.clone(), countdown, false, 0.0, false, false, None, false, false)
+                (
+                    core.palette.clone(),
+                    countdown,
+                    false,
+                    0.0,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
             }
         };
 
@@ -59,19 +101,20 @@ impl Render for RecordingHudView {
                 .justify_center()
                 .gap(px(6.0))
                 .size_full()
-                .bg(rgba_u8(18, 20, 26, 240))
+                .rounded_lg()
+                .bg(rgba_u8(18, 20, 26, 242))
                 .border_1()
                 .border_color(palette.accent)
                 .child(
                     div()
-                        .text_size(px(40.0))
+                        .text_size(px(42.0))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(palette.text_primary)
                         .child(format!("{seconds}")),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .text_color(palette.text_secondary)
                         .child("Recording starts soon"),
                 )
@@ -89,7 +132,10 @@ impl Render for RecordingHudView {
                         .text_color(palette.text_primary)
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
-                            core_cancel.update(cx, |core, cx| core.cancel_recording_countdown(cx));
+                            core_cancel.update(cx, |core, cx| {
+                                core.cancel_recording_countdown();
+                                cx.notify();
+                            });
                         })
                         .child("Cancel"),
                 );
@@ -101,6 +147,7 @@ impl Render for RecordingHudView {
                 .items_center()
                 .justify_center()
                 .size_full()
+                .rounded_lg()
                 .bg(palette.card_bg)
                 .text_size(px(12.0))
                 .text_color(palette.text_secondary)
@@ -121,6 +168,9 @@ impl Render for RecordingHudView {
         let core_stop = self.core.clone();
         let core_desktop = self.core.clone();
         let core_mic = self.core.clone();
+        let control_bg = palette.control_bg();
+        let control_fg = palette.text_primary;
+        let is_gif = mode == Some(RecordingMode::Gif);
 
         div()
             .flex()
@@ -129,7 +179,8 @@ impl Render for RecordingHudView {
             .gap(px(10.0))
             .size_full()
             .px(px(12.0))
-            .bg(rgba_u8(18, 20, 26, 245))
+            .rounded_lg()
+            .bg(rgba_u8(18, 20, 26, 246))
             .border_1()
             .border_color(palette.accent)
             .track_focus(&self.focus_handle)
@@ -174,99 +225,72 @@ impl Render for RecordingHudView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .when(mode != Some(RecordingMode::Gif), |d| {
+                    .when(!is_gif, |d| {
                         let label = if desktop_muted { "Desktop Muted" } else { "Desktop" };
                         d.child(
-                            div()
-                                .id("hud-desktop-mute")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded_md()
-                                .bg(palette.control_bg())
-                                .border_1()
-                                .border_color(palette.card_border)
-                                .text_size(px(11.0))
-                                .text_color(palette.text_primary)
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    core_desktop.update(cx, |core, _| {
-                                        if let Some(state) = core.recorder.state() {
+                            self.action_button("hud-desktop-mute", label, &palette, control_bg, control_fg, move |_, cx| {
+                                core_desktop.update(cx, |core, cx| {
+                                    if let Some(state) = core.recorder.state() {
+                                        if desktop_available {
                                             let muted = state.toggle_desktop_mute();
                                             core.settings.video.record_desktop_audio = !muted;
                                             let _ = core.settings.save();
                                         }
-                                    });
-                                })
-                                .child(label),
+                                    }
+                                    cx.notify();
+                                });
+                            }),
                         )
                     })
-                    .when(mode != Some(RecordingMode::Gif), |d| {
+                    .when(!is_gif, |d| {
                         let label = if mic_muted { "Mic Muted" } else { "Mic" };
                         d.child(
-                            div()
-                                .id("hud-mic-mute")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded_md()
-                                .bg(palette.control_bg())
-                                .border_1()
-                                .border_color(palette.card_border)
-                                .text_size(px(11.0))
-                                .text_color(palette.text_primary)
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    core_mic.update(cx, |core, _| {
-                                        if let Some(state) = core.recorder.state() {
+                            self.action_button("hud-mic-mute", label, &palette, control_bg, control_fg, move |_, cx| {
+                                core_mic.update(cx, |core, cx| {
+                                    if let Some(state) = core.recorder.state() {
+                                        if mic_available {
                                             let muted = state.toggle_mic_mute();
                                             core.settings.video.record_microphone = !muted;
                                             let _ = core.settings.save();
                                         }
-                                    });
-                                })
-                                .child(label),
+                                    }
+                                    cx.notify();
+                                });
+                            }),
                         )
                     })
-                    .child(
-                        div()
-                            .id("hud-pause")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded_md()
-                            .bg(palette.control_bg())
-                            .border_1()
-                            .border_color(palette.card_border)
-                            .text_size(px(11.0))
-                            .text_color(palette.text_primary)
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                core_pause.update(cx, |core, _| {
-                                    if let Some(paused) = core.recorder.toggle_pause() {
-                                        core.set_status(if paused {
-                                            "Recording paused"
-                                        } else {
-                                            "Recording resumed"
-                                        });
-                                    }
-                                });
-                            })
-                            .child(if paused { "Resume" } else { "Pause" }),
-                    )
-                    .child(
-                        div()
-                            .id("hud-stop")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_md()
-                            .bg(palette.danger)
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb_u8(255, 255, 255))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                core_stop.update(cx, |core, cx| core.stop_active_recording(cx));
-                            })
-                            .child("Stop"),
-                    ),
+                    .child(self.action_button(
+                        "hud-pause",
+                        if paused { "Resume" } else { "Pause" },
+                        &palette,
+                        control_bg,
+                        control_fg,
+                        move |_, cx| {
+                            core_pause.update(cx, |core, cx| {
+                                if let Some(paused) = core.recorder.toggle_pause() {
+                                    core.set_status(if paused {
+                                        "Recording paused"
+                                    } else {
+                                        "Recording resumed"
+                                    });
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(self.action_button(
+                        "hud-stop",
+                        "Stop",
+                        &palette,
+                        palette.danger,
+                        rgb_u8(255, 255, 255),
+                        move |_, cx| {
+                            core_stop.update(cx, |core, cx| {
+                                core.stop_active_recording();
+                                cx.notify();
+                            });
+                        },
+                    )),
             )
     }
 }
