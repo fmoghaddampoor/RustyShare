@@ -1,18 +1,16 @@
 //! GPUI desktop application core: event-driven tray/hotkey/IPC loop, window orchestration, and workflows.
 
 use crate::capture::{
-    copy_file_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard, enumerate_monitors,
-    enumerate_visible_windows, get_cursor_screen_pos, get_primary_monitor_rect,
-    get_virtual_screen_rect, read_image_from_clipboard, read_text_from_clipboard,
-    CaptureRect, MonitorInfo, WindowInfo,
+    copy_text_to_clipboard, enumerate_monitors, get_primary_monitor_rect, CaptureRect,
+    MonitorInfo, WindowInfo,
 };
 use crate::config::settings::{DashboardPlacement, WindowLayout};
-use crate::config::{AppSettings, HotkeyAction, HotkeyTaskOverride, ThemeMode, ThemePreset, TrayClickAction, WorkflowActionKind};
+use crate::config::{AppSettings, HotkeyAction, HotkeyTaskOverride, ThemePreset};
 use crate::history::{HistoryStore, MediaFilter};
 use crate::hotkeys::HotkeyManager;
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, PendingIpcCommand};
 use crate::logging::set_crash_breadcrumb;
-use crate::recording::{CompletedRecording, RecordingManager, RecordingMode};
+use crate::recording::{RecordingManager, RecordingMode};
 use crate::tools::{check_github_latest_release, UpdateCheckInfo};
 use crate::tray::{TrayAction, TrayClickKind, TrayController};
 use crate::ui::capture_overlay_gpui::CapturePurpose;
@@ -116,6 +114,28 @@ impl ToolsTab {
             ToolsTab::BackgroundRemover => "Background Remover",
             ToolsTab::PhotoEditor => "Photo Editor",
             ToolsTab::UploadQueue => "Upload Queue",
+        }
+    }
+
+    /// Short caption shown under the tab title in the horizontal tab strip.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ToolsTab::QrCode => "QR Code Generator & Scanner",
+            ToolsTab::Effects => "Stackable Image Effects Engine",
+            ToolsTab::Colors => "ShareX Color Picker Dialog",
+            ToolsTab::Combine => "Image Combiner",
+            ToolsTab::Split => "Image Splitter & Thumbnailer",
+            ToolsTab::BatchConvert => "Batch Image Converter",
+            ToolsTab::HashCheck => "File Hash Calculator & Verifier",
+            ToolsTab::DirIndexer => "Folder Tree Index Generator",
+            ToolsTab::Ocr => "Windows OCR Text Extraction",
+            ToolsTab::CodeShot => "Code Snippet Image Generator",
+            ToolsTab::DnsChanger => "Quick DNS Preset Switcher",
+            ToolsTab::Network => "Network Adapter Info",
+            ToolsTab::AutoCapture => "Auto Capture (Timelapse)",
+            ToolsTab::BackgroundRemover => "Remove an image background",
+            ToolsTab::PhotoEditor => "Quick photo adjustments",
+            ToolsTab::UploadQueue => "Live Upload Queue",
         }
     }
 }
@@ -279,10 +299,7 @@ pub(crate) enum WinOp {
     HudBounds { hwnd: isize, x: i32, y: i32, width: u32, height: u32, exclude: bool },
     PinSetup { hwnd: isize, x: i32, y: i32, width: i32, height: i32 },
     SetAlwaysOnTop { hwnd: isize, on_top: bool },
-    SetExcludeFromCapture { hwnd: isize, exclude: bool },
-    SetToolWindow { hwnd: isize, toolwindow: bool },
     OpenFolder(PathBuf),
-    RevealFile(PathBuf),
 }
 
 pub(crate) fn spawn_winop_worker(rx: Receiver<WinOp>) {
@@ -321,17 +338,10 @@ pub(crate) fn spawn_winop_worker(rx: Receiver<WinOp>) {
                     WinOp::SetAlwaysOnTop { hwnd, on_top } => {
                         win32_window::set_window_always_on_top(hwnd, on_top);
                     }
-                    WinOp::SetExcludeFromCapture { hwnd, exclude } => {
-                        win32_window::set_exclude_from_capture(hwnd, exclude);
-                    }
-                    WinOp::SetToolWindow { hwnd, toolwindow } => {
-                        win32_window::set_toolwindow_style(hwnd, toolwindow);
-                    }
                     WinOp::OpenFolder(dir) => {
                         let _ = std::fs::create_dir_all(&dir);
                         win32_window::open_path_in_explorer(&dir);
                     }
-                    WinOp::RevealFile(path) => win32_window::reveal_file_in_explorer(&path),
                 }
             }
         });
@@ -342,7 +352,6 @@ pub(crate) fn spawn_winop_worker(rx: Receiver<WinOp>) {
 pub(crate) struct PendingVideoCountdown {
     pub rect: CaptureRect,
     pub max_duration_secs: Option<f64>,
-    pub total_secs: u32,
     pub start_at: Instant,
 }
 
@@ -1055,7 +1064,7 @@ pub struct RustyShareCore {
     _show_window_waiter: Option<win32_window::ShowWindowWaiter>,
     pub(crate) wake_tx: async_channel::Sender<WakeSignal>,
     app_exited: Arc<AtomicBool>,
-    pub winop_tx: Sender<WinOp>,
+    pub(crate) winop_tx: Sender<WinOp>,
     pub tick_fast: Arc<AtomicBool>,
     // Windows
     pub dashboard_window: Option<AnyWindowHandle>,
@@ -1101,10 +1110,10 @@ pub struct RustyShareCore {
     pub auto_capture_count: u32,
     pub pending_recording_stop_reply: Option<Sender<IpcResponse>>,
     pub recording_border: Option<crate::ui::recording_border::RecordingBorderOverlay>,
-    pub pending_video_countdown: Option<PendingVideoCountdown>,
+    pub(crate) pending_video_countdown: Option<PendingVideoCountdown>,
     // Uploads and watch folders
     pub upload_queue: UploadQueueManager,
-    pub pending_uploads: VecDeque<PendingUpload>,
+    pub(crate) pending_uploads: VecDeque<PendingUpload>,
     pub upload_results: VecDeque<(String, String)>,
     watch_tracker: WatchFolderTracker,
     next_watch_poll_at: Instant,
@@ -1717,6 +1726,11 @@ impl RustyShareCore {
     /// Current status banner text, if any.
     pub fn status_text(&self) -> String {
         self.status_message.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+    }
+
+    /// Runs a tray/sidebar action from UI code, matching tray-menu behavior exactly.
+    pub fn run_tray_action(&mut self, action: TrayAction) {
+        self.handle_tray_action(action);
     }
 
     fn handle_tray_action(&mut self, action: TrayAction) {

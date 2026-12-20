@@ -1,6 +1,6 @@
 //! GPUI media viewer page for images, animated GIFs, videos, and audio recordings.
 
-use crate::app::{DashboardPage, RustyShareCore};
+use crate::app::DashboardPage;
 use crate::capture::copy_text_to_clipboard;
 use crate::history::{HistoryEntry, MediaFilter, MediaKind};
 use crate::playback::audio_player::AudioPlayer;
@@ -32,6 +32,12 @@ pub struct ViewerState {
     pub media: ViewerMedia,
     pub last_tick: Instant,
     pub gif_playing: bool,
+    /// Whether the video Trim / Export GIF bar is expanded.
+    pub show_trim: bool,
+    /// Trim range start in seconds.
+    pub trim_start: f64,
+    /// Trim range end in seconds (0 means "use full duration").
+    pub trim_end: f64,
 }
 
 impl ViewerState {
@@ -61,6 +67,9 @@ impl ViewerState {
             media,
             last_tick: Instant::now(),
             gif_playing: true,
+            show_trim: false,
+            trim_start: 0.0,
+            trim_end: 0.0,
         }
     }
 }
@@ -571,6 +580,159 @@ impl DashboardView {
                 if let Some(err) = err {
                     row = row.child(muted(format!("Decoder note: {err}"), palette));
                 }
+                // Trim / GIF export controls (restored from the original media viewer).
+                let (show_trim, trim_start, trim_end_raw) = {
+                    let c = self.core.read(cx);
+                    c.viewer
+                        .as_ref()
+                        .filter(|v| v.entry.id == entry.id)
+                        .map(|v| (v.show_trim, v.trim_start, v.trim_end))
+                        .unwrap_or((false, 0.0, 0.0))
+                };
+                let trim_end = if trim_end_raw > trim_start + 0.05 {
+                    trim_end_raw.min(dur)
+                } else {
+                    dur
+                };
+                let trim_start = trim_start.clamp(0.0, (dur - 0.1).max(0.0));
+                let core_trim_toggle = self.core.clone();
+                let eid_trim_toggle = entry.id.clone();
+                row = row.child(
+                    chip_button("vid-trim-toggle", if show_trim { "Hide Trim / Export GIF" } else { "Trim / Export GIF" }, palette, show_trim)
+                        .on_click(move |_, _, cx| {
+                            let eid = eid_trim_toggle.clone();
+                            core_trim_toggle.update(cx, |core, cx| {
+                                if let Some(v) = core.viewer.as_mut().filter(|v| v.entry.id == eid) {
+                                    v.show_trim = !v.show_trim;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                );
+                let mut trim_panel = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded_md()
+                    .bg(palette.subtle_bg())
+                    .border_1()
+                    .border_color(palette.card_border);
+                if show_trim {
+                    let core_s = self.core.clone();
+                    let core_e = self.core.clone();
+                    let core_mp4 = self.core.clone();
+                    let core_gif = self.core.clone();
+                    let eid_s = entry.id.clone();
+                    let eid_e = entry.id.clone();
+                    let eid_mp4 = entry.id.clone();
+                    let eid_gif = entry.id.clone();
+                    let source_mp4 = entry.file_path.clone();
+                    let source_gif = entry.file_path.clone();
+                    trim_panel = trim_panel
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(muted(format!("Start {}", fmt_time(trim_start)), palette))
+                                .child(
+                                    div().flex_1().min_w(px(160.0)).child(slider_bar(
+                                        "vid-trim-start",
+                                        trim_start as f32,
+                                        0.0,
+                                        dur as f32,
+                                        palette,
+                                        move |value, _window, cx| {
+                                            let eid = eid_s.clone();
+                                            core_s.update(cx, |core, cx| {
+                                                if let Some(v) = core.viewer.as_mut().filter(|v| v.entry.id == eid) {
+                                                    let mut start = value as f64;
+                                                    let end = if v.trim_end > 0.05 { v.trim_end } else { dur };
+                                                    if start > end - 0.1 {
+                                                        start = (end - 0.1).max(0.0);
+                                                    }
+                                                    v.trim_start = start.max(0.0);
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(muted(format!("End   {}", fmt_time(trim_end)), palette))
+                                .child(
+                                    div().flex_1().min_w(px(160.0)).child(slider_bar(
+                                        "vid-trim-end",
+                                        trim_end as f32,
+                                        0.0,
+                                        dur as f32,
+                                        palette,
+                                        move |value, _window, cx| {
+                                            let eid = eid_e.clone();
+                                            core_e.update(cx, |core, cx| {
+                                                if let Some(v) = core.viewer.as_mut().filter(|v| v.entry.id == eid) {
+                                                    v.trim_end = (value as f64).max(v.trim_start + 0.1).min(dur);
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    accent_button("vid-trim-mp4", "Trim MP4", palette).on_click(move |_, _, cx| {
+                                        let eid = eid_mp4.clone();
+                                        let source = source_mp4.clone();
+                                        core_mp4.update(cx, |core, cx| {
+                                            let range = core
+                                                .viewer
+                                                .as_ref()
+                                                .filter(|v| v.entry.id == eid)
+                                                .map(|v| {
+                                                    let end = if v.trim_end > v.trim_start + 0.05 { v.trim_end } else { dur };
+                                                    (v.trim_start, end)
+                                                });
+                                            if let Some((start, end)) = range {
+                                                core.trim_video_clip(source, start, end);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    styled_button("vid-export-gif", "Export GIF", palette).on_click(move |_, _, cx| {
+                                        let eid = eid_gif.clone();
+                                        let source = source_gif.clone();
+                                        core_gif.update(cx, |core, cx| {
+                                            let range = core
+                                                .viewer
+                                                .as_ref()
+                                                .filter(|v| v.entry.id == eid)
+                                                .map(|v| {
+                                                    let end = if v.trim_end > v.trim_start + 0.05 { v.trim_end } else { dur };
+                                                    (v.trim_start, end)
+                                                });
+                                            if let Some((start, end)) = range {
+                                                core.export_video_clip_to_gif(source, start, end, 12, 1.0);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(muted("Exports are saved to History and opened automatically.", palette)),
+                        );
+                }
                 let frame_el = match &self.viewer_frame {
                     Some(render) => frame_box(palette, img(Arc::clone(render)).size_full().object_fit(ObjectFit::Contain)),
                     None => empty_state("Loading video frames...", palette).into_any_element(),
@@ -583,6 +745,7 @@ impl DashboardView {
                     .gap(px(8.0))
                     .child(frame_el)
                     .child(row)
+                    .when(show_trim, |d| d.child(trim_panel))
                     .into_any_element()
             }
             3 => {

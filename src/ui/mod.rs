@@ -30,6 +30,8 @@ mod photo_retouch;
 pub mod pinned_window_gpui;
 /// On-screen bounds for an active recording.
 pub mod recording_border;
+/// ShareX-style GPUI sidebar with capture, recording, upload, and library sections.
+pub mod sidebar_gpui;
 /// GPUI Settings page.
 pub mod settings_page;
 mod subject_mask;

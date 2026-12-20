@@ -21,7 +21,7 @@ use crate::ipc::IpcResponse;
 use crate::logging::set_crash_breadcrumb;
 use crate::ocr::recognize_rgba_image;
 use crate::recording::{
-    convert_mp4_to_gif, trim_mp4_clip, CompletedRecording, PostProcessResult, RecordingMode,
+    CompletedRecording, RecordingMode,
 };
 use crate::tools::{
     apply_effect_layer, apply_effect_preset, apply_effect_stack, combine_images,
@@ -37,11 +37,11 @@ use crate::uploader::queue::UploadPreferences;
 use crate::uploader::{
     delete_remote_url, download_url_to_file, format_uploaded_url, resolve_provider_for_kind,
     run_external_cli_action, shorten_url_with_credentials, upload_file_with_settings,
-    OAuthProvider, UploadContentKind, UploadOutcome, UploaderProvider, UrlShortenerProvider,
+    OAuthProvider, UploadContentKind, UploaderProvider, UrlShortenerProvider,
     UrlShortenerSettings, WatchFolderHit,
 };
 use crate::app::PendingUpload;
-use image::{ImageFormat, RgbaImage};
+use image::RgbaImage;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -173,7 +173,15 @@ impl RustyShareCore {
         self.overlay_launch = None;
         self.last_capture_region = Some(rect);
         match purpose {
-            Purpose::SnapshotAnnotate | Purpose::SnapshotLight => {
+            Purpose::SnapshotAnnotate => {
+                // Region snapshots open directly in the annotation editor so the capture
+                // can be drawn on, cropped, or blurred before saving or copying.
+                self.last_capture_region = Some(rect);
+                self.restore_dashboard_after_overlay();
+                self.open_raw_image_in_editor(image, None);
+                self.set_status("Captured region — annotate, then Save or Copy");
+            }
+            Purpose::SnapshotLight => {
                 self.last_capture_region = Some(rect);
                 let copy_clip = self
                     .active_hotkey_override
@@ -691,7 +699,6 @@ impl RustyShareCore {
             self.pending_video_countdown = Some(crate::app::PendingVideoCountdown {
                 rect: even_rect,
                 max_duration_secs,
-                total_secs: cd,
                 start_at,
             });
             self.set_status(format!("Recording starts in {cd}s..."));
@@ -912,6 +919,43 @@ impl RustyShareCore {
         self.show_window_requested = true;
     }
 
+    /// Trims a video clip in the background and adds the result to History.
+    pub fn trim_video_clip(&mut self, source: PathBuf, start_secs: f64, end_secs: f64) {
+        let tx = self.bg_job_tx.clone();
+        let wake = self.wake_tx.clone();
+        let out_res = self.settings.generate_output_path("mp4");
+        self.set_status("Trimming MP4 video clip in background...");
+        thread::spawn(move || {
+            let res = out_res.and_then(|out| {
+                crate::recording::trim_mp4_clip(&source, &out, start_secs, end_secs)
+            });
+            let _ = tx.send(BackgroundJobResult::TrimmedMp4(res));
+            let _ = wake.try_send(WakeSignal::BackgroundJob);
+        });
+    }
+
+    /// Converts a video range into an animated GIF in the background and adds it to History.
+    pub fn export_video_clip_to_gif(
+        &mut self,
+        source: PathBuf,
+        start_secs: f64,
+        end_secs: f64,
+        fps: u32,
+        scale: f32,
+    ) {
+        let tx = self.bg_job_tx.clone();
+        let wake = self.wake_tx.clone();
+        let out_res = self.settings.generate_output_path("gif");
+        self.set_status("Exporting MP4 clip to animated GIF...");
+        thread::spawn(move || {
+            let res = out_res.and_then(|out| {
+                crate::recording::convert_mp4_to_gif(&source, &out, start_secs, end_secs, fps, scale)
+            });
+            let _ = tx.send(BackgroundJobResult::ExportedGif(res));
+            let _ = wake.try_send(WakeSignal::BackgroundJob);
+        });
+    }
+
     /// Opens a history entry in the media viewer page.
     pub fn open_media_viewer(&mut self, entry: HistoryEntry) {
         let volume = self.settings.audio_playback_volume;
@@ -971,7 +1015,7 @@ impl RustyShareCore {
     }
 
     /// Queues an upload with explicit provider and after-upload preferences.
-    pub fn spawn_upload_job_with_options(
+    pub(crate) fn spawn_upload_job_with_options(
         &mut self,
         entry_id: String,
         file_path: PathBuf,
@@ -992,7 +1036,7 @@ impl RustyShareCore {
     }
 
     /// Spawns the actual upload worker thread for a confirmed upload.
-    pub fn queue_upload(&mut self, upload: PendingUpload) {
+    pub(crate) fn queue_upload(&mut self, upload: PendingUpload) {
         let PendingUpload { entry_id, file_path, copy_url, provider, preferences } = upload;
         let mut up_settings = self.settings.uploader.clone();
         let short_settings = self.settings.url_shortener.clone();
@@ -1535,7 +1579,7 @@ impl RustyShareCore {
     }
 
     /// Processes background job completions other than OCR.
-    pub fn process_bg_job_actions(&mut self, job: BackgroundJobResult) {
+    pub(crate) fn process_bg_job_actions(&mut self, job: BackgroundJobResult) {
         match job {
             BackgroundJobResult::Uploaded { queue_id, entry_id, copy_url, preferences, outcome } => {
                 match outcome {
@@ -2077,7 +2121,7 @@ impl RustyShareCore {
         }
         if let Some(rest) = key.strip_prefix("oauth.") {
             let mut parts = rest.splitn(2, '.');
-            let provider_tag = parts.next().unwrap_or_default();
+            let _provider_tag = parts.next().unwrap_or_default();
             let field = parts.next().unwrap_or_default();
             if field == "id" {
                 // Move to the client secret field.

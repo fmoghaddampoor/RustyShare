@@ -1,7 +1,6 @@
 //! Root GPUI dashboard window: titlebar, sidebar, page routing, inline editing, and modals.
 
 use crate::app::{DashboardPage, RustyShareCore};
-use crate::config::HotkeyAction;
 use crate::ui::capture_overlay_gpui::CapturePurpose;
 use crate::ui::icons::{rustyshare_emblem, sidebar_icon, SidebarIcon};
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
@@ -10,8 +9,8 @@ use crate::ui::widgets::{
     styled_button, usage_tooltip, TextInput,
 };
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, SharedString, Subscription, Window,
+    div, prelude::*, px, AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, SharedString, Stateful, Subscription, Window,
 };
 
 /// Root view of the main RustyShare dashboard window.
@@ -28,7 +27,6 @@ pub struct DashboardView {
     pub(crate) thumb_cache: crate::ui::gpui_image::ThumbnailCache,
     pub(crate) editor_drag: Option<crate::ui::editor_page::EditorDrag>,
     pub(crate) editor_preview: Option<crate::ui::editor_page::EditorPreview>,
-    pub(crate) editor_preview_rev: u64,
     pub(crate) editor_view: std::rc::Rc<
         std::cell::Cell<Option<crate::ui::editor_page::EditorViewTransform>>,
     >,
@@ -36,10 +34,10 @@ pub struct DashboardView {
     pub(crate) viewer_frame_gen: u64,
     pub(crate) viewer_frame_entry: String,
     pub(crate) viewer_last_tick: std::time::Instant,
-    pub(crate) viewer_animating: bool,
     pub(crate) tool_preview_cache: Option<(u64, std::sync::Arc<gpui::RenderImage>)>,
     pub(crate) hotkey_override_open: Option<crate::config::HotkeyAction>,
     pub(crate) workflow_override_open: Option<String>,
+    pub(crate) about_status: Option<String>,
 }
 
 impl DashboardView {
@@ -106,16 +104,15 @@ impl DashboardView {
             thumb_cache: crate::ui::gpui_image::ThumbnailCache::new(),
             editor_drag: None,
             editor_preview: None,
-            editor_preview_rev: 0,
             editor_view: std::rc::Rc::new(std::cell::Cell::new(None)),
             viewer_frame: None,
             viewer_frame_gen: 0,
             viewer_frame_entry: String::new(),
             viewer_last_tick: std::time::Instant::now(),
-            viewer_animating: false,
             tool_preview_cache: None,
             hotkey_override_open: None,
             workflow_override_open: None,
+            about_status: None,
         }
     }
 
@@ -276,44 +273,44 @@ impl DashboardView {
             .into_any_element()
     }
 
-    /// Starts editing a field and focuses the shared inline text input.
-    pub(crate) fn start_edit(
-        &self,
-        key: &str,
-        initial: &str,
-        hint: &str,
-        password: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.core.update(cx, |core, cx| {
-            core.begin_edit(key, initial, hint, password);
-            cx.notify();
-        });
-        window.focus(&self.edit_focus, cx);
-    }
-
     fn render_titlebar(
         &self,
         palette: &AppPalette,
-        preset_label: &str,
+        _preset_label: &str,
         is_maximized: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_maximized = window.is_maximized() || is_maximized;
+        let (always_on_top, is_dark, show_about) = {
+            let c = self.core.read(cx);
+            (
+                c.settings.always_on_top,
+                c.settings.effective_preset().is_dark(),
+                c.show_about_dialog,
+            )
+        };
+
         let core_theme = self.core.clone();
         let core_close = self.core.clone();
         let core_max = self.core.clone();
+        let core_pin = self.core.clone();
+        let core_about = self.core.clone();
         let tip_palette = palette.clone();
-        let tip_palette2 = palette.clone();
+        let tip_palette_max = palette.clone();
+        let tip_palette_min = palette.clone();
+        let tip_palette_pin = palette.clone();
+        let tip_palette_theme = palette.clone();
+        let tip_palette_about = palette.clone();
+        let tip_palette_close = palette.clone();
 
         div()
             .flex()
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(40.0))
+            .h(px(38.0))
+            .flex_none()
             .px(px(10.0))
             .bg(palette.header_bg)
             .border_b_1()
@@ -326,6 +323,7 @@ impl DashboardView {
                     .items_center()
                     .gap(px(8.0))
                     .h_full()
+                    .min_w(px(0.0))
                     .on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count >= 2 {
                             window.zoom_window();
@@ -333,125 +331,43 @@ impl DashboardView {
                             window.start_window_move();
                         }
                     })
-                    .child(rustyshare_emblem(18.0))
+                    .child(rustyshare_emblem(26.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child(concat!("RustyShare v", env!("CARGO_PKG_VERSION"))),
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.accent)
+                            .child("RustyShare"),
                     )
-                    .child(status_badge(
-                        format!("Theme: {preset_label}"),
-                        palette.accent_soft(),
-                        palette.accent,
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.text_secondary)
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_secondary)
+                            .child("Capture · Edit · Record · OCR · MCP"),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    // Close
                     .child(
-                        div()
-                            .id("titlebar-theme-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover({
-                                let hover = palette.hover_bg;
-                                move |s| s.bg(hover)
-                            })
+                        titlebar_button("titlebar-close-btn", SidebarIcon::WindowClose, false, true, palette)
                             .tooltip(move |_window, cx| {
                                 usage_tooltip(
-                                    &tip_palette,
-                                    "Theme Gallery",
-                                    "Choose from eight color themes: Graphite, Abyss, Ember, Void, Fjord, Moss, Paper, and Snow.",
+                                    &tip_palette_close,
+                                    "Close Window (Hide to System Tray)",
+                                    "Minimizes to tray and keeps global hotkeys active. Use tray -> Exit to quit.",
                                     cx,
                                 )
-                            })
-                            .on_click(move |_, _, cx| {
-                                core_theme.update(cx, |core, cx| {
-                                    core.show_theme_picker = !core.show_theme_picker;
-                                    cx.notify();
-                                });
-                            })
-                            .child(sidebar_icon(
-                                SidebarIcon::ThemeSun,
-                                15.0,
-                                palette.text_primary,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("titlebar-min-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover({
-                                let hover = palette.hover_bg;
-                                move |s| s.bg(hover)
-                            })
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child(sidebar_icon(
-                                SidebarIcon::WindowMinimize,
-                                14.0,
-                                palette.text_primary,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("titlebar-max-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover({
-                                let hover = palette.hover_bg;
-                                move |s| s.bg(hover)
-                            })
-                            .on_click(move |_, window, cx| {
-                                window.zoom_window();
-                                core_max.update(cx, |core, cx| {
-                                    core.is_dashboard_maximized = window.is_maximized();
-                                    core.save_dashboard_placement();
-                                    cx.notify();
-                                });
-                            })
-                            .child(sidebar_icon(
-                                if is_maximized {
-                                    SidebarIcon::WindowRestore
-                                } else {
-                                    SidebarIcon::WindowMaximize
-                                },
-                                14.0,
-                                palette.text_primary,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("titlebar-close-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(30.0))
-                            .h(px(26.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover({
-                                let danger = palette.danger;
-                                move |s| s.bg(danger)
                             })
                             .on_click(move |_, window, cx| {
                                 let close_to_tray = core_close.update(cx, |core, cx| {
@@ -466,186 +382,160 @@ impl DashboardView {
                                     core_close.update(cx, |core, _| core.shutdown());
                                     cx.quit();
                                 }
-                            })
-                            .child(sidebar_icon(
-                                SidebarIcon::WindowClose,
-                                14.0,
-                                palette.text_primary,
-                            )),
+                            }),
+                    )
+                    // Maximize / restore
+                    .child(
+                        titlebar_button(
+                            "titlebar-max-btn",
+                            if is_maximized {
+                                SidebarIcon::WindowRestore
+                            } else {
+                                SidebarIcon::WindowMaximize
+                            },
+                            false,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_max,
+                                if is_maximized {
+                                    "Restore Dashboard Size"
+                                } else {
+                                    "Maximize Dashboard Window"
+                                },
+                                "Fills the monitor work area cleanly without covering the taskbar.",
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, window, cx| {
+                            window.zoom_window();
+                            core_max.update(cx, |core, cx| {
+                                core.is_dashboard_maximized = window.is_maximized();
+                                core.save_dashboard_placement();
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    // Minimize
+                    .child(
+                        titlebar_button(
+                            "titlebar-min-btn",
+                            SidebarIcon::WindowMinimize,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_min,
+                                "Minimize to System Tray",
+                                "Hides the dashboard to the Windows notification area tray icon.",
+                                cx,
+                            )
+                        })
+                        .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(18.0))
+                            .mx(px(2.0))
+                            .bg(palette.card_border),
+                    )
+                    // Pin always on top
+                    .child(
+                        titlebar_button(
+                            "titlebar-pin-btn",
+                            SidebarIcon::Pin,
+                            always_on_top,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_pin,
+                                if always_on_top {
+                                    "Always on Top: Enabled"
+                                } else {
+                                    "Pin Dashboard Always on Top"
+                                },
+                                "Keep RustyShare floating above other application windows.",
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, _, cx| {
+                            core_pin.update(cx, |core, cx| {
+                                core.settings.always_on_top = !core.settings.always_on_top;
+                                core.persist_settings();
+                                if let Some(hwnd) = core.dashboard_hwnd {
+                                    let _ = core.winop_tx.send(crate::app::WinOp::SetAlwaysOnTop {
+                                        hwnd,
+                                        on_top: core.settings.always_on_top,
+                                    });
+                                }
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    // Theme toggle
+                    .child(
+                        titlebar_button(
+                            "titlebar-theme-btn",
+                            if is_dark {
+                                SidebarIcon::ThemeSun
+                            } else {
+                                SidebarIcon::ThemeMoon
+                            },
+                            false,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_theme,
+                                if is_dark {
+                                    "Switch to Light Mode"
+                                } else {
+                                    "Switch to Dark Mode"
+                                },
+                                "Click to apply the light or dark theme. More color themes are available in Settings -> General.",
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, _, cx| {
+                            core_theme.update(cx, |core, cx| {
+                                core.toggle_theme();
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    // About
+                    .child(
+                        titlebar_button(
+                            "titlebar-about-btn",
+                            SidebarIcon::About,
+                            show_about,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_about,
+                                "About RustyShare",
+                                "View version information and the session log.",
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, _, cx| {
+                            core_about.update(cx, |core, cx| {
+                                core.show_about_dialog = true;
+                                cx.notify();
+                            });
+                        }),
                     ),
             )
-            .into_any_element()
-    }
-
-    fn render_sidebar(
-        &self,
-        palette: &AppPalette,
-        current_page: &DashboardPage,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let nav_items: &[(DashboardPage, SidebarIcon, &str, &str)] = &[
-            (DashboardPage::Home, SidebarIcon::HomeShortcuts, "Home", "nav-home"),
-            (
-                DashboardPage::History(crate::history::MediaFilter::All),
-                SidebarIcon::History,
-                "History",
-                "nav-history",
-            ),
-            (DashboardPage::Tools, SidebarIcon::Tools, "Tools", "nav-tools"),
-            (DashboardPage::Hotkeys, SidebarIcon::Hotkeys, "Hotkeys", "nav-hotkeys"),
-            (DashboardPage::Settings, SidebarIcon::Settings, "Settings", "nav-settings"),
-        ];
-
-        let mut top = div().flex().flex_col().gap(px(4.0)).child(
-            div()
-                .px(px(8.0))
-                .pb(px(4.0))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_secondary)
-                .child("WORKSPACE"),
-        );
-
-        for (page, icon, label, id_str) in nav_items {
-            let active = matches_page(current_page, page);
-            let target_page = page.clone();
-            let core_nav = self.core.clone();
-            let bg = if active {
-                palette.accent
-            } else {
-                rgba_u8(0, 0, 0, 0)
-            };
-            let hover_bg = if active {
-                palette.accent_hover()
-            } else {
-                palette.hover_bg
-            };
-            let fg = if active {
-                rgb_u8(255, 255, 255)
-            } else {
-                palette.text_primary
-            };
-            top = top.child(
-                div()
-                    .id(*id_str)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded_md()
-                    .bg(bg)
-                    .text_size(px(13.0))
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |_, _, cx| {
-                        core_nav.update(cx, |core, cx| {
-                            core.dashboard_page = target_page.clone();
-                            core.inline_edit = None;
-                            cx.notify();
-                        });
-                    })
-                    .child(sidebar_icon(*icon, 16.0, fg))
-                    .child(*label),
-            );
-        }
-
-        // Quick capture actions.
-        let core_cap = self.core.clone();
-        let core_full = self.core.clone();
-        let core_vid = self.core.clone();
-        let core_upload = self.core.clone();
-        let core_folder = self.core.clone();
-        let core_about = self.core.clone();
-        let bottom = div()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(palette.card_border)
-            .child(
-                div()
-                    .px(px(4.0))
-                    .pb(px(2.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text_secondary)
-                    .child("QUICK CAPTURE"),
-            )
-            .child(
-                accent_button("nav-capture-region", "Capture Region", palette).on_click(
-                    move |_, _, cx| {
-                        core_cap.update(cx, |core, cx| {
-                            core.open_capture_overlay(CapturePurpose::SnapshotAnnotate);
-                            cx.notify();
-                        });
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-capture-full", "Capture Fullscreen", palette).on_click(
-                    move |_, _, cx| {
-                        core_full.update(cx, |core, cx| {
-                            core.capture_non_interactive("fullscreen", None, None);
-                            cx.notify();
-                        });
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-record-video", "Record Video Region", palette).on_click(
-                    move |_, _, cx| {
-                        core_vid.update(cx, |core, cx| {
-                            core.open_capture_overlay(CapturePurpose::PickVideoRegion);
-                            cx.notify();
-                        });
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-upload-file", "Upload File...", palette).on_click(
-                    move |_, _, cx| {
-                        core_upload.update(cx, |core, cx| {
-                            core.prompt_and_upload_file();
-                            cx.notify();
-                        });
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-folder", "Screenshots Folder", palette).on_click(
-                    move |_, _, cx| {
-                        let dir = core_folder.read(cx).settings.output_directory.clone();
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-                    },
-                ),
-            )
-            .child(
-                styled_button("nav-about", "About RustyShare", palette).on_click(
-                    move |_, _, cx| {
-                        core_about.update(cx, |core, cx| {
-                            core.show_about_dialog = true;
-                            cx.notify();
-                        });
-                    },
-                ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .w(px(214.0))
-            .h_full()
-            .p(px(10.0))
-            .bg(palette.sidebar_bg)
-            .border_r_1()
-            .border_color(palette.card_border)
-            .child(div().flex().flex_col().gap(px(4.0)).child(top))
-            .child(bottom)
             .into_any_element()
     }
 }
@@ -824,6 +714,47 @@ pub(crate) fn card_section(
 }
 
 /// Renders a modal shell centered on a dimmed backdrop.
+/// Titlebar icon button matching the original 30x26 transparent/hover/accent treatment.
+fn titlebar_button(
+    id: &'static str,
+    icon: SidebarIcon,
+    active: bool,
+    danger_hover: bool,
+    palette: &AppPalette,
+) -> Stateful<Div> {
+    let hover_bg = palette.hover_bg;
+    let danger = palette.danger;
+    let border = palette.card_border;
+    let accent = palette.accent;
+    let fg = if active {
+        rgb_u8(255, 255, 255)
+    } else {
+        palette.text_primary
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.0))
+        .h(px(26.0))
+        .rounded_sm()
+        .bg(if active { accent } else { rgba_u8(0, 0, 0, 0) })
+        .border_1()
+        .border_color(if active { accent } else { rgba_u8(0, 0, 0, 0) })
+        .cursor_pointer()
+        .hover(move |s| {
+            if danger_hover {
+                s.bg(danger).border_color(danger)
+            } else if active {
+                s.bg(accent).border_color(accent)
+            } else {
+                s.bg(hover_bg).border_color(border)
+            }
+        })
+        .child(sidebar_icon(icon, 16.0, fg))
+}
+
 pub(crate) fn modal_shell(
     id: &'static str,
     palette: &AppPalette,

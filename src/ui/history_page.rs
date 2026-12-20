@@ -1,15 +1,14 @@
 //! GPUI Capture History page: searchable grid/list, selection, and item actions.
 
 use crate::app::{DashboardPage, HistorySortOrder, HistoryViewMode, RustyShareCore};
-use crate::capture::{copy_file_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard};
+use crate::capture::copy_text_to_clipboard;
 use crate::history::{HistoryEntry, MediaFilter, MediaKind};
 use crate::tools::{combine_images, decode_qr_from_image, CombineDirection};
-use crate::ui::dashboard::{card_section, page_header, DashboardView};
+use crate::ui::dashboard::{page_header, DashboardView};
 use crate::ui::gpui_image::rgba_to_render_image;
-use crate::ui::icons::{sidebar_icon, SidebarIcon};
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use crate::ui::widgets::{
-    accent_button, body, chip_button, danger_button, mini_icon_button, muted, status_badge,
+    accent_button, chip_button, danger_button, mini_icon_button, muted, status_badge,
     styled_button, tab_button,
 };
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, Stateful};
@@ -42,7 +41,6 @@ impl DashboardView {
     }
 
     fn history_actions(&self, entry: &HistoryEntry, palette: &AppPalette, compact: bool) -> Stateful<gpui::Div> {
-        let core = self.core.clone();
         let id = entry.id.clone();
         let path = entry.file_path.clone();
         let name = entry.file_name.clone();

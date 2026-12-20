@@ -171,38 +171,29 @@ impl DashboardView {
     ) -> AnyElement {
         let tab = self.core.read(cx).tools_tab;
 
-        // Vertical tab rail.
-        let mut rail = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .w(px(176.0))
-            .flex_shrink_0()
-            .p(px(8.0))
-            .rounded_lg()
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.card_border);
+        // Horizontal wrapped tab strip, matching the original Tools & Utilities layout.
+        let mut tab_strip = div().flex().flex_wrap().gap(px(6.0));
         for t in ToolsTab::all() {
             let core_t = self.core.clone();
             let target = *t;
             let active = tab == target;
-            rail = rail.child(
+            let fg = if active { rgb_u8(255, 255, 255) } else { palette.text_primary };
+            let sub_fg = if active { rgba_u8(255, 255, 255, 210) } else { palette.text_secondary };
+            let hover = if active { palette.accent_hover() } else { palette.hover_bg };
+            tab_strip = tab_strip.child(
                 div()
                     .id(SharedString::from(format!("tools-tab-{:?}", target)))
                     .flex()
-                    .items_center()
-                    .px(px(9.0))
-                    .py(px(6.0))
+                    .flex_col()
+                    .gap(px(1.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
                     .rounded_md()
-                    .bg(if active { palette.accent } else { rgba_u8(0, 0, 0, 0) })
-                    .text_size(px(12.0))
-                    .text_color(if active { rgb_u8(255, 255, 255) } else { palette.text_primary })
+                    .bg(if active { palette.accent } else { palette.card_bg })
+                    .border_1()
+                    .border_color(if active { palette.accent } else { palette.card_border })
                     .cursor_pointer()
-                    .hover({
-                        let hover = if active { palette.accent_hover() } else { palette.hover_bg };
-                        move |s| s.bg(hover)
-                    })
+                    .hover(move |s| s.bg(hover))
                     .on_click(move |_, _, cx| {
                         core_t.update(cx, |core, cx| {
                             core.tools_tab = target;
@@ -210,7 +201,19 @@ impl DashboardView {
                             cx.notify();
                         });
                     })
-                    .child(target.label()),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(target.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(sub_fg)
+                            .child(target.subtitle()),
+                    ),
             );
         }
 
@@ -239,21 +242,19 @@ impl DashboardView {
             .id("tools-scroll")
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(16.0))
+            .gap(px(8.0))
+            .p(px(14.0))
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
-            .child(page_header(
-                "Tools & Utilities",
-                "QR codes, image effects, colors, combiners, OCR, hashing, code shots, DNS, and uploads.",
-                palette,
-                div().flex().items_center().gap(px(6.0)).child(status_badge(
-                    format!("Tool: {}", tab.label()),
-                    palette.accent_soft(),
-                    palette.accent,
-                )),
-            ))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(palette.text_primary)
+                    .child("Tools & Image Utilities"),
+            )
+            .child(tab_strip)
             .when_some(status, |d, msg| {
                 d.child(
                     div()
@@ -269,10 +270,15 @@ impl DashboardView {
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap(px(10.0))
-                    .items_start()
-                    .child(rail)
-                    .child(div().flex().flex_col().gap(px(10.0)).flex_1().min_w(px(0.0)).child(content)),
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded_lg()
+                    .bg(palette.card_bg)
+                    .border_1()
+                    .border_color(palette.card_border)
+                    .child(content),
             )
             .into_any_element()
     }

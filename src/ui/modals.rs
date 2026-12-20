@@ -46,32 +46,134 @@ impl DashboardView {
 
         if show_about {
             let core_close = self.core.clone();
+            let log_path = crate::logging::current_session_log_path();
+            let log_str = log_path.to_string_lossy().to_string();
+            let status_line = self.about_status.clone();
+
+            let log_open_path = log_path.clone();
+            let open_log = accent_button("about-open-log", "Open Log", palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let msg = crate::ui::win32_window::open_log_in_text_editor(&log_open_path);
+                    this.about_status = Some(msg.to_string());
+                    cx.notify();
+                },
+            ));
+
+            let log_reveal_path = log_path.clone();
+            let reveal_log = styled_button("about-reveal-log", "Reveal Log", palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    crate::ui::win32_window::reveal_file_in_explorer(&log_reveal_path);
+                    this.about_status = Some("Revealed the session log in Explorer".to_string());
+                    cx.notify();
+                },
+            ));
+
+            let log_copy_str = log_str.clone();
+            let copy_log = styled_button("about-copy-log", "Copy Log Path", palette).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let msg = match copy_text_to_clipboard(&log_copy_str) {
+                        Ok(()) => "Copied session log path to clipboard".to_string(),
+                        Err(err) => format!("Could not copy log path: {err}"),
+                    };
+                    this.about_status = Some(msg);
+                    cx.notify();
+                },
+            ));
+
+            let check_updates = styled_button("about-check-updates", "Check Updates", palette).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let status = match crate::tools::check_github_latest_release("fmoghaddampoor/RustyShare") {
+                        Ok(info) if info.is_newer => {
+                            crate::ui::win32_window::open_url_in_browser(&info.release_url);
+                            format!("Update available: v{} (opened release page)", info.latest_version)
+                        }
+                        Ok(info) => format!("Up to date (latest: v{})", info.latest_version),
+                        Err(err) => format!("Update check failed: {err}"),
+                    };
+                    this.about_status = Some(status);
+                    cx.notify();
+                }),
+            );
+
             let content = div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_primary)
-                        .child(concat!("About RustyShare v", env!("CARGO_PKG_VERSION"))),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0))
+                        .pt(px(8.0))
+                        .child(crate::ui::icons::rustyshare_emblem(88.0))
+                        .child(
+                            div()
+                                .mt(px(10.0))
+                                .text_size(px(23.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("RustyShare"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(palette.text_secondary)
+                                .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                        ),
                 )
-                .child(body(
-                    "ShareX-inspired desktop capture, live annotation, video/GIF/audio recording, OCR, history replayer, uploader suite, and MCP server — rebuilt on GPUI.",
-                    palette,
-                ))
-                .child(muted(
-                    "GPUI 0.3 • Direct3D 11 hardware accelerated • Eight built-in color themes • Event-driven tray, hotkey, and IPC runtime",
-                    palette,
-                ))
-                .child(muted(
-                    "Bundled fonts: Inter and Roboto Mono (SIL Open Font License). See ThirdPartyAssetNotices.txt for license notices.",
-                    palette,
-                ))
+                .child(
+                    div()
+                        .my(px(14.0))
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(palette.card_border),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .child("Session Log File (AppData)"),
+                )
+                .child(
+                    div()
+                        .mt(px(5.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .w_full()
+                        .rounded_md()
+                        .bg(palette.input_bg)
+                        .border_1()
+                        .border_color(palette.card_border)
+                        .text_size(px(11.5))
+                        .font_family("Roboto Mono")
+                        .text_color(palette.text_primary)
+                        .child(log_str),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .mt(px(12.0))
+                        .child(open_log)
+                        .child(reveal_log)
+                        .child(copy_log)
+                        .child(check_updates),
+                )
+                .when_some(status_line, |d, status| {
+                    d.child(
+                        div()
+                            .mt(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(palette.accent)
+                            .child(status),
+                    )
+                })
                 .child(modal_actions(
                     palette,
-                    vec![accent_button("about-close-btn", "Close", palette)
+                    vec![styled_button("about-close-btn", "Close", palette)
                         .on_click(move |_, _, cx| {
                             core_close.update(cx, |core, cx| {
                                 core.show_about_dialog = false;
@@ -80,7 +182,7 @@ impl DashboardView {
                         })
                         .into_any_element()],
                 ));
-            return Some(modal_shell("about-modal-backdrop", palette, 480.0, content));
+            return Some(modal_shell("about-modal-backdrop", palette, 560.0, content));
         }
 
         if show_theme {

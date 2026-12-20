@@ -405,7 +405,7 @@ impl DashboardView {
             let ov_open = self.hotkey_override_open == Some(action);
             let has_override = binding.task_override.as_ref().is_some_and(|o| o.enabled);
 
-            let mut row = div()
+            let row = div()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -467,7 +467,7 @@ impl DashboardView {
                                     core.set_status(format!("Press a key combination for {}", action.label()));
                                     cx.notify();
                                 });
-                                let _ = window;
+                                window.focus(&root_focus_for_action, cx);
                             }),
                         )
                         .child(
@@ -564,14 +564,6 @@ impl DashboardView {
             let core_record = self.core.clone();
             let core_toggle = self.core.clone();
             let core_delete = self.core.clone();
-            let core_rx_dec = self.core.clone();
-            let core_rx_inc = self.core.clone();
-            let core_ry_dec = self.core.clone();
-            let core_ry_inc = self.core.clone();
-            let core_rw_dec = self.core.clone();
-            let core_rw_inc = self.core.clone();
-            let core_rh_dec = self.core.clone();
-            let core_rh_inc = self.core.clone();
             let id_action = wf_id.clone();
             let id_record = wf_id.clone();
             let id_toggle = wf_id.clone();
