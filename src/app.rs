@@ -1,14 +1,41 @@
 //! Phase 1 GPUI desktop application shell, event-driven tray/hotkey/IPC loop, and dashboard frame.
 
-use crate::config::settings::{DashboardPlacement, WindowLayout};
-use crate::config::{AppSettings, HotkeyAction, ThemeMode, TrayClickAction};
-use crate::history::{HistoryStore, MediaFilter};
+use crate::audio::{sounds, AudioControlCmd, AUDIO_SAMPLE_RATE};
+use crate::capture::{
+    capture_active_window, capture_monitor, capture_primary_monitor, capture_rect,
+    capture_scrolling_region_with_options, capture_virtual_screen, copy_file_to_clipboard,
+    copy_image_to_clipboard, copy_text_to_clipboard, draw_cursor_onto_rgba, enumerate_monitors,
+    enumerate_visible_windows, generate_thumbnail, get_cursor_screen_pos, get_foreground_window_meta,
+    get_primary_monitor_rect, get_virtual_screen_rect, read_image_from_clipboard,
+    read_text_from_clipboard, save_image_to_file, save_image_with_options, CaptureRect,
+    ScrollingCaptureUpdate, ScrollingOptions,
+};
+use crate::config::settings::DashboardPlacement;
+use crate::config::{
+    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting,
+    ThemeMode, TrayClickAction, WindowLayout, WorkflowActionKind,
+};
+use crate::editor::{rasterize_annotations, Annotation};
+use crate::history::{HistoryEntry, HistoryStore, MediaFilter, MediaKind};
 use crate::hotkeys::HotkeyManager;
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, PendingIpcCommand};
-use crate::recording::RecordingManager;
-use crate::tools::{check_github_latest_release, UpdateCheckInfo};
+use crate::logging::set_crash_breadcrumb;
+use crate::ocr::{recognize_rgba_image, OcrExtractionResult};
+use crate::recording::{
+    convert_mp4_to_gif, trim_mp4_clip, CompletedRecording, PostProcessResult, RecordingManager,
+    RecordingMode,
+};
+use crate::tools::{
+    apply_effect_layer, apply_effect_preset, apply_effect_stack, check_github_latest_release,
+    create_thumbnail_image, decode_qr_from_image, ImageEffectLayer, UpdateCheckInfo, WatermarkCorner,
+};
 use crate::tray::{TrayAction, TrayClickKind, TrayController};
+use crate::ui::capture_overlay_gpui::{CaptureOverlayView, CapturePurpose};
+use crate::ui::capture_toast::{NOTIFICATION_WINDOW_HEIGHT, NOTIFICATION_WINDOW_WIDTH};
+use crate::ui::hud_window_gpui::RecordingHudView;
 use crate::ui::icons::{rustyshare_emblem, sidebar_icon, SidebarIcon};
+use crate::ui::pinned_window_gpui::open_pinned_snip_window;
+use crate::ui::toast_window_gpui::CaptureToastView;
 use crate::ui::widgets::{
     accent_button, bind_text_input_keys, modal_backdrop, section_card, status_badge, styled_button,
     usage_tooltip, TextInput,
@@ -16,17 +43,28 @@ use crate::ui::widgets::{
 use crate::ui::{
     apply_theme_with_custom, configure_fonts, rgb_u8, rgba_u8, win32_window, AppPalette,
 };
-use crossbeam_channel::Receiver;
-use gpui::{
-    div, prelude::*, px, size, AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity,
-    FontWeight, MouseButton, Point, QuitMode, Size, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+use crate::uploader::http_client::{track_upload, UploadTransfer};
+use crate::uploader::oauth::OAuthSession;
+use crate::uploader::queue::UploadPreferences;
+use crate::uploader::{
+    delete_remote_url, download_url_to_file, format_uploaded_url, resolve_provider_for_kind,
+    run_external_cli_action, shorten_url_with_credentials, upload_file_with_settings,
+    OAuthProvider, UploadContentKind, UploadOutcome, UploadQueueManager, UploaderProvider,
+    UrlShortenerProvider, UrlShortenerSettings, WatchFolderHit, WatchFolderTracker,
 };
-use std::path::PathBuf;
+use crossbeam_channel::{Receiver, Sender};
+use gpui::{
+    div, prelude::*, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context,
+    Entity, FontWeight, MouseButton, Point, QuitMode, Size, Subscription, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+};
+use image::{ImageFormat, RgbaImage};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Active page inside the RustyShare main dashboard window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +74,46 @@ pub enum DashboardPage {
     Tools,
     Hotkeys,
     Settings,
+    Viewer(String),
+    Editor,
+}
+
+/// Sub-tab of the GPUI Tools & Utilities workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsTab {
+    UploadQueue,
+    Effects,
+    QrCode,
+    Colors,
+    Combine,
+    Split,
+    BatchConvert,
+    HashCheck,
+    DirIndexer,
+    Ocr,
+    CodeShot,
+    DnsChanger,
+    Network,
+    BackgroundRemover,
+    PhotoEditor,
+}
+
+/// Sub-tab of the GPUI Settings workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Image,
+    VideoAudio,
+    Uploaders,
+    McpControl,
+    Updates,
+}
+
+/// Display style for the capture history page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryViewMode {
+    Grid,
+    List,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +127,56 @@ enum WakeSignal {
 }
 
 enum BackgroundJobResult {
+    Uploaded {
+        queue_id: String,
+        entry_id: String,
+        copy_url: bool,
+        preferences: UploadPreferences,
+        outcome: Result<UploadOutcome, String>,
+    },
+    UrlDownloaded {
+        url: String,
+        result: Result<PathBuf, String>,
+    },
+    OAuthCompleted {
+        provider: OAuthProvider,
+        result: Result<OAuthSession, String>,
+    },
+    OAuthRefreshed {
+        provider: OAuthProvider,
+        previous_token: String,
+        session: OAuthSession,
+    },
     UpdateChecked(Result<UpdateCheckInfo, String>),
+    UpdateDownloaded(Result<PathBuf, String>),
+    FfmpegInstalled(Result<PathBuf, String>),
+    FolderArchived(Result<PathBuf, String>),
+    TrimmedMp4(Result<PostProcessResult, String>),
+    ExportedGif(Result<PostProcessResult, String>),
+    ShortenedClipboardUrl(Result<String, String>),
+    RemoteDeleted(Result<String, String>),
+    OcrFinished {
+        name: String,
+        result: Result<OcrExtractionResult, String>,
+    },
+}
+
+/// Pending video recording delayed by the configured countdown.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingVideoCountdown {
+    pub rect: CaptureRect,
+    pub max_duration_secs: Option<f64>,
+    pub total_secs: u32,
+    pub start_at: Instant,
+}
+
+/// Upload awaiting confirmation before it is sent to the provider.
+pub(crate) struct PendingUpload {
+    pub entry_id: String,
+    pub file_path: PathBuf,
+    pub copy_url: bool,
+    pub provider: UploaderProvider,
+    pub preferences: UploadPreferences,
 }
 
 /// Parses `--upload <path>` or `--edit <path>` CLI flags intended for a running instance.
@@ -163,7 +290,9 @@ struct RustyShareCore {
     tray: Option<TrayController>,
     hotkey_mgr: Option<HotkeyManager>,
     ipc_server: Option<IpcServer>,
+    ipc_tx: Sender<PendingIpcCommand>,
     ipc_rx: Receiver<PendingIpcCommand>,
+    ipc_wake_fn: Arc<dyn Fn() + Send + Sync>,
     _show_window_waiter: Option<win32_window::ShowWindowWaiter>,
     wake_tx: async_channel::Sender<WakeSignal>,
     app_exited: Arc<AtomicBool>,
@@ -175,9 +304,82 @@ struct RustyShareCore {
     show_about_dialog: bool,
     status_message: Option<String>,
     available_update: Option<UpdateCheckInfo>,
+    bg_job_tx: Sender<BackgroundJobResult>,
     bg_job_rx: Receiver<BackgroundJobResult>,
     pending_startup_cli: Option<(bool, PathBuf)>,
     exiting: bool,
+    show_window_requested: bool,
+    // Auxiliary windows
+    overlay_window: Option<AnyWindowHandle>,
+    overlay_hwnd: Option<isize>,
+    overlay_opened_from_dashboard: bool,
+    toast_window: Option<AnyWindowHandle>,
+    toast_hwnd: Option<isize>,
+    hud_window: Option<AnyWindowHandle>,
+    hud_hwnd: Option<isize>,
+    next_pin_offset: usize,
+    // Capture / recording workflow state
+    capture_delay_secs: u64,
+    pending_delayed_capture: Option<(Instant, CapturePurpose)>,
+    last_capture_region: Option<CaptureRect>,
+    active_hotkey_override: Option<HotkeyTaskOverride>,
+    scrolling_rx: Option<Receiver<ScrollingCaptureUpdate>>,
+    scrolling_preview: Option<RgbaImage>,
+    auto_capture_region: Option<CaptureRect>,
+    auto_capture_next_at: Option<Instant>,
+    auto_capture_count: u32,
+    pending_recording_stop_reply: Option<Sender<IpcResponse>>,
+    recording_border: Option<crate::ui::recording_border::RecordingBorderOverlay>,
+    pending_video_countdown: Option<PendingVideoCountdown>,
+    // Uploads and watch folders
+    upload_queue: UploadQueueManager,
+    pending_uploads: VecDeque<PendingUpload>,
+    upload_results: VecDeque<(String, String)>,
+    watch_tracker: WatchFolderTracker,
+    next_watch_poll_at: Instant,
+    next_history_check_at: Instant,
+    // Modals and panel state
+    upload_text_modal: Option<String>,
+    upload_url_modal: Option<String>,
+    oauth_modal: Option<(OAuthProvider, String, String)>,
+    after_capture_menu: Option<(HistoryEntry, RgbaImage)>,
+    show_ocr_dialog: bool,
+    ocr_busy: bool,
+    ocr_source_name: String,
+    ocr_result: Option<Result<OcrExtractionResult, String>>,
+    update_downloading: bool,
+    ffmpeg_installing: bool,
+    downloaded_update: Option<PathBuf>,
+    history_view_mode: HistoryViewMode,
+    history_search: String,
+    history_selected: std::collections::HashSet<String>,
+    history_show_favorites: bool,
+    settings_tab: SettingsTab,
+    tools_tab: ToolsTab,
+    tools_status: Option<String>,
+    tools_qr_text: String,
+    tools_qr_image: Option<RgbaImage>,
+    tools_qr_decode: Option<Result<Vec<String>, String>>,
+    tools_preview_image: Option<RgbaImage>,
+    tools_preview_name: String,
+    tools_effect_preview: Option<RgbaImage>,
+    tools_effect_source: Option<RgbaImage>,
+    tools_combine_images: Vec<(String, RgbaImage)>,
+    tools_split_images: Vec<RgbaImage>,
+    tools_color_input: String,
+    tools_color_result: Option<crate::tools::ColorVariants>,
+    tools_hash_result: Option<Result<crate::tools::FileHashReport, String>>,
+    tools_index_html: Option<String>,
+    tools_code_text: String,
+    tools_code_title: String,
+    tools_network_adapters: Vec<String>,
+    tools_selected_adapter: usize,
+    tools_dns_status: Option<String>,
+    tools_background_image: Option<(String, RgbaImage)>,
+    tools_background_preview: Option<RgbaImage>,
+    tools_background_tolerance: u8,
+    pending_editor_image: Option<(Option<PathBuf>, RgbaImage)>,
+    editor_view: Option<Entity<crate::ui::editor_gpui::EditorCanvasView>>,
 }
 
 impl RustyShareCore {
