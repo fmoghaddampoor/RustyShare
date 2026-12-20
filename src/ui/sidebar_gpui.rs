@@ -26,21 +26,22 @@ fn with_core(
 
 fn section_label(title: impl Into<SharedString>, palette: &AppPalette) -> gpui::Div {
     div()
-        .px(px(4.0))
-        .pt(px(4.0))
-        .pb(px(1.0))
+        .flex()
+        .items_center()
+        .h(px(13.0))
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_secondary)
         .child(title.into())
 }
 
 fn separator(palette: &AppPalette) -> gpui::Div {
     div()
-        .my(px(4.0))
-        .h(px(1.0))
+        .flex()
+        .items_center()
+        .my(px(2.0))
+        .h(px(6.0))
         .w_full()
-        .bg(palette.card_border)
+        .child(div().w_full().h(px(1.0)).bg(palette.card_border))
 }
 
 /// Compact 22px-tall sidebar row with a 16px vector icon and 13px label.
@@ -110,12 +111,13 @@ impl DashboardView {
             .id("sidebar-scroll")
             .flex()
             .flex_col()
-            .gap(px(1.5))
-            .w(px(225.0))
+            .gap(px(2.0))
+            .w(px(227.0))
             .h_full()
             .flex_none()
             .px(px(10.0))
-            .py(px(8.0))
+            .pt(px(10.0))
+            .pb(px(8.0))
             .bg(palette.sidebar_bg)
             .border_r_1()
             .border_color(palette.card_border)
@@ -237,7 +239,7 @@ impl DashboardView {
             .gap(px(5.0))
             .h(px(24.0))
             .pl(px(8.0))
-            .mt(px(4.0))
+            .mt(px(6.0))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -280,7 +282,7 @@ impl DashboardView {
 
         let core_check = core.clone();
         col = col.child(
-            div().pl(px(6.0)).pt(px(3.0)).child(
+            div().pl(px(6.0)).mt(px(4.0)).child(
                 styled_checkbox(
                     "sb-capture-own-window",
                     capture_own_window,
@@ -297,8 +299,7 @@ impl DashboardView {
         );
 
         // ---- RECORDING ----
-        col = col.child(separator(palette));
-        col = col.child(section_label("RECORDING", palette));
+        col = col.child(section_label("RECORDING", palette).mt(px(2.0)));
         if !is_recording {
             let row = sidebar_row("sb-rec-video-region", SidebarIcon::RecordVideoRegion, "Record Video (Region)", false, palette)
                 .on_click({
@@ -508,7 +509,7 @@ impl DashboardView {
         col = col.child(separator(palette));
         col = col.child(section_label(tr(lang, "section.after_capture"), palette));
 
-        let mut checks = div().flex().flex_col().gap(px(1.0)).pl(px(6.0));
+        let mut checks = div().flex().flex_col().gap(px(2.0)).pl(px(6.0));
         let check_rows: [(&'static str, bool, &'static str, u8); 4] = [
             (
                 "sb-after-copy",

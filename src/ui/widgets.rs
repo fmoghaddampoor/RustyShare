@@ -883,6 +883,7 @@ pub fn usage_tooltip(
 }
 
 /// Secondary button styled with the theme's control surface and border tokens.
+/// Matches the original egui button metrics: 13px label, 10x5 padding, 6px radius, 26px height.
 pub fn styled_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -891,21 +892,22 @@ pub fn styled_button(
     let bg = palette.control_bg();
     let hover = palette.hover_bg;
     let border = palette.button_border();
+    let accent = palette.accent;
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .px(px(12.0))
-        .py(px(5.0))
-        .rounded_md()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(12.5))
+        .text_size(px(13.0))
         .text_color(palette.text_primary)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        .hover(move |style| style.bg(hover).border_color(accent))
         .child(label.into())
 }
 
@@ -917,16 +919,19 @@ pub fn accent_button(
 ) -> Stateful<Div> {
     let bg = palette.accent;
     let hover = palette.accent_hover();
+    let border = palette.button_border();
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .px(px(12.0))
-        .py(px(5.0))
-        .rounded_md()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
         .bg(bg)
-        .text_size(px(12.5))
+        .border_1()
+        .border_color(border)
+        .text_size(px(13.0))
         .text_color(rgb_u8(255, 255, 255))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -941,16 +946,19 @@ pub fn danger_button(
 ) -> Stateful<Div> {
     let bg = palette.danger;
     let hover = brighten_rgba(palette.danger, 14.0);
+    let border = palette.button_border();
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .px(px(12.0))
-        .py(px(5.0))
-        .rounded_md()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
         .bg(bg)
-        .text_size(px(12.5))
+        .border_1()
+        .border_color(border)
+        .text_size(px(13.0))
         .text_color(rgb_u8(255, 255, 255))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -1048,6 +1056,7 @@ pub fn toggle_switch(
 }
 
 /// Interactive labeled checkbox control with an explicit drawn checkmark.
+/// Mirrors the original 17px box, 13px label, 22px row height and hover treatment.
 pub fn styled_checkbox(
     id: impl Into<ElementId>,
     checked: bool,
@@ -1062,45 +1071,61 @@ pub fn styled_checkbox(
     let box_border = if checked {
         palette.accent
     } else {
-        palette.button_border()
+        palette.card_border
     };
-    let hover_bg = palette.hover_bg;
+    let accent = palette.accent;
+    let box_hover_bg = palette.hover_bg;
+    let check_color = rgb_u8(255, 255, 255);
+    let label_text: SharedString = label.into();
 
-    div()
+    let box_el = div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(17.0))
+        .flex_none()
+        .rounded(px(4.0))
+        .bg(box_bg)
+        .border(px(if checked { 1.0 } else { 1.4 }))
+        .border_color(box_border)
+        .hover(move |style| {
+            if checked {
+                style.border_color(accent)
+            } else {
+                style.bg(box_hover_bg).border_color(accent)
+            }
+        })
+        .when(checked, |d| {
+            d.child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        crate::ui::icons::paint_checkmark(window, bounds, check_color);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        });
+
+    let mut row = div()
         .id(id)
         .flex()
         .items_center()
         .gap(px(8.0))
-        .px(px(4.0))
-        .py(px(2.0))
-        .rounded_sm()
+        .h(px(22.0))
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
-        .child(
+        .child(box_el);
+    if !label_text.is_empty() {
+        row = row.child(
             div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.0))
-                .rounded_sm()
-                .bg(box_bg)
-                .border_1()
-                .border_color(box_border)
-                .when(checked, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb_u8(255, 255, 255))
-                            .child("✓"),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .text_color(palette.text_primary)
-                .child(label.into()),
-        )
+                .child(label_text),
+        );
+    }
+    row
 }
 
 /// Horizontal range slider supporting mouse click and drag scrubbing.

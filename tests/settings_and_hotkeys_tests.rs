@@ -100,3 +100,74 @@ fn hotkey_bindings_display_and_convert_to_global_hotkey() {
     assert_eq!(gpui_key_to_binding_name("s").as_deref(), Some("S"));
     assert_eq!(gpui_key_to_binding_name("f9").as_deref(), Some("F9"));
 }
+
+#[test]
+fn theme_preset_derives_from_legacy_mode_and_syncs_both_ways() {
+    use rustyshare::config::ThemePreset;
+
+    let mut legacy_dark = AppSettings::default();
+    legacy_dark.theme = ThemeMode::Dark;
+    legacy_dark.theme_preset = None;
+    assert_eq!(legacy_dark.active_theme_preset(), ThemePreset::Graphite);
+
+    let mut legacy_light = AppSettings::default();
+    legacy_light.theme = ThemeMode::Light;
+    legacy_light.theme_preset = None;
+    assert_eq!(legacy_light.active_theme_preset(), ThemePreset::Snow);
+
+    // Existing settings.json files without the new field still load and derive the preset.
+    let legacy_json = r#"{"theme":"light"}"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.theme_preset, None);
+    assert_eq!(parsed.active_theme_preset(), ThemePreset::Snow);
+
+    // Selecting a preset keeps the legacy `theme` mode in sync for dark/light checks.
+    let mut settings = AppSettings::default();
+    settings.set_theme_preset(ThemePreset::Paper);
+    assert_eq!(settings.theme_preset, Some(ThemePreset::Paper));
+    assert_eq!(settings.theme, ThemeMode::Light);
+    settings.set_theme_preset(ThemePreset::Void);
+    assert_eq!(settings.theme, ThemeMode::Dark);
+    assert_eq!(settings.active_theme_preset(), ThemePreset::Void);
+
+    // Round-trip through disk preserves the preset and normalized mode.
+    let temp_dir = std::env::temp_dir().join(format!("rustyshare_theme_{}", Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("settings.json");
+    settings.set_theme_preset(ThemePreset::Paper);
+    settings.save_to_path(&path).unwrap();
+    let loaded = AppSettings::load_from_path(&path).unwrap();
+    assert_eq!(loaded.theme_preset, Some(ThemePreset::Paper));
+    assert_eq!(loaded.theme, ThemeMode::Light);
+    assert_eq!(loaded.active_theme_preset(), ThemePreset::Paper);
+
+    // A stale/mismatched legacy mode is normalized to the explicitly saved preset.
+    let mismatched = r#"{"theme":"dark","theme_preset":"paper"}"#;
+    fs::write(&path, mismatched).unwrap();
+    let loaded = AppSettings::load_from_path(&path).unwrap();
+    assert_eq!(loaded.theme, ThemeMode::Light);
+    assert_eq!(loaded.active_theme_preset(), ThemePreset::Paper);
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn all_theme_presets_serialize_as_snake_case_names() {
+    use rustyshare::config::ThemePreset;
+    let names: Vec<String> = ThemePreset::all()
+        .iter()
+        .map(|preset| serde_json::to_string(preset).unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "\"graphite\"", "\"abyss\"", "\"ember\"", "\"void\"", "\"fjord\"", "\"moss\"",
+            "\"paper\"", "\"snow\""
+        ]
+    );
+    for (preset, name) in ThemePreset::all().iter().zip(names.iter()) {
+        let parsed: ThemePreset = serde_json::from_str(name).unwrap();
+        assert_eq!(parsed, *preset);
+        assert_eq!(*preset, parsed);
+    }
+    assert_eq!(ThemePreset::all().len(), 8);
+}

@@ -66,7 +66,7 @@ impl RustyShareCore {
 
     /// Freezes the virtual desktop and launches the GPUI capture overlay window.
     pub fn open_capture_overlay(&mut self, purpose: CapturePurpose) {
-        self.remember_dashboard_placement_pub();
+        self.remember_dashboard_placement();
         let keep_rustyshare_visible = self.settings.capture_rustyshare_window
             && !matches!(purpose, Purpose::PickVideoRegion | Purpose::PickGifRegion);
         self.overlay_opened_from_dashboard = self.dashboard_window.is_some();

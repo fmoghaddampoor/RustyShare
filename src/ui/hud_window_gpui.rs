@@ -178,6 +178,7 @@ impl Render for RecordingHudView {
             .justify_between()
             .gap(px(10.0))
             .size_full()
+            .font_family("Inter")
             .px(px(12.0))
             .rounded_lg()
             .bg(rgba_u8(18, 20, 26, 246))

@@ -15,6 +15,16 @@ pub fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
     }
 }
 
+/// Linearly blends two `Rgba` colors (`t = 0` returns `a`, `t = 1` returns `b`).
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
 /// Converts opaque 8-bit sRGB channels `[r, g, b]` into a `gpui::Rgba` color.
 pub fn rgb_u8(r: u8, g: u8, b: u8) -> Rgba {
     rgba_u8(r, g, b, 255)

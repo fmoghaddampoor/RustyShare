@@ -126,6 +126,7 @@ impl Render for CaptureToastView {
             .flex()
             .flex_col()
             .size_full()
+            .font_family("Inter")
             .rounded_lg()
             .overflow_hidden()
             .bg(rgba_u8(22, 24, 30, 250))

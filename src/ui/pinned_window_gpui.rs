@@ -83,6 +83,7 @@ impl Render for PinnedSnipView {
             .flex()
             .flex_col()
             .size_full()
+            .font_family("Inter")
             .bg(palette.card_bg)
             .border_1()
             .border_color(palette.accent)

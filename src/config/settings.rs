@@ -34,45 +34,48 @@ impl Default for ThemeMode {
     }
 }
 
-/// Named color theme preset shown in the theme picker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Named visual theme presets selectable from the titlebar picker and Settings -> General.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
-    /// Current dark, baseline.
+    /// Current dark baseline.
     #[default]
     Graphite,
-    /// Deep navy, periwinkle accent.
+    /// Deep navy with periwinkle accent.
     Abyss,
-    /// Warm charcoal, orange accent.
+    /// Warm charcoal with orange accent.
     Ember,
-    /// True black for OLED, teal glow.
+    /// True black for OLED with teal glow.
     Void,
-    /// Arctic blue-grey, frost accent.
+    /// Arctic blue-grey with frost accent.
     Fjord,
     /// Forest dark, low eye strain.
     Moss,
-    /// Warm light, sepia ink.
+    /// Warm light with sepia ink.
     Paper,
-    /// Cool light, crisp blue.
+    /// Cool light with crisp blue.
     Snow,
 }
 
 impl ThemePreset {
-    /// Returns all presets in picker order.
+    /// All presets in picker order.
+    pub const ALL: [ThemePreset; 8] = [
+        ThemePreset::Graphite,
+        ThemePreset::Abyss,
+        ThemePreset::Ember,
+        ThemePreset::Void,
+        ThemePreset::Fjord,
+        ThemePreset::Moss,
+        ThemePreset::Paper,
+        ThemePreset::Snow,
+    ];
+
+    /// Returns every preset in picker order.
     pub fn all() -> &'static [ThemePreset] {
-        &[
-            ThemePreset::Graphite,
-            ThemePreset::Abyss,
-            ThemePreset::Ember,
-            ThemePreset::Void,
-            ThemePreset::Fjord,
-            ThemePreset::Moss,
-            ThemePreset::Paper,
-            ThemePreset::Snow,
-        ]
+        &Self::ALL
     }
 
-    /// Display name.
+    /// Human-readable preset name shown on picker cards.
     pub fn label(self) -> &'static str {
         match self {
             ThemePreset::Graphite => "Graphite",
@@ -86,8 +89,8 @@ impl ThemePreset {
         }
     }
 
-    /// Short tagline shown under the preset name.
-    pub fn description(self) -> &'static str {
+    /// Short description shown beneath the preset name.
+    pub fn tagline(self) -> &'static str {
         match self {
             ThemePreset::Graphite => "Current dark, baseline",
             ThemePreset::Abyss => "Deep navy, periwinkle accent",
@@ -100,17 +103,29 @@ impl ThemePreset {
         }
     }
 
-    /// Whether the preset is a dark theme.
-    pub fn is_dark(self) -> bool {
-        !matches!(self, ThemePreset::Paper | ThemePreset::Snow)
+    /// Dark/light mode used by legacy theme checks and custom color overrides.
+    pub fn mode(self) -> ThemeMode {
+        match self {
+            ThemePreset::Graphite
+            | ThemePreset::Abyss
+            | ThemePreset::Ember
+            | ThemePreset::Void
+            | ThemePreset::Fjord
+            | ThemePreset::Moss => ThemeMode::Dark,
+            ThemePreset::Paper | ThemePreset::Snow => ThemeMode::Light,
+        }
     }
 
-    /// Corresponding coarse light/dark mode.
-    pub fn mode(self) -> ThemeMode {
-        if self.is_dark() {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
+    /// Whether the preset is a dark theme.
+    pub fn is_dark(self) -> bool {
+        self.mode() == ThemeMode::Dark
+    }
+
+    /// Derives the preset for legacy settings that only stored a `ThemeMode`.
+    pub fn from_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => ThemePreset::Graphite,
+            ThemeMode::Light => ThemePreset::Snow,
         }
     }
 }
@@ -720,10 +735,16 @@ pub struct DashboardPlacement {
 }
 
 /// Dialog placement relative to the dashboard, in egui points.
+///
+/// When `relative_to_center` is set, `position` is the offset of the dialog's top-left corner
+/// from the dashboard window center so dialogs stay centered across maximize/restore. Legacy
+/// placements stored absolute window coordinates and are re-centered once on load.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DialogPlacement {
     pub position: [f32; 2],
     pub content_size: [f32; 2],
+    #[serde(default)]
+    pub relative_to_center: bool,
 }
 
 /// Complete persisted settings for RustyShare.
@@ -731,7 +752,7 @@ pub struct DialogPlacement {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
-    /// Selected named color theme preset; `None` derives from `theme` (Dark → Graphite, Light → Snow).
+    /// Selected named theme preset. `None` derives Graphite (dark) or Snow (light) from `theme`.
     #[serde(default)]
     pub theme_preset: Option<ThemePreset>,
     pub window_layout: WindowLayout,
@@ -923,18 +944,23 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// Resolves the active theme preset, deriving one from `theme` when none was chosen explicitly.
-    pub fn effective_preset(&self) -> ThemePreset {
-        self.theme_preset.unwrap_or(match self.theme {
-            ThemeMode::Dark => ThemePreset::Graphite,
-            ThemeMode::Light => ThemePreset::Snow,
-        })
+    /// Returns the active theme preset, deriving Graphite/Snow from `theme` when none was saved.
+    pub fn active_theme_preset(&self) -> ThemePreset {
+        self.theme_preset
+            .unwrap_or_else(|| ThemePreset::from_mode(self.theme))
     }
 
-    /// Applies a named theme preset, keeping `theme` in sync for coarse dark/light checks.
+    /// Selects a theme preset and keeps the legacy `theme` mode in sync with it.
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = Some(preset);
         self.theme = preset.mode();
+    }
+
+    /// Keeps `theme` consistent with an explicitly saved preset after loading.
+    pub fn normalize_theme_preset(&mut self) {
+        if let Some(preset) = self.theme_preset {
+            self.theme = preset.mode();
+        }
     }
 
     /// Returns `true` when portable mode marker (`portable.txt` or `RustyShare_Data`) sits beside the exe.
@@ -1031,6 +1057,10 @@ impl AppSettings {
         let content = fs::read_to_string(path)
             .map_err(|err| format!("Failed to read settings from {}: {err}", path.display()))?;
         serde_json::from_str::<Self>(&content)
+            .map(|mut settings| {
+                settings.normalize_theme_preset();
+                settings
+            })
             .map_err(|err| format!("Failed to parse settings JSON {}: {err}", path.display()))
     }
 

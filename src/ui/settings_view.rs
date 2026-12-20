@@ -161,34 +161,6 @@ impl SettingsViewState {
 
                     ui.label(RichText::new("Appearance").strong().color(palette.text_primary));
                     ui.horizontal(|ui| {
-                        ui.label("Theme Mode:");
-                        if choice_btn(
-                            ui,
-                            palette,
-                            settings.theme == ThemeMode::Dark,
-                            "Dark Mode",
-                            "Use dark UI palette",
-                            "Click to apply the dark theme across the dashboard, editor, and overlays.",
-                        ) && settings.theme != ThemeMode::Dark
-                        {
-                            settings.theme = ThemeMode::Dark;
-                            theme_changed = Some(ThemeMode::Dark);
-                            changed = true;
-                        }
-                        if choice_btn(
-                            ui,
-                            palette,
-                            settings.theme == ThemeMode::Light,
-                            "Light Mode",
-                            "Use crisp light UI palette",
-                            "Click to apply the bright light theme across all RustyShare windows.",
-                        ) && settings.theme != ThemeMode::Light
-                        {
-                            settings.theme = ThemeMode::Light;
-                            theme_changed = Some(ThemeMode::Light);
-                            changed = true;
-                        }
-                        ui.add_space(10.0);
                         ui.label("UI Language:");
                         egui::ComboBox::from_id_salt("ui_language_combo")
                             .selected_text(settings.ui_language.label())
@@ -207,6 +179,22 @@ impl SettingsViewState {
                                 }
                             });
                     });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Theme").strong().color(palette.text_primary));
+                    ui.label(
+                        RichText::new("Choose one of eight themes — applies instantly across the dashboard, editor, dialogs, and overlays.")
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(preset) =
+                        crate::ui::theme_picker::render_theme_gallery(ui, palette, settings.active_theme_preset())
+                    {
+                        settings.set_theme_preset(preset);
+                        theme_changed = Some(settings.theme);
+                        changed = true;
+                    }
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if styled_checkbox(
                             ui,

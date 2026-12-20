@@ -619,7 +619,6 @@ pub(crate) async fn open_or_focus_dashboard(
             let core_close = core_for_close.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 core_close.update(cx, |core, _| {
-                    core.is_dashboard_maximized = window.is_maximized();
                     core.remember_dashboard_placement();
                     if !core.settings.close_to_tray && !core.exiting {
                         core.request_exit();
@@ -1073,7 +1072,6 @@ pub struct RustyShareCore {
     pub is_dashboard_maximized: bool,
     saved_window_layout: WindowLayout,
     pub show_about_dialog: bool,
-    pub show_theme_picker: bool,
     pub status_message: Option<(String, Instant)>,
     pub available_update: Option<UpdateCheckInfo>,
     pub(crate) bg_job_tx: Sender<BackgroundJobResult>,
@@ -1200,7 +1198,7 @@ impl RustyShareCore {
         }
         let saved_window_layout = settings.window_layout.clone();
         let is_dashboard_maximized = saved_window_layout.dashboard.is_none_or(|d| d.maximized);
-        let palette = apply_theme_preset_with_custom(settings.effective_preset(), Some(&settings.custom_theme));
+        let palette = apply_theme_preset_with_custom(settings.active_theme_preset(), Some(&settings.custom_theme));
 
         let tx_show = wake_tx.clone();
         let show_window_waiter = win32_window::ShowWindowEvent::create_default().and_then(|ev| {
@@ -1305,7 +1303,6 @@ impl RustyShareCore {
             is_dashboard_maximized,
             saved_window_layout,
             show_about_dialog: false,
-            show_theme_picker: false,
             status_message: None,
             available_update: None,
             bg_job_tx,
@@ -1424,7 +1421,7 @@ impl RustyShareCore {
 
     /// Toggles between the default dark (Graphite) and light (Snow) themes.
     pub fn toggle_theme(&mut self) {
-        let next = if self.settings.effective_preset().is_dark() {
+        let next = if self.settings.active_theme_preset().is_dark() {
             ThemePreset::Snow
         } else {
             ThemePreset::Graphite
@@ -1442,7 +1439,7 @@ impl RustyShareCore {
     /// Rebuilds the palette after the theme or custom theme colors changed.
     pub fn refresh_palette(&mut self) {
         self.palette = apply_theme_preset_with_custom(
-            self.settings.effective_preset(),
+            self.settings.active_theme_preset(),
             Some(&self.settings.custom_theme),
         );
     }
@@ -1486,30 +1483,62 @@ impl RustyShareCore {
         }
     }
 
-    pub(crate) fn remember_dashboard_placement_pub(&mut self) {
-        self.remember_dashboard_placement();
-    }
-
-    fn remember_dashboard_placement(&mut self) {
+    pub(crate) fn remember_dashboard_placement(&mut self) {
         let Some(hwnd) = self.dashboard_hwnd else { return };
         let Some(bounds) = win32_window::dashboard_bounds(hwnd) else { return };
-        let previous_restored = self
-            .saved_window_layout
-            .dashboard
-            .and_then(|d| d.restored_bounds)
-            .or_else(|| self.saved_window_layout.dashboard.map(|d| d.bounds));
-        let restored_bounds = if self.is_dashboard_maximized {
-            previous_restored.or(Some(bounds))
-        } else {
-            Some(bounds)
-        };
+        if win32_window::is_window_zoomed(hwnd) || win32_window::bounds_fill_work_area(bounds) {
+            self.is_dashboard_maximized = true;
+        }
+        let previous = self.saved_window_layout.dashboard;
         let placement = DashboardPlacement {
             bounds,
-            restored_bounds,
+            restored_bounds: if self.is_dashboard_maximized {
+                previous
+                    .and_then(|d| d.restored_bounds)
+                    .filter(|b| !win32_window::bounds_fill_work_area(*b))
+            } else {
+                Some(bounds)
+            },
             maximized: self.is_dashboard_maximized,
         };
         self.saved_window_layout.dashboard = Some(placement);
         self.settings.window_layout.dashboard = Some(placement);
+    }
+
+    /// Maximizes the dashboard to the monitor work area or restores the previous bounds.
+    pub fn set_dashboard_maximized(&mut self, maximized: bool) {
+        self.remember_dashboard_placement();
+        self.is_dashboard_maximized = maximized;
+        if let Some(hwnd) = self.dashboard_hwnd {
+            let always_on_top = self.settings.always_on_top;
+            if maximized {
+                let _ = self
+                    .winop_tx
+                    .send(WinOp::MaximizeDashboard { hwnd, always_on_top });
+            } else if let Some(bounds) = self
+                .settings
+                .window_layout
+                .dashboard
+                .and_then(|placement| placement.restored_bounds)
+                .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds))
+            {
+                let _ = self.winop_tx.send(WinOp::PlaceDashboard {
+                    hwnd,
+                    bounds,
+                    maximized: false,
+                    always_on_top,
+                });
+            } else {
+                let _ = self.winop_tx.send(WinOp::RestoreCentered {
+                    hwnd,
+                    width: 1200,
+                    height: 780,
+                    always_on_top,
+                });
+            }
+        }
+        self.remember_dashboard_placement();
+        let _ = self.settings.save();
     }
 
     /// Rebuilds the IPC server after MCP settings change.

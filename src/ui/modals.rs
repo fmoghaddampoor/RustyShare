@@ -4,7 +4,6 @@ use crate::capture::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::ui::dashboard::{modal_actions, modal_shell, setting_row, DashboardView};
 use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::AppPalette;
-use crate::ui::theme_picker::theme_grid;
 use crate::ui::widgets::{accent_button, body, muted, status_badge, styled_button};
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
 
@@ -17,7 +16,6 @@ impl DashboardView {
     ) -> Option<AnyElement> {
         let (
             show_about,
-            show_theme,
             has_confirm_upload,
             has_upload_result,
             has_text_modal,
@@ -31,7 +29,6 @@ impl DashboardView {
             let c = self.core.read(cx);
             (
                 c.show_about_dialog,
-                c.show_theme_picker,
                 !c.pending_uploads.is_empty(),
                 !c.upload_results.is_empty(),
                 c.upload_text_modal.is_some(),
@@ -183,60 +180,6 @@ impl DashboardView {
                         .into_any_element()],
                 ));
             return Some(modal_shell("about-modal-backdrop", palette, 560.0, content));
-        }
-
-        if show_theme {
-            let core_theme = self.core.clone();
-            let current = self.core.read(cx).settings.effective_preset();
-            let grid = theme_grid(palette, current, move |p| {
-                let c = core_theme.clone();
-                Box::new(move |_, cx| {
-                    c.update(cx, |core, cx| {
-                        core.set_theme_preset(p);
-                        cx.notify();
-                    });
-                })
-            });
-            let core_close = self.core.clone();
-            let content = div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(17.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .child("Theme Gallery"),
-                        )
-                        .child(status_badge(
-                            format!("Active: {}", current.label()),
-                            palette.accent_soft(),
-                            palette.accent,
-                        )),
-                )
-                .child(muted(
-                    "Choose one of eight tuned themes. Click any card to apply it instantly across every window.",
-                    palette,
-                ))
-                .child(grid)
-                .child(modal_actions(
-                    palette,
-                    vec![accent_button("theme-close-btn", "Done", palette)
-                        .on_click(move |_, _, cx| {
-                            core_close.update(cx, |core, cx| {
-                                core.show_theme_picker = false;
-                                cx.notify();
-                            });
-                        })
-                        .into_any_element()],
-                ));
-            return Some(modal_shell("theme-picker-backdrop", palette, 890.0, content));
         }
 
         if has_confirm_upload {

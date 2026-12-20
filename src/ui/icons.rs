@@ -681,6 +681,18 @@ fn pt(x: f32, y: f32) -> Point<Pixels> {
     point(px(x), px(y))
 }
 
+/// Paints the crisp white checkbox checkmark inside `bounds`, matching the original geometry.
+pub fn paint_checkmark(window: &mut Window, bounds: Bounds<Pixels>, color: Rgba) {
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let points = [
+        pt(cx - 4.2, cy + 0.2),
+        pt(cx - 1.1, cy + 3.4),
+        pt(cx + 4.5, cy - 3.2),
+    ];
+    paint_polyline(window, &points, false, 2.0, color);
+}
+
 fn paint_line(
     window: &mut Window,
     start: Point<Pixels>,
@@ -826,4 +838,331 @@ fn paint_circle_stroke(
         stroke_w,
         color,
     );
+}
+/// Dedicated RustyShare-original glyph for each named theme preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeIcon {
+    /// Faceted graphite crystal / pencil-tip hexagon.
+    Graphite,
+    /// Concentric depth rings with ocean waves.
+    Abyss,
+    /// Flame.
+    Ember,
+    /// Eclipse / black-hole ring.
+    Void,
+    /// Mountain peaks above a water line.
+    Fjord,
+    /// Leaf.
+    Moss,
+    /// Sheet of paper with a folded corner.
+    Paper,
+    /// Snowflake.
+    Snow,
+}
+
+impl ThemeIcon {
+    /// Maps a persisted theme preset to its glyph.
+    pub fn for_preset(preset: crate::config::ThemePreset) -> Self {
+        use crate::config::ThemePreset;
+        match preset {
+            ThemePreset::Graphite => ThemeIcon::Graphite,
+            ThemePreset::Abyss => ThemeIcon::Abyss,
+            ThemePreset::Ember => ThemeIcon::Ember,
+            ThemePreset::Void => ThemeIcon::Void,
+            ThemePreset::Fjord => ThemeIcon::Fjord,
+            ThemePreset::Moss => ThemeIcon::Moss,
+            ThemePreset::Paper => ThemeIcon::Paper,
+            ThemePreset::Snow => ThemeIcon::Snow,
+        }
+    }
+}
+
+/// Renders a theme preset glyph inside a `size_px x size_px` GPUI element.
+pub fn theme_icon(icon: ThemeIcon, size_px: f32, color: Rgba, accent: Rgba) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_theme_icon(bounds, window, icon, color, accent);
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+/// Renders a tiny sun or crescent-moon micro-badge (dark/light cue) centered in its box.
+pub fn theme_mode_badge(
+    radius: f32,
+    is_dark: bool,
+    color: Rgba,
+    bg: Rgba,
+) -> impl IntoElement {
+    let box_size = radius * 2.0 + 2.4;
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            paint_theme_mode_badge(window, cx, cy, radius, is_dark, color, bg);
+        },
+    )
+    .size(px(box_size))
+    .flex_none()
+}
+
+/// Paints the dedicated 16x16 vector glyph for a named theme preset inside `bounds`.
+pub fn paint_theme_icon(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    icon: ThemeIcon,
+    color: Rgba,
+    accent: Rgba,
+) {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let r = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.42;
+
+    match icon {
+        ThemeIcon::Graphite => {
+            // Faceted graphite crystal / pencil-tip hexagon with inner facets.
+            let mut hex = Vec::with_capacity(6);
+            for i in 0..6 {
+                let a = (i as f32) * (TAU / 6.0) - FRAC_PI_2;
+                hex.push(pt(cx + r * 0.92 * a.cos(), cy + r * 0.92 * a.sin()));
+            }
+            paint_polyline(window, &hex, true, 1.4, color);
+            for i in [1usize, 3, 5] {
+                paint_line(window, pt(cx, cy), hex[i], 1.0, color);
+            }
+            paint_polygon_filled(window, &[pt(cx, cy), hex[0], hex[1]], accent);
+            paint_circle_filled(window, cx, cy, 1.3, accent);
+        }
+        ThemeIcon::Abyss => {
+            // Concentric depth rings descending into ocean waves.
+            for (i, frac) in [0.92_f32, 0.62, 0.32].iter().enumerate() {
+                let radius = r * frac;
+                let mut pts = Vec::with_capacity(25);
+                for s in 0..=24 {
+                    let a = PI + (s as f32 / 24.0) * PI;
+                    pts.push(pt(
+                        cx + radius * a.cos(),
+                        cy + r * 0.12 + radius * a.sin(),
+                    ));
+                }
+                paint_polyline(window, &pts, false, 1.4, if i == 0 { color } else { accent });
+            }
+            let mut wave = Vec::with_capacity(13);
+            for s in 0..=12 {
+                let t = s as f32 / 12.0;
+                let x = cx - r * 0.95 + t * r * 1.9;
+                let y = cy + r * 0.68 + (t * TAU * 1.5).sin() * r * 0.12;
+                wave.push(pt(x, y));
+            }
+            paint_polyline(window, &wave, false, 1.4, accent);
+        }
+        ThemeIcon::Ember => {
+            // Flame silhouette with a bright inner tongue.
+            let tip = pt(cx + r * 0.08, cy - r * 0.95);
+            let mut outline = Vec::with_capacity(28);
+            outline.push(tip);
+            for s in 1..=12 {
+                let t = s as f32 / 12.0;
+                let a = -FRAC_PI_2 + t * PI * 0.95;
+                outline.push(pt(
+                    cx + r * 0.1 + r * 0.62 * a.cos().max(-0.25) + t * r * 0.12,
+                    cy + r * 0.34 + r * 0.58 * a.sin() + (1.0 - t) * r * 0.22,
+                ));
+            }
+            for s in 1..=10 {
+                let t = s as f32 / 10.0;
+                let a = FRAC_PI_2 + t * PI * 0.85;
+                outline.push(pt(
+                    cx - r * 0.18 + r * 0.52 * a.cos(),
+                    cy + r * 0.3 + r * 0.56 * a.sin(),
+                ));
+            }
+            paint_polyline(window, &outline, true, 1.4, color);
+            let inner = [
+                pt(cx + r * 0.06, cy - r * 0.22),
+                pt(cx + r * 0.32, cy + r * 0.34),
+                pt(cx + r * 0.06, cy + r * 0.72),
+                pt(cx - r * 0.24, cy + r * 0.34),
+            ];
+            paint_polygon_filled(window, &inner, accent);
+        }
+        ThemeIcon::Void => {
+            // Eclipse / black-hole ring with a glowing accretion arc.
+            paint_circle_stroke(window, cx, cy, r * 0.72, 1.7, accent);
+            paint_circle_stroke(window, cx, cy, r * 0.4, 1.2, color);
+            let mut glow = Vec::with_capacity(9);
+            for s in 0..=8 {
+                let a = -PI * 0.75 + (s as f32 / 8.0) * PI * 0.62;
+                glow.push(pt(cx + r * 1.02 * a.cos(), cy + r * 1.02 * a.sin()));
+            }
+            paint_polyline(window, &glow, false, 1.8, accent);
+            paint_circle_filled(window, cx, cy, r * 0.14, accent);
+        }
+        ThemeIcon::Fjord => {
+            // Two mountain peaks above a frost water line.
+            let peaks = [
+                pt(cx - r * 0.98, cy + r * 0.28),
+                pt(cx - r * 0.34, cy - r * 0.62),
+                pt(cx + r * 0.02, cy - r * 0.06),
+                pt(cx + r * 0.34, cy - r * 0.46),
+                pt(cx + r * 0.98, cy + r * 0.28),
+            ];
+            paint_polyline(window, &peaks, false, 1.4, color);
+            let snow_cap = [
+                pt(cx - r * 0.52, cy - r * 0.36),
+                pt(cx - r * 0.34, cy - r * 0.42),
+                pt(cx - r * 0.2, cy - r * 0.32),
+            ];
+            paint_polyline(window, &snow_cap, false, 1.4, accent);
+            for (idx, y) in [0.56_f32, 0.8].iter().enumerate() {
+                let mut wave = Vec::with_capacity(9);
+                for s in 0..=8 {
+                    let t = s as f32 / 8.0;
+                    wave.push(pt(
+                        cx - r * 0.95 + t * r * 1.9,
+                        cy + r * y
+                            + if idx == 0 {
+                                (t * TAU).sin() * r * 0.07
+                            } else {
+                                0.0
+                            },
+                    ));
+                }
+                paint_polyline(window, &wave, false, 1.4, accent);
+            }
+        }
+        ThemeIcon::Moss => {
+            // Pointed leaf with midrib and stem.
+            let mut leaf = Vec::with_capacity(25);
+            for s in 0..=24 {
+                let t = s as f32 / 24.0;
+                let a = t * TAU;
+                let x = (a.cos() * 0.55 + 0.15) * r * 0.95;
+                let y = a.sin() * r * 0.62;
+                let rot = -0.7_f32;
+                leaf.push(pt(
+                    cx + x * rot.cos() - y * rot.sin(),
+                    cy + x * rot.sin() + y * rot.cos(),
+                ));
+            }
+            paint_polyline(window, &leaf, true, 1.4, color);
+            let base = pt(cx - r * 0.55, cy + r * 0.58);
+            let tip = pt(cx + r * 0.62, cy - r * 0.6);
+            paint_line(window, base, tip, 1.4, accent);
+            paint_line(
+                window,
+                pt(cx - r * 0.2, cy + r * 0.22),
+                pt(cx + r * 0.14, cy + r * 0.02),
+                1.1,
+                color,
+            );
+            paint_line(
+                window,
+                pt(cx + r * 0.08, cy - r * 0.08),
+                pt(cx + r * 0.24, cy - r * 0.34),
+                1.1,
+                color,
+            );
+        }
+        ThemeIcon::Paper => {
+            // Sheet of paper with a folded top-right corner and text lines.
+            let fold = r * 0.34;
+            let left = cx - r * 0.66;
+            let right = cx + r * 0.66;
+            let top = cy - r * 0.84;
+            let bottom = cy + r * 0.84;
+            let outline = [
+                pt(left, top),
+                pt(right - fold, top),
+                pt(right, top + fold),
+                pt(right, bottom),
+                pt(left, bottom),
+                pt(left, top),
+            ];
+            paint_polyline(window, &outline, false, 1.4, color);
+            let corner = [
+                pt(right - fold, top),
+                pt(right - fold, top + fold),
+                pt(right, top + fold),
+            ];
+            paint_polyline(window, &corner, false, 1.4, accent);
+            for (idx, frac) in [0.34_f32, 0.56, 0.78].iter().enumerate() {
+                let y = top + (bottom - top) * frac;
+                let x2 = if idx == 2 {
+                    right - r * 0.5
+                } else {
+                    right - r * 0.26
+                };
+                paint_line(
+                    window,
+                    pt(left + r * 0.26, y),
+                    pt(x2, y),
+                    1.1,
+                    if idx == 0 { accent } else { color },
+                );
+            }
+        }
+        ThemeIcon::Snow => {
+            // Six-spoke snowflake with branch ticks.
+            for i in 0..6 {
+                let a = (i as f32) * (TAU / 6.0) + FRAC_PI_2;
+                let dir = (a.cos(), a.sin());
+                let outer = pt(cx + dir.0 * r * 0.95, cy + dir.1 * r * 0.95);
+                paint_line(window, pt(cx, cy), outer, 1.4, color);
+                for frac in [0.52_f32, 0.76] {
+                    let bx = cx + dir.0 * r * 0.95 * frac;
+                    let by = cy + dir.1 * r * 0.95 * frac;
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let ba = a + sign * FRAC_PI_3;
+                        let tip = pt(
+                            bx + ba.cos() * r * 0.26,
+                            by + ba.sin() * r * 0.26,
+                        );
+                        paint_line(window, pt(bx, by), tip, 1.4, accent);
+                    }
+                }
+            }
+            paint_circle_filled(window, cx, cy, 1.4, accent);
+        }
+    }
+}
+
+/// Paints a tiny sun or crescent-moon micro-badge (dark/light cue) centered at `(cx, cy)`.
+pub fn paint_theme_mode_badge(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    is_dark: bool,
+    color: Rgba,
+    bg: Rgba,
+) {
+    use std::f32::consts::TAU;
+    paint_circle_filled(window, cx, cy, radius + 1.2, bg);
+    if is_dark {
+        // Crescent moon.
+        let r = radius * 0.86;
+        paint_circle_filled(window, cx, cy, r, color);
+        paint_circle_filled(window, cx + r * 0.52, cy - r * 0.34, r * 0.82, bg);
+    } else {
+        // Small sun.
+        let r = radius * 0.42;
+        paint_circle_filled(window, cx, cy, r, color);
+        for i in 0..8 {
+            let a = (i as f32) * (TAU / 8.0);
+            let dir = (a.cos(), a.sin());
+            paint_line(
+                window,
+                pt(cx + dir.0 * radius * 0.68, cy + dir.1 * radius * 0.68),
+                pt(cx + dir.0 * radius, cy + dir.1 * radius),
+                0.9,
+                color,
+            );
+        }
+    }
 }

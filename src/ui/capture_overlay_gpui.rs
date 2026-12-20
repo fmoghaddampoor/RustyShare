@@ -395,6 +395,7 @@ impl Render for CaptureOverlayView {
         div()
             .relative()
             .size_full()
+            .font_family("Inter")
             .bg(rgb_u8(8, 10, 14))
             .cursor(cursor_style)
             .track_focus(&self.focus_handle)

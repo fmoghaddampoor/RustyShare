@@ -24,25 +24,33 @@ fn main() {
     let upload_arg = parse_flag_path(&args, "--upload");
     let edit_arg = parse_flag_path(&args, "--edit");
 
-    let Some(_instance_guard) = acquire_single_instance_mutex() else {
-        let settings = rustyshare::config::AppSettings::load();
-        if let Some(ref p) = upload_arg {
-            let _ = rustyshare::ipc::IpcClient::send(
-                settings.mcp_ipc_port,
-                &rustyshare::ipc::IpcRequest::UploadFile { file_path: p.clone() },
-            );
-            return;
-        }
-        if let Some(ref p) = edit_arg {
-            let _ = rustyshare::ipc::IpcClient::send(
-                settings.mcp_ipc_port,
-                &rustyshare::ipc::IpcRequest::OpenEditor { file_path: p.clone() },
-            );
+    // Debug-only escape hatch so a QA build can run beside the installed single-instance app.
+    let _instance_guard = if cfg!(debug_assertions)
+        && std::env::var_os("RUSTYSHARE_QA_INSTANCE").is_some()
+    {
+        None
+    } else {
+        let Some(guard) = acquire_single_instance_mutex() else {
+            let settings = rustyshare::config::AppSettings::load();
+            if let Some(ref p) = upload_arg {
+                let _ = rustyshare::ipc::IpcClient::send(
+                    settings.mcp_ipc_port,
+                    &rustyshare::ipc::IpcRequest::UploadFile { file_path: p.clone() },
+                );
+                return;
+            }
+            if let Some(ref p) = edit_arg {
+                let _ = rustyshare::ipc::IpcClient::send(
+                    settings.mcp_ipc_port,
+                    &rustyshare::ipc::IpcRequest::OpenEditor { file_path: p.clone() },
+                );
+                focus_existing_rustyshare_window();
+                return;
+            }
             focus_existing_rustyshare_window();
             return;
-        }
-        focus_existing_rustyshare_window();
-        return;
+        };
+        Some(guard)
     };
 
     let _log_path = init_session_logger(false);

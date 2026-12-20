@@ -8,7 +8,7 @@ use crate::config::{
 use crate::tools::{ImageEffectLayer, WatermarkCorner};
 use crate::ui::dashboard::{card_section, page_header, setting_row, DashboardView};
 use crate::ui::theme::{rgba_u8, AppPalette};
-use crate::ui::theme_picker::theme_grid;
+use crate::ui::theme_picker::render_theme_gallery;
 use crate::ui::widgets::{
     accent_button, body, chip_button, cycle_select, muted, slider_bar, status_badge, stepper,
     styled_button, tab_button, toggle_switch,
@@ -136,7 +136,7 @@ impl DashboardView {
     ) -> AnyElement {
         let (tab, preset, settings_snapshot) = {
             let c = self.core.read(cx);
-            (c.settings_tab, c.settings.effective_preset(), c.settings.clone())
+            (c.settings_tab, c.settings.active_theme_preset(), c.settings.clone())
         };
         let s = &settings_snapshot;
         let core = self.core.clone();
@@ -170,7 +170,7 @@ impl DashboardView {
             SettingsTab::General => {
                 // Theme gallery.
                 let core_theme = self.core.clone();
-                let gallery = theme_grid(palette, preset, move |p| {
+                let gallery = render_theme_gallery(palette, preset, 1000.0, move |p| {
                     let c = core_theme.clone();
                     Box::new(move |_, cx| {
                         c.update(cx, |core, cx| {

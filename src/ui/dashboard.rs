@@ -2,8 +2,9 @@
 
 use crate::app::{DashboardPage, RustyShareCore};
 use crate::ui::capture_overlay_gpui::CapturePurpose;
-use crate::ui::icons::{rustyshare_emblem, sidebar_icon, SidebarIcon};
+use crate::ui::icons::{rustyshare_emblem, sidebar_icon, theme_icon, theme_mode_badge, SidebarIcon, ThemeIcon};
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
+use crate::ui::theme_picker::{theme_grid, CARD_GAP, CARD_HEIGHT, CARD_WIDTH};
 use crate::ui::widgets::{
     accent_button, body, modal_backdrop, muted, plain_card, section_card, status_badge,
     styled_button, usage_tooltip, TextInput,
@@ -38,6 +39,9 @@ pub struct DashboardView {
     pub(crate) hotkey_override_open: Option<crate::config::HotkeyAction>,
     pub(crate) workflow_override_open: Option<String>,
     pub(crate) about_status: Option<String>,
+    pub(crate) theme_menu_open: bool,
+    pub(crate) theme_menu_anchor: Option<gpui::Bounds<gpui::Pixels>>,
+    pub(crate) theme_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
 }
 
 impl DashboardView {
@@ -113,6 +117,9 @@ impl DashboardView {
             hotkey_override_open: None,
             workflow_override_open: None,
             about_status: None,
+            theme_menu_open: false,
+            theme_menu_anchor: None,
+            theme_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
@@ -143,11 +150,16 @@ impl DashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        if self.theme_menu_open && key.eq_ignore_ascii_case("escape") {
+            self.theme_menu_open = false;
+            cx.notify();
+            return;
+        }
         let capturing = self.core.read(cx).hotkey_capture.is_some();
         if !capturing {
             return;
         }
-        let key = event.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("escape") {
             self.core.update(cx, |core, cx| {
                 core.hotkey_capture = None;
@@ -276,27 +288,24 @@ impl DashboardView {
     fn render_titlebar(
         &self,
         palette: &AppPalette,
-        _preset_label: &str,
         is_maximized: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_maximized = window.is_maximized() || is_maximized;
-        let (always_on_top, is_dark, show_about) = {
+        let (always_on_top, active_preset, show_about) = {
             let c = self.core.read(cx);
             (
                 c.settings.always_on_top,
-                c.settings.effective_preset().is_dark(),
+                c.settings.active_theme_preset(),
                 c.show_about_dialog,
             )
         };
+        let theme_open = self.theme_menu_open;
 
-        let core_theme = self.core.clone();
         let core_close = self.core.clone();
         let core_max = self.core.clone();
         let core_pin = self.core.clone();
         let core_about = self.core.clone();
-        let tip_palette = palette.clone();
+        let core_drag = self.core.clone();
         let tip_palette_max = palette.clone();
         let tip_palette_min = palette.clone();
         let tip_palette_pin = palette.clone();
@@ -304,12 +313,19 @@ impl DashboardView {
         let tip_palette_about = palette.clone();
         let tip_palette_close = palette.clone();
 
+        let theme_summary = format!(
+            "Theme: {} — {}",
+            active_preset.label(),
+            active_preset.tagline()
+        );
+        let theme_usage = "Click to open the theme picker and choose one of the eight RustyShare themes. Changes apply instantly and are saved.";
+
         div()
             .flex()
             .items_center()
             .justify_between()
             .w_full()
-            .h(px(38.0))
+            .h(px(40.0))
             .flex_none()
             .px(px(10.0))
             .bg(palette.header_bg)
@@ -324,10 +340,21 @@ impl DashboardView {
                     .gap(px(8.0))
                     .h_full()
                     .min_w(px(0.0))
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         if event.click_count >= 2 {
-                            window.zoom_window();
+                            core_drag.update(cx, |core, cx| {
+                                let next = !core.is_dashboard_maximized;
+                                core.set_dashboard_maximized(next);
+                                cx.notify();
+                            });
                         } else {
+                            // Dragging a maximized window first restores it, then continues the move.
+                            core_drag.update(cx, |core, cx| {
+                                if core.is_dashboard_maximized {
+                                    core.set_dashboard_maximized(false);
+                                    cx.notify();
+                                }
+                            });
                             window.start_window_move();
                         }
                     })
@@ -335,14 +362,12 @@ impl DashboardView {
                     .child(
                         div()
                             .text_size(px(15.5))
-                            .font_weight(FontWeight::BOLD)
                             .text_color(palette.accent)
                             .child("RustyShare"),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::BOLD)
                             .text_color(palette.text_secondary)
                             .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                     )
@@ -358,160 +383,7 @@ impl DashboardView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    // Close
-                    .child(
-                        titlebar_button("titlebar-close-btn", SidebarIcon::WindowClose, false, true, palette)
-                            .tooltip(move |_window, cx| {
-                                usage_tooltip(
-                                    &tip_palette_close,
-                                    "Close Window (Hide to System Tray)",
-                                    "Minimizes to tray and keeps global hotkeys active. Use tray -> Exit to quit.",
-                                    cx,
-                                )
-                            })
-                            .on_click(move |_, window, cx| {
-                                let close_to_tray = core_close.update(cx, |core, cx| {
-                                    core.is_dashboard_maximized = window.is_maximized();
-                                    core.save_dashboard_placement();
-                                    cx.notify();
-                                    core.settings.close_to_tray
-                                });
-                                if close_to_tray {
-                                    window.remove_window();
-                                } else {
-                                    core_close.update(cx, |core, _| core.shutdown());
-                                    cx.quit();
-                                }
-                            }),
-                    )
-                    // Maximize / restore
-                    .child(
-                        titlebar_button(
-                            "titlebar-max-btn",
-                            if is_maximized {
-                                SidebarIcon::WindowRestore
-                            } else {
-                                SidebarIcon::WindowMaximize
-                            },
-                            false,
-                            false,
-                            palette,
-                        )
-                        .tooltip(move |_window, cx| {
-                            usage_tooltip(
-                                &tip_palette_max,
-                                if is_maximized {
-                                    "Restore Dashboard Size"
-                                } else {
-                                    "Maximize Dashboard Window"
-                                },
-                                "Fills the monitor work area cleanly without covering the taskbar.",
-                                cx,
-                            )
-                        })
-                        .on_click(move |_, window, cx| {
-                            window.zoom_window();
-                            core_max.update(cx, |core, cx| {
-                                core.is_dashboard_maximized = window.is_maximized();
-                                core.save_dashboard_placement();
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    // Minimize
-                    .child(
-                        titlebar_button(
-                            "titlebar-min-btn",
-                            SidebarIcon::WindowMinimize,
-                            false,
-                            false,
-                            palette,
-                        )
-                        .tooltip(move |_window, cx| {
-                            usage_tooltip(
-                                &tip_palette_min,
-                                "Minimize to System Tray",
-                                "Hides the dashboard to the Windows notification area tray icon.",
-                                cx,
-                            )
-                        })
-                        .on_click(|_, window, _| window.minimize_window()),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(18.0))
-                            .mx(px(2.0))
-                            .bg(palette.card_border),
-                    )
-                    // Pin always on top
-                    .child(
-                        titlebar_button(
-                            "titlebar-pin-btn",
-                            SidebarIcon::Pin,
-                            always_on_top,
-                            false,
-                            palette,
-                        )
-                        .tooltip(move |_window, cx| {
-                            usage_tooltip(
-                                &tip_palette_pin,
-                                if always_on_top {
-                                    "Always on Top: Enabled"
-                                } else {
-                                    "Pin Dashboard Always on Top"
-                                },
-                                "Keep RustyShare floating above other application windows.",
-                                cx,
-                            )
-                        })
-                        .on_click(move |_, _, cx| {
-                            core_pin.update(cx, |core, cx| {
-                                core.settings.always_on_top = !core.settings.always_on_top;
-                                core.persist_settings();
-                                if let Some(hwnd) = core.dashboard_hwnd {
-                                    let _ = core.winop_tx.send(crate::app::WinOp::SetAlwaysOnTop {
-                                        hwnd,
-                                        on_top: core.settings.always_on_top,
-                                    });
-                                }
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    // Theme toggle
-                    .child(
-                        titlebar_button(
-                            "titlebar-theme-btn",
-                            if is_dark {
-                                SidebarIcon::ThemeSun
-                            } else {
-                                SidebarIcon::ThemeMoon
-                            },
-                            false,
-                            false,
-                            palette,
-                        )
-                        .tooltip(move |_window, cx| {
-                            usage_tooltip(
-                                &tip_palette_theme,
-                                if is_dark {
-                                    "Switch to Light Mode"
-                                } else {
-                                    "Switch to Dark Mode"
-                                },
-                                "Click to apply the light or dark theme. More color themes are available in Settings -> General.",
-                                cx,
-                            )
-                        })
-                        .on_click(move |_, _, cx| {
-                            core_theme.update(cx, |core, cx| {
-                                core.toggle_theme();
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    // About
+                    // About (leftmost control, matching the original right-to-left layout)
                     .child(
                         titlebar_button(
                             "titlebar-about-btn",
@@ -534,10 +406,159 @@ impl DashboardView {
                                 cx.notify();
                             });
                         }),
+                    )
+                    // Theme picker button showing the active theme's icon
+                    .child(
+                        titlebar_theme_button(
+                            palette,
+                            active_preset,
+                            theme_open,
+                            self.theme_btn_bounds.clone(),
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_theme,
+                                theme_summary.clone(),
+                                theme_usage,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.theme_menu_open = !this.theme_menu_open;
+                            cx.notify();
+                        })),
+                    )
+                    // Pin always on top
+                    .child(
+                        titlebar_button(
+                            "titlebar-pin-btn",
+                            SidebarIcon::Pin,
+                            always_on_top,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_pin,
+                                if always_on_top {
+                                    "Always on Top: Enabled"
+                                } else {
+                                    "Pin Dashboard Always on Top"
+                                },
+                                if always_on_top {
+                                    "Click to return the RustyShare window to normal stacking order."
+                                } else {
+                                    "Keep RustyShare floating above other application windows."
+                                },
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, _, cx| {
+                            core_pin.update(cx, |core, cx| {
+                                core.settings.always_on_top = !core.settings.always_on_top;
+                                core.persist_settings();
+                                if let Some(hwnd) = core.dashboard_hwnd {
+                                    let _ = core.winop_tx.send(crate::app::WinOp::SetAlwaysOnTop {
+                                        hwnd,
+                                        on_top: core.settings.always_on_top,
+                                    });
+                                }
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(18.0))
+                            .mx(px(4.5))
+                            .bg(palette.card_border),
+                    )
+                    // Minimize to tray
+                    .child(
+                        titlebar_button(
+                            "titlebar-min-btn",
+                            SidebarIcon::WindowMinimize,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_min,
+                                "Minimize to System Tray",
+                                "Hides the dashboard to the Windows notification area tray icon.",
+                                cx,
+                            )
+                        })
+                        .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    // Maximize / restore
+                    .child(
+                        titlebar_button(
+                            "titlebar-max-btn",
+                            if is_maximized {
+                                SidebarIcon::WindowRestore
+                            } else {
+                                SidebarIcon::WindowMaximize
+                            },
+                            false,
+                            false,
+                            palette,
+                        )
+                        .tooltip(move |_window, cx| {
+                            usage_tooltip(
+                                &tip_palette_max,
+                                if is_maximized {
+                                    "Restore Dashboard Size"
+                                } else {
+                                    "Maximize Dashboard Window"
+                                },
+                                if is_maximized {
+                                    "Return to the previous dashboard size and position."
+                                } else {
+                                    "Fills the monitor work area cleanly without covering the taskbar."
+                                },
+                                cx,
+                            )
+                        })
+                        .on_click(move |_, _, cx| {
+                            core_max.update(cx, |core, cx| {
+                                let next = !core.is_dashboard_maximized;
+                                core.set_dashboard_maximized(next);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    // Close
+                    .child(
+                        titlebar_button("titlebar-close-btn", SidebarIcon::WindowClose, false, true, palette)
+                            .tooltip(move |_window, cx| {
+                                usage_tooltip(
+                                    &tip_palette_close,
+                                    "Close Window (Hide to System Tray)",
+                                    "Minimizes to tray and keeps global hotkeys active. Use tray -> Exit to quit.",
+                                    cx,
+                                )
+                            })
+                            .on_click(move |_, window, cx| {
+                                let close_to_tray = core_close.update(cx, |core, cx| {
+                                    core.save_dashboard_placement();
+                                    cx.notify();
+                                    core.settings.close_to_tray
+                                });
+                                if close_to_tray {
+                                    window.remove_window();
+                                } else {
+                                    core_close.update(cx, |core, _| core.shutdown());
+                                    cx.quit();
+                                }
+                            }),
                     ),
             )
             .into_any_element()
     }
+
 }
 
 impl Focusable for DashboardView {
@@ -549,13 +570,12 @@ impl Focusable for DashboardView {
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inputs(cx);
-        let (palette, page, is_maximized, preset_label, status_msg) = {
+        let (palette, page, is_maximized, status_msg) = {
             let c = self.core.read(cx);
             (
                 c.palette.clone(),
                 c.dashboard_page.clone(),
                 c.is_dashboard_maximized,
-                c.settings.effective_preset().label(),
                 c.status_message.as_ref().map(|(m, _)| m.clone()),
             )
         };
@@ -571,18 +591,37 @@ impl Render for DashboardView {
         };
 
         let modals = self.render_modals(&palette, window, cx);
+        self.theme_menu_anchor = self.theme_btn_bounds.get();
+        let active_preset = self.core.read(cx).settings.active_theme_preset();
+        let theme_popup = if self.theme_menu_open {
+            self.theme_menu_anchor.map(|anchor| {
+                let viewport = window.viewport_size();
+                render_theme_dropdown(
+                    &palette,
+                    anchor,
+                    active_preset,
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                    self.core.clone(),
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
 
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
+            .font_family("Inter")
             .bg(palette.window_bg)
             .text_color(palette.text_primary)
             .track_focus(&self.root_focus)
             .key_context("Dashboard")
             .on_key_down(cx.listener(Self::on_root_key_down))
-            .child(self.render_titlebar(&palette, preset_label, is_maximized, window, cx))
+            .child(self.render_titlebar(&palette, is_maximized, cx))
             .child(
                 div()
                     .flex()
@@ -626,6 +665,7 @@ impl Render for DashboardView {
                 )
             })
             .when_some(modals, |d, m| d.child(m))
+            .when_some(theme_popup, |d, p| d.child(p))
     }
 }
 
@@ -738,7 +778,7 @@ fn titlebar_button(
         .justify_center()
         .w(px(30.0))
         .h(px(26.0))
-        .rounded_sm()
+        .rounded(px(4.0))
         .bg(if active { accent } else { rgba_u8(0, 0, 0, 0) })
         .border_1()
         .border_color(if active { accent } else { rgba_u8(0, 0, 0, 0) })
@@ -752,7 +792,156 @@ fn titlebar_button(
                 s.bg(hover_bg).border_color(border)
             }
         })
-        .child(sidebar_icon(icon, 16.0, fg))
+        .child(sidebar_icon(icon, titlebar_icon_size(icon), fg))
+}
+
+/// Matches the original titlebar glyph scale: About and Pin render at 20px, window controls at 16px.
+fn titlebar_icon_size(icon: SidebarIcon) -> f32 {
+    match icon {
+        SidebarIcon::About | SidebarIcon::Pin => 20.0,
+        _ => 16.0,
+    }
+}
+
+/// Titlebar button showing the active theme's dedicated glyph tinted with the accent color.
+fn titlebar_theme_button(
+    palette: &AppPalette,
+    preset: crate::config::ThemePreset,
+    open: bool,
+    bounds_sink: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+) -> Stateful<Div> {
+    let hover_bg = palette.hover_bg;
+    let border = palette.card_border;
+    let accent = palette.accent;
+    let icon = theme_icon(
+        ThemeIcon::for_preset(preset),
+        20.0,
+        accent,
+        accent,
+    );
+    let badge_bg = if open { hover_bg } else { palette.header_bg };
+    let badge = theme_mode_badge(4.2, preset.is_dark(), accent, badge_bg);
+    div()
+        .id("titlebar-theme-btn")
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.0))
+        .h(px(26.0))
+        .rounded(px(4.0))
+        .bg(if open { hover_bg } else { rgba_u8(0, 0, 0, 0) })
+        .border_1()
+        .border_color(if open { accent } else { rgba_u8(0, 0, 0, 0) })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(border))
+        .child(
+            gpui::canvas(
+                move |_, _, _| {},
+                move |bounds, _, _, _| {
+                    bounds_sink.set(Some(bounds));
+                },
+            )
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w(px(30.0))
+            .h(px(26.0)),
+        )
+        .child(
+            div()
+                .relative()
+                .w(px(20.0))
+                .h(px(20.0))
+                .mb(px(1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(14.8))
+                        .top(px(16.3))
+                        .child(badge),
+                ),
+        )
+}
+
+/// Titlebar theme dropdown anchored below and right-aligned to the theme button.
+fn render_theme_dropdown(
+    palette: &AppPalette,
+    anchor: gpui::Bounds<gpui::Pixels>,
+    current: crate::config::ThemePreset,
+    window_width: f32,
+    window_height: f32,
+    core: Entity<RustyShareCore>,
+    cx: &mut Context<DashboardView>,
+) -> AnyElement {
+    let popup_w = CARD_WIDTH * 2.0 + CARD_GAP + 22.0;
+    let popup_h = CARD_HEIGHT * 4.0 + CARD_GAP * 3.0 + 22.0;
+    let anchor_right = f32::from(anchor.origin.x) + f32::from(anchor.size.width);
+    let anchor_bottom = f32::from(anchor.origin.y) + f32::from(anchor.size.height);
+    let mut left = anchor_right - popup_w;
+    if left + popup_w > window_width - 4.0 {
+        left = window_width - 4.0 - popup_w;
+    }
+    if left < 4.0 {
+        left = 4.0;
+    }
+    let mut top = anchor_bottom + 6.0;
+    if top + popup_h > window_height - 4.0 {
+        top = (window_height - 4.0 - popup_h).max(4.0);
+    }
+
+    let core_pick = core.clone();
+    let grid = theme_grid(palette, current, 2, move |p| {
+        let c = core_pick.clone();
+        Box::new(move |_, cx| {
+            c.update(cx, |core, cx| {
+                core.set_theme_preset(p);
+                cx.notify();
+            });
+        })
+    });
+
+    let popup = div()
+        .id("theme-picker-popup")
+        .occlude()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(popup_w))
+        .p(px(10.0))
+        .rounded(px(10.0))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+        .child(grid);
+
+    let backdrop = div()
+        .id("theme-picker-backdrop")
+        .occlude()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.theme_menu_open = false;
+                cx.notify();
+            }),
+        );
+
+    div()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .child(backdrop)
+        .child(popup)
+        .into_any_element()
 }
 
 pub(crate) fn modal_shell(
