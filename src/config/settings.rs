@@ -34,6 +34,102 @@ impl Default for ThemeMode {
     }
 }
 
+/// Named visual theme presets selectable from the titlebar picker and Settings -> General.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Current dark baseline.
+    #[default]
+    Graphite,
+    /// Deep navy with periwinkle accent.
+    Abyss,
+    /// Warm charcoal with orange accent.
+    Ember,
+    /// True black for OLED with teal glow.
+    Void,
+    /// Arctic blue-grey with frost accent.
+    Fjord,
+    /// Forest dark, low eye strain.
+    Moss,
+    /// Warm light with sepia ink.
+    Paper,
+    /// Cool light with crisp blue.
+    Snow,
+}
+
+impl ThemePreset {
+    /// All presets in picker order.
+    pub const ALL: [ThemePreset; 8] = [
+        ThemePreset::Graphite,
+        ThemePreset::Abyss,
+        ThemePreset::Ember,
+        ThemePreset::Void,
+        ThemePreset::Fjord,
+        ThemePreset::Moss,
+        ThemePreset::Paper,
+        ThemePreset::Snow,
+    ];
+
+    /// Returns every preset in picker order.
+    pub fn all() -> &'static [ThemePreset] {
+        &Self::ALL
+    }
+
+    /// Human-readable preset name shown on picker cards.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::Graphite => "Graphite",
+            ThemePreset::Abyss => "Abyss",
+            ThemePreset::Ember => "Ember",
+            ThemePreset::Void => "Void",
+            ThemePreset::Fjord => "Fjord",
+            ThemePreset::Moss => "Moss",
+            ThemePreset::Paper => "Paper",
+            ThemePreset::Snow => "Snow",
+        }
+    }
+
+    /// Short description shown beneath the preset name.
+    pub fn tagline(self) -> &'static str {
+        match self {
+            ThemePreset::Graphite => "Current dark, baseline",
+            ThemePreset::Abyss => "Deep navy, periwinkle accent",
+            ThemePreset::Ember => "Warm charcoal, orange accent",
+            ThemePreset::Void => "True black for OLED, teal glow",
+            ThemePreset::Fjord => "Arctic blue-grey, frost accent",
+            ThemePreset::Moss => "Forest dark, low eye strain",
+            ThemePreset::Paper => "Warm light, sepia ink",
+            ThemePreset::Snow => "Cool light, crisp blue",
+        }
+    }
+
+    /// Dark/light mode used by legacy theme checks and custom color overrides.
+    pub fn mode(self) -> ThemeMode {
+        match self {
+            ThemePreset::Graphite
+            | ThemePreset::Abyss
+            | ThemePreset::Ember
+            | ThemePreset::Void
+            | ThemePreset::Fjord
+            | ThemePreset::Moss => ThemeMode::Dark,
+            ThemePreset::Paper | ThemePreset::Snow => ThemeMode::Light,
+        }
+    }
+
+    /// Whether the preset is a dark theme.
+    pub fn is_dark(self) -> bool {
+        self.mode() == ThemeMode::Dark
+    }
+
+    /// Derives the preset for legacy settings that only stored a `ThemeMode`.
+    pub fn from_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => ThemePreset::Graphite,
+            ThemeMode::Light => ThemePreset::Snow,
+        }
+    }
+}
+
 /// Output image file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
@@ -656,6 +752,9 @@ pub struct DialogPlacement {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    /// Selected named theme preset. `None` derives Graphite (dark) or Snow (light) from `theme`.
+    #[serde(default)]
+    pub theme_preset: Option<ThemePreset>,
     pub window_layout: WindowLayout,
     #[serde(default)]
     pub custom_theme: CustomThemeColors,
@@ -776,6 +875,7 @@ impl Default for AppSettings {
         Self {
             window_layout: WindowLayout::default(),
             theme: ThemeMode::Dark,
+            theme_preset: None,
             custom_theme: CustomThemeColors::default(),
             ui_language: UiLanguage::English,
             always_on_top: false,
@@ -844,6 +944,25 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Returns the active theme preset, deriving Graphite/Snow from `theme` when none was saved.
+    pub fn active_theme_preset(&self) -> ThemePreset {
+        self.theme_preset
+            .unwrap_or_else(|| ThemePreset::from_mode(self.theme))
+    }
+
+    /// Selects a theme preset and keeps the legacy `theme` mode in sync with it.
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme_preset = Some(preset);
+        self.theme = preset.mode();
+    }
+
+    /// Keeps `theme` consistent with an explicitly saved preset after loading.
+    pub fn normalize_theme_preset(&mut self) {
+        if let Some(preset) = self.theme_preset {
+            self.theme = preset.mode();
+        }
+    }
+
     /// Returns `true` when portable mode marker (`portable.txt` or `RustyShare_Data`) sits beside the exe.
     pub fn is_portable_mode() -> bool {
         if let Ok(exe) = std::env::current_exe() {
@@ -938,6 +1057,10 @@ impl AppSettings {
         let content = fs::read_to_string(path)
             .map_err(|err| format!("Failed to read settings from {}: {err}", path.display()))?;
         serde_json::from_str::<Self>(&content)
+            .map(|mut settings| {
+                settings.normalize_theme_preset();
+                settings
+            })
             .map_err(|err| format!("Failed to parse settings JSON {}: {err}", path.display()))
     }
 

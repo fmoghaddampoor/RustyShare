@@ -691,10 +691,19 @@ impl McpServerContext {
 
     fn tool_update_settings(&mut self, args: Value) -> Value {
         if let Some(theme) = args.get("theme").and_then(|v| v.as_str()) {
-            self.settings.theme = match theme {
+            let mode = match theme {
                 "light" => ThemeMode::Light,
                 _ => ThemeMode::Dark,
             };
+            self.settings.theme = mode;
+            self.settings.theme_preset = Some(crate::config::ThemePreset::from_mode(mode));
+        }
+        if let Some(preset) = args.get("theme_preset").and_then(|v| v.as_str()) {
+            if let Ok(preset) = serde_json::from_value::<crate::config::ThemePreset>(
+                serde_json::Value::String(preset.to_owned()),
+            ) {
+                self.settings.set_theme_preset(preset);
+            }
         }
         if let Some(v) = args.get("always_on_top").and_then(|v| v.as_bool()) {
             self.settings.always_on_top = v;

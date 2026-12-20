@@ -1,4 +1,4 @@
-use crate::config::{CustomThemeColors, ThemeMode};
+use crate::config::{CustomThemeColors, ThemeMode, ThemePreset};
 use crate::editor::fonts::{INTER, ROBOTO_MONO};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Response,
@@ -6,10 +6,11 @@ use egui::{
 };
 use std::sync::Arc;
 
-/// Semantic color palette supporting both RustyShare Dark Mode and Light Mode.
+/// Semantic color palette for one of the eight named RustyShare theme presets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPalette {
     pub mode: ThemeMode,
+    pub preset: ThemePreset,
     pub window_bg: Color32,
     pub header_bg: Color32,
     pub sidebar_bg: Color32,
@@ -27,58 +28,137 @@ pub struct AppPalette {
     pub toolbar_bg: Color32,
     pub toolbar_border: Color32,
     pub input_bg: Color32,
+    /// Five syntax/mock-preview colors: keyword, comment, string, error, number.
+    pub syntax: [Color32; 5],
+}
+
+/// Builds a color from a `0xRRGGBB` literal.
+pub(crate) fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+/// Linearly blends two colors (`t = 0` returns `a`, `t = 1` returns `b`).
+pub(crate) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let lerp = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
 impl AppPalette {
-    /// Returns the full color palette for `ThemeMode::Dark` or `ThemeMode::Light`.
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
-                mode,
-                window_bg: Color32::from_rgb(24, 25, 29),
-                header_bg: Color32::from_rgb(28, 30, 36),
-                sidebar_bg: Color32::from_rgb(30, 31, 36),
-                card_bg: Color32::from_rgb(37, 38, 44),
-                card_header_bg: Color32::from_rgb(43, 45, 53),
-                card_border: Color32::from_rgb(64, 69, 82),
-                hover_bg: Color32::from_rgb(48, 51, 61),
-                selected_bg: Color32::from_rgb(47, 124, 246),
-                text_primary: Color32::from_rgb(235, 237, 243),
-                text_secondary: Color32::from_rgb(160, 166, 180),
-                accent: Color32::from_rgb(47, 124, 246),
-                danger: Color32::from_rgb(229, 72, 77),
-                success: Color32::from_rgb(48, 164, 108),
-                warning: Color32::from_rgb(245, 166, 35),
-                toolbar_bg: Color32::from_rgba_unmultiplied(28, 30, 36, 245),
-                toolbar_border: Color32::from_rgb(66, 70, 84),
-                input_bg: Color32::from_rgb(22, 23, 28),
-            },
-            ThemeMode::Light => Self {
-                mode,
-                window_bg: Color32::from_rgb(243, 244, 246),
-                header_bg: Color32::from_rgb(255, 255, 255),
-                sidebar_bg: Color32::from_rgb(233, 236, 241),
-                card_bg: Color32::from_rgb(255, 255, 255),
-                card_header_bg: Color32::from_rgb(240, 242, 246),
-                card_border: Color32::from_rgb(186, 193, 204),
-                hover_bg: Color32::from_rgb(224, 230, 240),
-                selected_bg: Color32::from_rgb(37, 99, 235),
-                text_primary: Color32::from_rgb(17, 24, 39),
-                text_secondary: Color32::from_rgb(75, 85, 99),
-                accent: Color32::from_rgb(37, 99, 235),
-                danger: Color32::from_rgb(220, 38, 38),
-                success: Color32::from_rgb(22, 163, 74),
-                warning: Color32::from_rgb(217, 119, 6),
-                toolbar_bg: Color32::from_rgba_unmultiplied(250, 251, 253, 248),
-                toolbar_border: Color32::from_rgb(185, 192, 204),
-                input_bg: Color32::from_rgb(255, 255, 255),
-            },
+    /// Returns the full color palette for a named `ThemePreset`.
+    pub fn for_preset(preset: ThemePreset) -> Self {
+        type Spec = (
+            ThemeMode,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            [u32; 5],
+        );
+        let (mode, window, header, sidebar, card, card_header, border, hover, accent, text, secondary, syntax): Spec = match preset {
+            ThemePreset::Graphite => (
+                ThemeMode::Dark,
+                0x18191d, 0x1c1e24, 0x1e1f24, 0x25262c, 0x2b2d35, 0x404552, 0x30333d, 0x2f7cf6,
+                0xebedf3, 0xa0a6b4, [0x5b9bff, 0x6b7280, 0x3fb27f, 0xe5484d, 0xf5a623],
+            ),
+            ThemePreset::Abyss => (
+                ThemeMode::Dark,
+                0x0a1120, 0x0d1628, 0x0e1930, 0x13213c, 0x182948, 0x253a63, 0x1b2c4d, 0x8b9cff,
+                0xe2e8fa, 0x93a1c4, [0x8b9cff, 0x4e5f85, 0x4ec9b0, 0xf07178, 0xffb454],
+            ),
+            ThemePreset::Ember => (
+                ThemeMode::Dark,
+                0x191411, 0x1f1814, 0x231b16, 0x2a201a, 0x33271f, 0x4a382c, 0x3a2b21, 0xf97316,
+                0xf4ebe2, 0xb8a493, [0x6fa8dc, 0x7a6a5c, 0x9ece6a, 0xf7768e, 0xff9e64],
+            ),
+            ThemePreset::Void => (
+                ThemeMode::Dark,
+                0x000000, 0x050607, 0x07090b, 0x0c1013, 0x111619, 0x1e272c, 0x151c20, 0x2dd4bf,
+                0xe6f1f1, 0x8fa3a6, [0x5eead4, 0x3f4b4f, 0x34d399, 0xfb7185, 0xfbbf24],
+            ),
+            ThemePreset::Fjord => (
+                ThemeMode::Dark,
+                0x1a2330, 0x1e2938, 0x212d3e, 0x273549, 0x2e3e55, 0x405472, 0x32445c, 0x7dd3fc,
+                0xe8f1fa, 0xa3b5cc, [0x7dd3fc, 0x5a6e88, 0x6ee7b7, 0xfda4af, 0xfcd34d],
+            ),
+            ThemePreset::Moss => (
+                ThemeMode::Dark,
+                0x101812, 0x131d16, 0x16211a, 0x1b2a20, 0x213327, 0x31493a, 0x263a2d, 0x8fbf6f,
+                0xe6f0e4, 0x9fb5a2, [0x7fb4c9, 0x5c7362, 0x98c379, 0xe06c75, 0xd19a66],
+            ),
+            ThemePreset::Paper => (
+                ThemeMode::Light,
+                0xf3ede0, 0xf8f3e8, 0xece3d2, 0xfbf8f0, 0xf2eadb, 0xd8c9b0, 0xe9dfcc, 0xb45309,
+                0x3a2e37, 0x7a6a58, [0x4a6fa5, 0xa89880, 0x5c8a4a, 0xc0504d, 0xc2703d],
+            ),
+            ThemePreset::Snow => (
+                ThemeMode::Light,
+                0xeef2f8, 0xf7f9fc, 0xe6ecf5, 0xffffff, 0xf1f5fb, 0xc9d5e6, 0xdfe7f3, 0x2563eb,
+                0x0f172a, 0x5a6b85, [0x3b82f6, 0x9aa9bf, 0x22a06b, 0xe5484d, 0xf59e0b],
+            ),
+        };
+        let is_dark = mode == ThemeMode::Dark;
+        let window_bg = rgb(window);
+        let header_bg = rgb(header);
+        let card_bg = rgb(card);
+        let card_border = rgb(border);
+        let accent = rgb(accent);
+        let syntax = syntax.map(rgb);
+        let input_bg = if is_dark {
+            mix(card_bg, Color32::BLACK, 0.35)
+        } else {
+            card_bg
+        };
+        Self {
+            mode,
+            preset,
+            window_bg,
+            header_bg,
+            sidebar_bg: rgb(sidebar),
+            card_bg,
+            card_header_bg: rgb(card_header),
+            card_border,
+            hover_bg: rgb(hover),
+            selected_bg: accent,
+            text_primary: rgb(text),
+            text_secondary: rgb(secondary),
+            accent,
+            danger: syntax[3],
+            success: syntax[2],
+            warning: syntax[4],
+            toolbar_bg: Color32::from_rgba_unmultiplied(
+                header_bg.r(),
+                header_bg.g(),
+                header_bg.b(),
+                if is_dark { 245 } else { 248 },
+            ),
+            toolbar_border: card_border,
+            input_bg,
+            syntax,
         }
     }
 
-    /// Builds a palette from `mode` with optional user-customized RGB theme colors applied.
-    pub fn for_mode_with_custom(mode: ThemeMode, custom: Option<&CustomThemeColors>) -> Self {
-        let mut p = Self::for_mode(mode);
+    /// Returns the palette for `ThemeMode::Dark` (Graphite) or `ThemeMode::Light` (Snow).
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        Self::for_preset(ThemePreset::from_mode(mode))
+    }
+
+    /// Builds a palette from `preset` with optional user-customized RGB theme colors applied.
+    pub fn for_preset_with_custom(preset: ThemePreset, custom: Option<&CustomThemeColors>) -> Self {
+        let mut p = Self::for_preset(preset);
         if let Some(c) = custom.filter(|c| c.enabled) {
             p.window_bg = Color32::from_rgb(c.window_bg[0], c.window_bg[1], c.window_bg[2]);
             p.header_bg = Color32::from_rgb(c.header_bg[0], c.header_bg[1], c.header_bg[2]);
@@ -94,6 +174,11 @@ impl AppPalette {
             );
         }
         p
+    }
+
+    /// Builds a palette from `mode` with optional user-customized RGB theme colors applied.
+    pub fn for_mode_with_custom(mode: ThemeMode, custom: Option<&CustomThemeColors>) -> Self {
+        Self::for_preset_with_custom(ThemePreset::from_mode(mode), custom)
     }
 }
 
@@ -113,47 +198,32 @@ pub fn configure_fonts(ctx: &egui::Context) {
 
 /// Applies the selected `ThemeMode` visuals & crisp typography scale and returns `AppPalette`.
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> AppPalette {
-    apply_theme_with_custom(ctx, mode, None)
+    apply_theme_with_custom(ctx, ThemePreset::from_mode(mode), None)
 }
 
-/// Applies `ThemeMode` visuals with optional custom ShareX theme overrides and returns `AppPalette`.
+/// Applies `ThemePreset` visuals with optional custom ShareX theme overrides and returns `AppPalette`.
 pub fn apply_theme_with_custom(
     ctx: &egui::Context,
-    mode: ThemeMode,
+    preset: ThemePreset,
     custom: Option<&CustomThemeColors>,
 ) -> AppPalette {
+    let mode = preset.mode();
     let preference = match mode {
         ThemeMode::Dark => ThemePreference::Dark,
         ThemeMode::Light => ThemePreference::Light,
     };
     ctx.set_theme(preference);
 
-    let palette = AppPalette::for_mode_with_custom(mode, custom);
+    let palette = AppPalette::for_preset_with_custom(preset, custom);
     let mut visuals = match mode {
         ThemeMode::Dark => Visuals::dark(),
         ThemeMode::Light => Visuals::light(),
     };
     let is_dark = mode == ThemeMode::Dark;
-    let button_border = if is_dark {
-        Color32::from_rgb(86, 94, 112)
-    } else {
-        Color32::from_rgb(156, 166, 182)
-    };
-    let control_bg = if is_dark {
-        Color32::from_rgb(46, 49, 59)
-    } else {
-        Color32::from_rgb(236, 239, 245)
-    };
-    let disabled_bg = if is_dark {
-        Color32::from_rgb(33, 35, 42)
-    } else {
-        Color32::from_rgb(245, 246, 249)
-    };
-    let stripe_bg = if is_dark {
-        Color32::from_rgb(32, 34, 40)
-    } else {
-        Color32::from_rgb(246, 248, 251)
-    };
+    let button_border = mix(palette.card_border, palette.text_secondary, 0.28);
+    let control_bg = palette.hover_bg;
+    let disabled_bg = mix(palette.window_bg, palette.card_bg, 0.55);
+    let stripe_bg = mix(palette.window_bg, palette.card_bg, 0.35);
     let popup_shadow_alpha = if is_dark { 130 } else { 38 };
 
     visuals.dark_mode = is_dark;
@@ -382,7 +452,7 @@ mod tests {
         );
         assert_eq!(
             dark_style.visuals.widgets.noninteractive.weak_bg_fill,
-            Color32::from_rgb(33, 35, 42)
+            mix(dark_palette.window_bg, dark_palette.card_bg, 0.55)
         );
         assert_eq!(dark_style.visuals.widgets.open.bg_fill, dark_palette.hover_bg);
         assert!(ctx.style_of(Theme::Dark).visuals.dark_mode);
@@ -398,10 +468,71 @@ mod tests {
         );
         assert_eq!(
             light_style.visuals.widgets.noninteractive.weak_bg_fill,
-            Color32::from_rgb(245, 246, 249)
+            mix(light_palette.window_bg, light_palette.card_bg, 0.55)
         );
         assert_eq!(light_style.visuals.widgets.open.bg_fill, light_palette.hover_bg);
         assert!(!ctx.style_of(Theme::Dark).visuals.dark_mode);
         assert!(!ctx.style_of(Theme::Light).visuals.dark_mode);
+    }
+
+    #[test]
+    fn every_preset_uses_its_documented_palette() {
+        use ThemePreset::*;
+        let expected = [
+            (Graphite, 0x18191d, 0x1c1e24, 0x1e1f24, 0x25262c, 0x2b2d35, 0x404552, 0x30333d, 0x2f7cf6, 0xebedf3, 0xa0a6b4, [0x5b9bff, 0x6b7280, 0x3fb27f, 0xe5484d, 0xf5a623]),
+            (Abyss, 0x0a1120, 0x0d1628, 0x0e1930, 0x13213c, 0x182948, 0x253a63, 0x1b2c4d, 0x8b9cff, 0xe2e8fa, 0x93a1c4, [0x8b9cff, 0x4e5f85, 0x4ec9b0, 0xf07178, 0xffb454]),
+            (Ember, 0x191411, 0x1f1814, 0x231b16, 0x2a201a, 0x33271f, 0x4a382c, 0x3a2b21, 0xf97316, 0xf4ebe2, 0xb8a493, [0x6fa8dc, 0x7a6a5c, 0x9ece6a, 0xf7768e, 0xff9e64]),
+            (Void, 0x000000, 0x050607, 0x07090b, 0x0c1013, 0x111619, 0x1e272c, 0x151c20, 0x2dd4bf, 0xe6f1f1, 0x8fa3a6, [0x5eead4, 0x3f4b4f, 0x34d399, 0xfb7185, 0xfbbf24]),
+            (Fjord, 0x1a2330, 0x1e2938, 0x212d3e, 0x273549, 0x2e3e55, 0x405472, 0x32445c, 0x7dd3fc, 0xe8f1fa, 0xa3b5cc, [0x7dd3fc, 0x5a6e88, 0x6ee7b7, 0xfda4af, 0xfcd34d]),
+            (Moss, 0x101812, 0x131d16, 0x16211a, 0x1b2a20, 0x213327, 0x31493a, 0x263a2d, 0x8fbf6f, 0xe6f0e4, 0x9fb5a2, [0x7fb4c9, 0x5c7362, 0x98c379, 0xe06c75, 0xd19a66]),
+            (Paper, 0xf3ede0, 0xf8f3e8, 0xece3d2, 0xfbf8f0, 0xf2eadb, 0xd8c9b0, 0xe9dfcc, 0xb45309, 0x3a2e37, 0x7a6a58, [0x4a6fa5, 0xa89880, 0x5c8a4a, 0xc0504d, 0xc2703d]),
+            (Snow, 0xeef2f8, 0xf7f9fc, 0xe6ecf5, 0xffffff, 0xf1f5fb, 0xc9d5e6, 0xdfe7f3, 0x2563eb, 0x0f172a, 0x5a6b85, [0x3b82f6, 0x9aa9bf, 0x22a06b, 0xe5484d, 0xf59e0b]),
+        ];
+        assert_eq!(ThemePreset::ALL.len(), expected.len());
+        for (preset, window, header, sidebar, card, card_header, border, hover, accent, text, secondary, syntax) in expected {
+            let p = AppPalette::for_preset(preset);
+            assert_eq!(p.preset, preset, "{preset:?}");
+            assert_eq!(p.window_bg, rgb(window), "{preset:?} window");
+            assert_eq!(p.header_bg, rgb(header), "{preset:?} header");
+            assert_eq!(p.sidebar_bg, rgb(sidebar), "{preset:?} sidebar");
+            assert_eq!(p.card_bg, rgb(card), "{preset:?} card");
+            assert_eq!(p.card_header_bg, rgb(card_header), "{preset:?} card header");
+            assert_eq!(p.card_border, rgb(border), "{preset:?} border");
+            assert_eq!(p.hover_bg, rgb(hover), "{preset:?} hover");
+            assert_eq!(p.accent, rgb(accent), "{preset:?} accent");
+            assert_eq!(p.text_primary, rgb(text), "{preset:?} text");
+            assert_eq!(p.text_secondary, rgb(secondary), "{preset:?} secondary");
+            assert_eq!(p.syntax, syntax.map(rgb), "{preset:?} syntax");
+            assert_eq!(p.mode, preset.mode(), "{preset:?} mode");
+            assert_eq!(preset.label().is_empty(), false);
+            assert_eq!(preset.tagline().is_empty(), false);
+        }
+        assert_eq!(ThemePreset::from_mode(ThemeMode::Dark), ThemePreset::Graphite);
+        assert_eq!(ThemePreset::from_mode(ThemeMode::Light), ThemePreset::Snow);
+        assert!(ThemePreset::Paper.mode() == ThemeMode::Light && ThemePreset::Snow.mode() == ThemeMode::Light);
+        assert!(ThemePreset::Void.mode() == ThemeMode::Dark);
+    }
+
+    #[test]
+    fn custom_colors_override_the_selected_preset() {
+        let custom = CustomThemeColors {
+            enabled: true,
+            accent: [255, 0, 128],
+            ..CustomThemeColors::default()
+        };
+        let p = AppPalette::for_preset_with_custom(ThemePreset::Paper, Some(&custom));
+        assert_eq!(p.accent, Color32::from_rgb(255, 0, 128));
+        assert_eq!(p.selected_bg, p.accent);
+        assert_eq!(p.preset, ThemePreset::Paper);
+        // Default custom colors override the preset's card color while custom mode is enabled.
+        assert_eq!(p.card_bg, Color32::from_rgb(37, 38, 44));
+        let disabled = CustomThemeColors {
+            enabled: false,
+            ..custom
+        };
+        assert_eq!(
+            AppPalette::for_preset_with_custom(ThemePreset::Paper, Some(&disabled)).card_bg,
+            rgb(0xfbf8f0)
+        );
     }
 }

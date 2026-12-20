@@ -9,7 +9,7 @@ use crate::capture::{
 };
 use crate::config::settings::{DashboardPlacement, WindowLayout};
 use crate::config::{
-    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting, ThemeMode,
+    AppSettings, FilenameContext, HotkeyAction, HotkeyTaskOverride, ImageFormatSetting, ThemePreset,
     TrayClickAction, WorkflowActionKind,
 };
 use crate::editor::rasterize_annotations;
@@ -36,7 +36,11 @@ use crate::ui::editor_canvas::{AnnotationEditorState, EditorAction};
 use crate::ui::history_view::{HistoryGridEvent, HistoryGridState};
 use crate::ui::home_view::{render_home_shortcuts_card, HomeViewEvent};
 use crate::ui::hotkeys_view::HotkeysViewState;
-use crate::ui::icons::{paint_rustyshare_emblem, paint_sidebar_icon, SidebarIcon};
+use crate::ui::icons::{
+    paint_rustyshare_emblem, paint_sidebar_icon, paint_theme_icon, paint_theme_mode_badge,
+    SidebarIcon, ThemeIcon,
+};
+use crate::ui::theme_picker::{show_theme_popup, ThemePopupAction};
 use crate::ui::media_viewer::{MediaViewerEvent, MediaViewerState};
 use crate::ui::ocr_dialog::OcrDialogState;
 use crate::ui::pinned_window::{PinnedManagerEvent, PinnedSnipManager};
@@ -164,6 +168,10 @@ pub struct RustyShareApp {
     auto_capture_next_at: Option<Instant>,
     auto_capture_count: u32,
     show_about_dialog: bool,
+    /// Whether the titlebar theme-preset dropdown is open.
+    theme_menu_open: bool,
+    /// Screen rect of the titlebar theme button, used to anchor the dropdown.
+    theme_menu_anchor: Option<egui::Rect>,
     available_update: Option<UpdateCheckInfo>,
     update_downloading: bool,
     ffmpeg_installing: bool,
@@ -231,7 +239,7 @@ impl RustyShareApp {
             settings.start_minimized_to_tray = true;
         }
         configure_fonts(&cc.egui_ctx);
-        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.theme, Some(&settings.custom_theme));
+        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.active_theme_preset(), Some(&settings.custom_theme));
         let hwnd = win32_window::extract_hwnd(cc);
 
         let is_hidden_in_tray = Arc::new(AtomicBool::new(settings.start_minimized_to_tray));
@@ -354,6 +362,8 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            theme_menu_open: false,
+            theme_menu_anchor: None,
             pending_uploads: Default::default(),
             upload_results: Default::default(),
             available_update: None,
@@ -412,7 +422,7 @@ impl RustyShareApp {
 
         let settings = AppSettings::default();
         configure_fonts(&cc.egui_ctx);
-        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.theme, Some(&settings.custom_theme));
+        let palette = apply_theme_with_custom(&cc.egui_ctx, settings.active_theme_preset(), Some(&settings.custom_theme));
         let hwnd = win32_window::extract_hwnd(cc);
 
         let mut history = HistoryStore::load_from_path(out_dir.join("_dump_history.json"))
@@ -522,6 +532,8 @@ impl RustyShareApp {
             auto_capture_next_at: None,
             auto_capture_count: 0,
             show_about_dialog: false,
+            theme_menu_open: false,
+            theme_menu_anchor: None,
             pending_uploads: Default::default(),
             upload_results: Default::default(),
             available_update: None,
@@ -1345,12 +1357,19 @@ impl RustyShareApp {
                 }
             }
             IpcRequest::ReloadFromDisk => {
-                let reloaded = AppSettings::load();
-                let theme_changed = reloaded.theme != self.settings.theme;
+                let mut reloaded = AppSettings::load();
+                reloaded.normalize_theme_preset();
+                let theme_changed = reloaded.theme != self.settings.theme
+                    || reloaded.active_theme_preset() != self.settings.active_theme_preset()
+                    || reloaded.custom_theme != self.settings.custom_theme;
                 let hotkeys_changed = reloaded.hotkeys != self.settings.hotkeys;
                 self.settings = reloaded;
                 if theme_changed {
-                    self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
+                    self.palette = apply_theme_with_custom(
+                        ctx,
+                        self.settings.active_theme_preset(),
+                        Some(&self.settings.custom_theme),
+                    );
                 }
                 if hotkeys_changed {
                     if let Some(ref mut mgr) = self.hotkey_mgr {
@@ -2367,13 +2386,12 @@ impl RustyShareApp {
         self.show_dashboard(ctx, DashboardPage::Editor);
     }
 
-    fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.settings.theme = match self.settings.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
-        self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
+    fn apply_theme_preset(&mut self, ctx: &egui::Context, preset: ThemePreset) {
+        self.settings.set_theme_preset(preset);
+        self.palette = apply_theme_with_custom(ctx, preset, Some(&self.settings.custom_theme));
         let _ = self.settings.save();
+        self.set_status(format!("Theme: {}", preset.label()));
+        ctx.request_repaint();
     }
 
     fn exit_application(&mut self, ctx: &egui::Context) {
@@ -2427,9 +2445,10 @@ impl eframe::App for RustyShareApp {
             return;
         }
 
-        let expect_dark = self.settings.theme == ThemeMode::Dark;
-        if ctx.style().visuals.dark_mode != expect_dark {
-            self.palette = apply_theme_with_custom(ctx, self.settings.theme, Some(&self.settings.custom_theme));
+        let active_preset = self.settings.active_theme_preset();
+        let expect_dark = active_preset.is_dark();
+        if ctx.style().visuals.dark_mode != expect_dark || self.palette.preset != active_preset {
+            self.palette = apply_theme_with_custom(ctx, active_preset, Some(&self.settings.custom_theme));
         }
 
         if !self.initial_hide_applied && self.mode == WindowMode::HiddenInTray {
@@ -3099,28 +3118,23 @@ impl RustyShareApp {
                             ));
                         }
 
-                        let (theme_icon, theme_summary, theme_usage) = match self.settings.theme {
-                            ThemeMode::Dark => (
-                                SidebarIcon::ThemeSun,
-                                "Switch to Light Mode",
-                                "Click to apply the light theme to the dashboard, editor, and overlays.",
-                            ),
-                            ThemeMode::Light => (
-                                SidebarIcon::ThemeMoon,
-                                "Switch to Dark Mode",
-                                "Click to apply the dark theme to the dashboard, editor, and overlays.",
-                            ),
-                        };
-                        if titlebar_icon_button(
+                        let active_preset = self.settings.active_theme_preset();
+                        let theme_summary = format!(
+                            "Theme: {} — {}",
+                            active_preset.label(),
+                            active_preset.tagline()
+                        );
+                        let theme_btn = titlebar_theme_button(
                             ui,
                             &palette,
-                            theme_icon,
-                            false,
-                            false,
-                            theme_summary,
-                            theme_usage,
-                        ) {
-                            self.toggle_theme(ctx);
+                            active_preset,
+                            self.theme_menu_open,
+                            &theme_summary,
+                            "Click to open the theme picker and choose one of the eight RustyShare themes. Changes apply instantly and are saved.",
+                        );
+                        self.theme_menu_anchor = Some(theme_btn.rect);
+                        if theme_btn.clicked {
+                            self.theme_menu_open = !self.theme_menu_open;
                         }
 
                         if titlebar_icon_button(
@@ -3783,10 +3797,11 @@ impl RustyShareApp {
                                 ));
                                 self.set_status("Settings saved");
                             }
-                            SettingsEvent::ThemeChanged(mode) => {
+                            SettingsEvent::ThemeChanged(_mode) => {
+                                self.settings.normalize_theme_preset();
                                 self.palette = apply_theme_with_custom(
                                     ctx,
-                                    mode,
+                                    self.settings.active_theme_preset(),
                                     Some(&self.settings.custom_theme),
                                 );
                                 let _ = self.settings.save();
@@ -4289,6 +4304,19 @@ impl RustyShareApp {
         }
         if let Some(toast) = self.ocr_dialog.render(ctx, &palette, &mut self.settings) {
             self.set_status(toast);
+        }
+
+        if self.theme_menu_open {
+            if let Some(anchor) = self.theme_menu_anchor {
+                match show_theme_popup(ctx, &palette, anchor, self.settings.active_theme_preset()) {
+                    ThemePopupAction::Selected(preset) => {
+                        self.apply_theme_preset(ctx, preset);
+                        self.theme_menu_open = false;
+                    }
+                    ThemePopupAction::Dismissed => self.theme_menu_open = false,
+                    ThemePopupAction::None => {}
+                }
+            }
         }
 
         render_bottom_center_toast(ctx, &palette, &mut self.status_message);
@@ -5316,6 +5344,75 @@ fn render_bottom_center_toast(
                     });
                 });
         });
+}
+
+struct TitlebarThemeButton {
+    rect: egui::Rect,
+    clicked: bool,
+}
+
+fn titlebar_theme_button(
+    ui: &mut egui::Ui,
+    palette: &AppPalette,
+    preset: ThemePreset,
+    open: bool,
+    tip_summary: &str,
+    tip_usage: &str,
+) -> TitlebarThemeButton {
+    let (rect, raw_resp) =
+        ui.allocate_exact_size(egui::Vec2::new(30.0, 26.0), egui::Sense::click());
+    raw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip_summary));
+    let resp = with_usage_tip(raw_resp, tip_summary, tip_usage);
+    let hovered = resp.hovered();
+    let fill = if open || hovered {
+        palette.hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(4), fill);
+    if open || hovered {
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(
+                1.0_f32,
+                if open {
+                    palette.accent
+                } else {
+                    palette.card_border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        rect.center() - egui::Vec2::new(0.0, 1.0),
+        egui::Vec2::new(16.0, 16.0),
+    );
+    paint_theme_icon(
+        ui.painter(),
+        icon_rect,
+        ThemeIcon::for_preset(preset),
+        palette.accent,
+        palette.accent,
+    );
+    paint_theme_mode_badge(
+        ui.painter(),
+        egui::Pos2::new(icon_rect.right() - 1.0, icon_rect.bottom() + 0.5),
+        4.2_f32,
+        preset.is_dark(),
+        palette.accent,
+        if fill == Color32::TRANSPARENT {
+            palette.header_bg
+        } else {
+            fill
+        },
+    );
+    TitlebarThemeButton {
+        rect,
+        clicked: resp.clicked(),
+    }
 }
 
 fn titlebar_icon_button(

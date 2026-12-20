@@ -48,6 +48,44 @@ pub enum SidebarIcon {
     WindowClose,
 }
 
+/// Dedicated RustyShare-original glyph for each named theme preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeIcon {
+    /// Faceted graphite crystal / pencil-tip hexagon.
+    Graphite,
+    /// Concentric depth rings with ocean waves.
+    Abyss,
+    /// Flame.
+    Ember,
+    /// Eclipse / black-hole ring.
+    Void,
+    /// Mountain peaks above a water line.
+    Fjord,
+    /// Leaf.
+    Moss,
+    /// Sheet of paper with a folded corner.
+    Paper,
+    /// Snowflake.
+    Snow,
+}
+
+impl ThemeIcon {
+    /// Maps a persisted theme preset to its glyph.
+    pub fn for_preset(preset: crate::config::ThemePreset) -> Self {
+        use crate::config::ThemePreset;
+        match preset {
+            ThemePreset::Graphite => ThemeIcon::Graphite,
+            ThemePreset::Abyss => ThemeIcon::Abyss,
+            ThemePreset::Ember => ThemeIcon::Ember,
+            ThemePreset::Void => ThemeIcon::Void,
+            ThemePreset::Fjord => ThemeIcon::Fjord,
+            ThemePreset::Moss => ThemeIcon::Moss,
+            ThemePreset::Paper => ThemeIcon::Paper,
+            ThemePreset::Snow => ThemeIcon::Snow,
+        }
+    }
+}
+
 /// Paints RustyShare's original forged-rust Hex-Shutter emblem (distinct from ShareX's swirl).
 pub fn paint_rustyshare_emblem(painter: &Painter, center: Pos2, radius: f32) {
     let rust_orange = Color32::from_rgb(242, 100, 25);
@@ -554,6 +592,244 @@ pub fn paint_sidebar_icon(painter: &Painter, rect: Rect, icon: SidebarIcon, colo
                 ],
                 stroke,
             ));
+        }
+    }
+}
+
+/// Paints the dedicated 16x16 vector glyph for a named theme preset.
+///
+/// `color` is the theme's primary text tint and `accent` its accent tint, so each glyph
+/// reads correctly on both dark and light theme cards.
+pub fn paint_theme_icon(
+    painter: &Painter,
+    rect: Rect,
+    icon: ThemeIcon,
+    color: Color32,
+    accent: Color32,
+) {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.42;
+    let stroke = Stroke::new(1.4_f32, color);
+    let accent_stroke = Stroke::new(1.4_f32, accent);
+
+    match icon {
+        ThemeIcon::Graphite => {
+            // Faceted graphite crystal / pencil-tip hexagon with inner facets.
+            let mut hex = Vec::with_capacity(6);
+            for i in 0..6 {
+                let a = (i as f32) * (TAU / 6.0) - FRAC_PI_2;
+                hex.push(Pos2::new(c.x + r * 0.92 * a.cos(), c.y + r * 0.92 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(hex.clone(), stroke));
+            for i in [1usize, 3, 5] {
+                painter.line_segment([c, hex[i]], Stroke::new(1.0_f32, color));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![c, hex[0], hex[1]],
+                accent,
+                Stroke::NONE,
+            ));
+            painter.circle_filled(c, 1.3_f32, accent);
+        }
+        ThemeIcon::Abyss => {
+            // Concentric depth rings descending into ocean waves.
+            for (i, frac) in [0.92_f32, 0.62, 0.32].iter().enumerate() {
+                let radius = r * frac;
+                let mut pts = Vec::with_capacity(25);
+                for s in 0..=24 {
+                    let a = PI + (s as f32 / 24.0) * PI;
+                    pts.push(Pos2::new(c.x + radius * a.cos(), c.y + r * 0.12 + radius * a.sin()));
+                }
+                let s = if i == 0 { stroke } else { accent_stroke };
+                painter.add(egui::Shape::line(pts, s));
+            }
+            let mut wave = Vec::with_capacity(13);
+            for s in 0..=12 {
+                let t = s as f32 / 12.0;
+                let x = c.x - r * 0.95 + t * r * 1.9;
+                let y = c.y + r * 0.68 + (t * TAU * 1.5).sin() * r * 0.12;
+                wave.push(Pos2::new(x, y));
+            }
+            painter.add(egui::Shape::line(wave, accent_stroke));
+        }
+        ThemeIcon::Ember => {
+            // Flame silhouette with a bright inner tongue.
+            let tip = Pos2::new(c.x + r * 0.08, c.y - r * 0.95);
+            let mut outline = Vec::with_capacity(28);
+            outline.push(tip);
+            // Right flank curving down to the rounded base.
+            for s in 1..=12 {
+                let t = s as f32 / 12.0;
+                let a = -FRAC_PI_2 + t * PI * 0.95;
+                outline.push(Pos2::new(
+                    c.x + r * 0.1 + r * 0.62 * a.cos().max(-0.25) + t * r * 0.12,
+                    c.y + r * 0.34 + r * 0.58 * a.sin() + (1.0 - t) * r * 0.22,
+                ));
+            }
+            for s in 1..=10 {
+                let t = s as f32 / 10.0;
+                let a = FRAC_PI_2 + t * PI * 0.85;
+                outline.push(Pos2::new(
+                    c.x - r * 0.18 + r * 0.52 * a.cos(),
+                    c.y + r * 0.3 + r * 0.56 * a.sin(),
+                ));
+            }
+            painter.add(egui::Shape::closed_line(outline, stroke));
+            let inner = vec![
+                Pos2::new(c.x + r * 0.06, c.y - r * 0.22),
+                Pos2::new(c.x + r * 0.32, c.y + r * 0.34),
+                Pos2::new(c.x + r * 0.06, c.y + r * 0.72),
+                Pos2::new(c.x - r * 0.24, c.y + r * 0.34),
+            ];
+            painter.add(egui::Shape::convex_polygon(inner, accent, Stroke::NONE));
+        }
+        ThemeIcon::Void => {
+            // Eclipse / black-hole ring with a glowing accretion arc.
+            painter.circle_stroke(c, r * 0.72, Stroke::new(1.7_f32, accent));
+            painter.circle_stroke(c, r * 0.4, Stroke::new(1.2_f32, color));
+            let mut glow = Vec::with_capacity(9);
+            for s in 0..=8 {
+                let a = -PI * 0.75 + (s as f32 / 8.0) * PI * 0.62;
+                glow.push(Pos2::new(c.x + r * 1.02 * a.cos(), c.y + r * 1.02 * a.sin()));
+            }
+            painter.add(egui::Shape::line(glow, Stroke::new(1.8_f32, accent)));
+            painter.circle_filled(c, r * 0.14, accent);
+        }
+        ThemeIcon::Fjord => {
+            // Two mountain peaks above a frost water line.
+            let peaks = vec![
+                Pos2::new(c.x - r * 0.98, c.y + r * 0.28),
+                Pos2::new(c.x - r * 0.34, c.y - r * 0.62),
+                Pos2::new(c.x + r * 0.02, c.y - r * 0.06),
+                Pos2::new(c.x + r * 0.34, c.y - r * 0.46),
+                Pos2::new(c.x + r * 0.98, c.y + r * 0.28),
+            ];
+            painter.add(egui::Shape::line(peaks, stroke));
+            // Snow cap on the taller peak.
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.52, c.y - r * 0.36),
+                    Pos2::new(c.x - r * 0.34, c.y - r * 0.42),
+                    Pos2::new(c.x - r * 0.2, c.y - r * 0.32),
+                ],
+                accent_stroke,
+            ));
+            for (idx, y) in [0.56_f32, 0.8].iter().enumerate() {
+                let mut wave = Vec::with_capacity(9);
+                for s in 0..=8 {
+                    let t = s as f32 / 8.0;
+                    wave.push(Pos2::new(
+                        c.x - r * 0.95 + t * r * 1.9,
+                        c.y + r * y + if idx == 0 { (t * TAU).sin() * r * 0.07 } else { 0.0 },
+                    ));
+                }
+                painter.add(egui::Shape::line(wave, accent_stroke));
+            }
+        }
+        ThemeIcon::Moss => {
+            // Pointed leaf with midrib and stem.
+            let mut leaf = Vec::with_capacity(25);
+            for s in 0..=24 {
+                let t = s as f32 / 24.0;
+                let a = t * TAU;
+                let x = (a.cos() * 0.55 + 0.15) * r * 0.95;
+                let y = a.sin() * r * 0.62;
+                // Rotate -40 degrees so the leaf points up-right.
+                let rot = -0.7_f32;
+                leaf.push(Pos2::new(
+                    c.x + x * rot.cos() - y * rot.sin(),
+                    c.y + x * rot.sin() + y * rot.cos(),
+                ));
+            }
+            painter.add(egui::Shape::closed_line(leaf, stroke));
+            let base = Pos2::new(c.x - r * 0.55, c.y + r * 0.58);
+            let tip = Pos2::new(c.x + r * 0.62, c.y - r * 0.6);
+            painter.line_segment([base, tip], accent_stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.2, c.y + r * 0.22), Pos2::new(c.x + r * 0.14, c.y + r * 0.02)],
+                Stroke::new(1.1_f32, color),
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + r * 0.08, c.y - r * 0.08), Pos2::new(c.x + r * 0.24, c.y - r * 0.34)],
+                Stroke::new(1.1_f32, color),
+            );
+        }
+        ThemeIcon::Paper => {
+            // Sheet of paper with a folded top-right corner and text lines.
+            let fold = r * 0.34;
+            let left = c.x - r * 0.66;
+            let right = c.x + r * 0.66;
+            let top = c.y - r * 0.84;
+            let bottom = c.y + r * 0.84;
+            let outline = vec![
+                Pos2::new(left, top),
+                Pos2::new(right - fold, top),
+                Pos2::new(right, top + fold),
+                Pos2::new(right, bottom),
+                Pos2::new(left, bottom),
+                Pos2::new(left, top),
+            ];
+            painter.add(egui::Shape::line(outline, stroke));
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(right - fold, top),
+                    Pos2::new(right - fold, top + fold),
+                    Pos2::new(right, top + fold),
+                ],
+                accent_stroke,
+            ));
+            for (idx, frac) in [0.34_f32, 0.56, 0.78].iter().enumerate() {
+                let y = top + (bottom - top) * frac;
+                let x2 = if idx == 2 { right - r * 0.5 } else { right - r * 0.26 };
+                painter.line_segment(
+                    [Pos2::new(left + r * 0.26, y), Pos2::new(x2, y)],
+                    Stroke::new(1.1_f32, if idx == 0 { accent } else { color }),
+                );
+            }
+        }
+        ThemeIcon::Snow => {
+            // Six-spoke snowflake with branch ticks.
+            for i in 0..6 {
+                let a = (i as f32) * (TAU / 6.0) + FRAC_PI_2;
+                let dir = Vec2::new(a.cos(), a.sin());
+                let outer = c + dir * (r * 0.95);
+                painter.line_segment([c, outer], stroke);
+                for frac in [0.52_f32, 0.76] {
+                    let branch_base = c + dir * (r * 0.95 * frac);
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let ba = a + sign * FRAC_PI_3;
+                        let tip = branch_base + Vec2::new(ba.cos(), ba.sin()) * (r * 0.26);
+                        painter.line_segment([branch_base, tip], accent_stroke);
+                    }
+                }
+            }
+            painter.circle_filled(c, 1.4_f32, accent);
+        }
+    }
+}
+
+/// Paints a tiny sun or crescent-moon micro-badge (dark/light cue) at `center`.
+pub fn paint_theme_mode_badge(painter: &Painter, center: Pos2, radius: f32, is_dark: bool, color: Color32, bg: Color32) {
+    use std::f32::consts::TAU;
+    painter.circle_filled(center, radius + 1.2_f32, bg);
+    if is_dark {
+        // Crescent moon.
+        let r = radius * 0.86;
+        painter.circle_filled(center, r, color);
+        painter.circle_filled(center + Vec2::new(r * 0.52, -r * 0.34), r * 0.82, bg);
+    } else {
+        // Small sun.
+        let r = radius * 0.42;
+        painter.circle_filled(center, r, color);
+        for i in 0..8 {
+            let a = (i as f32) * (TAU / 8.0);
+            let dir = Vec2::new(a.cos(), a.sin());
+            painter.line_segment(
+                [center + dir * (radius * 0.68), center + dir * radius],
+                Stroke::new(0.9_f32, color),
+            );
         }
     }
 }

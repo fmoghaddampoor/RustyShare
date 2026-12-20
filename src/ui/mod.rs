@@ -35,6 +35,8 @@ pub mod settings_view;
 pub mod sidebar;
 /// Theme palettes and reusable controls.
 pub mod theme;
+/// Theme preset picker cards, mini previews, and titlebar dropdown.
+pub mod theme_picker;
 /// Image, media, system, and sharing utilities.
 pub mod tools_view;
 mod system_tools;
