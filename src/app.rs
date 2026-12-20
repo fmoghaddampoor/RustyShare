@@ -259,6 +259,7 @@ impl RustyShareApp {
                     {
                         win32_window::park_hidden_window_offscreen(raw);
                     }
+                    win32_window::wake_hidden_window(raw);
                     win32_window::post_close_message(raw);
                 }
                 ctx_for_tray.request_repaint();
@@ -5357,6 +5358,14 @@ fn build_ui_wake_fn(
                     win32_window::park_hidden_window_offscreen(raw);
                 }
             }
+        }
+        // Native WM_PAINT wake: winit's own user-event -> request_redraw path can be
+        // dropped by egui's repaint gating on some display drivers (seen on VMs), after
+        // which every later request_repaint() is swallowed and the event loop sleeps
+        // forever. Invalidating the HWND guarantees a paint pass that drains tray,
+        // hotkey, IPC and show-window events.
+        if let Some(raw) = hwnd {
+            win32_window::wake_hidden_window(raw);
         }
         ctx.request_repaint();
     })

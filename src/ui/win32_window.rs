@@ -474,7 +474,10 @@ pub fn hide_window(raw_hwnd: isize) {
     }
 }
 
-/// Wakes a hidden `eframe` window without activating it so `App::update` processes background events.
+/// Wakes a parked/hidden `eframe` window without activating it by invalidating it so Windows
+/// delivers `WM_PAINT`; `App::update` then drains tray, hotkey, IPC, and show-window events.
+/// This is independent of egui's user-event repaint callback, which can be gated off after a
+/// dropped repaint and leave the event loop asleep.
 pub fn wake_hidden_window(raw_hwnd: isize) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
