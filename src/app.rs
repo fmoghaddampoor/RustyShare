@@ -1401,15 +1401,28 @@ impl RustyShareApp {
 
     fn restore_dashboard_placement(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            if let Some(placement) = self.settings.window_layout.dashboard {
-                win32_window::place_dashboard(
-                    hwnd,
-                    placement.bounds,
-                    self.is_dashboard_maximized,
-                    self.settings.always_on_top,
-                );
-            } else if self.is_dashboard_maximized {
-                win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
+            let saved = self.settings.window_layout.dashboard;
+            if self.is_dashboard_maximized {
+                if let Some(placement) = saved {
+                    win32_window::place_dashboard(
+                        hwnd,
+                        placement.bounds,
+                        true,
+                        self.settings.always_on_top,
+                    );
+                } else {
+                    win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
+                }
+            } else if let Some(bounds) = saved
+                .and_then(|placement| placement.restored_bounds)
+                .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds))
+            {
+                win32_window::place_dashboard(hwnd, bounds, false, self.settings.always_on_top);
+            } else if let Some(bounds) = saved
+                .map(|placement| placement.bounds)
+                .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds))
+            {
+                win32_window::place_dashboard(hwnd, bounds, false, self.settings.always_on_top);
             } else {
                 win32_window::restore_centered_window(hwnd, 1200, 780, self.settings.always_on_top);
             }
@@ -1421,14 +1434,23 @@ impl RustyShareApp {
         if self.mode != WindowMode::MainDashboard || self.dump_views.is_some() {
             return;
         }
-        let Some(bounds) = self.hwnd.and_then(win32_window::dashboard_bounds) else {
+        let Some(raw) = self.hwnd else { return; };
+        let Some(bounds) = win32_window::dashboard_bounds(raw) else {
             return;
         };
+        // Windows can maximize the window on its own (Aero Snap, Win+Up, double-clicking the
+        // native move loop). Treat that as maximized so the titlebar shows Restore and the
+        // work-area rectangle never replaces the user's restored size.
+        if win32_window::is_window_zoomed(raw) || win32_window::bounds_fill_work_area(bounds) {
+            self.is_dashboard_maximized = true;
+        }
         let previous = self.settings.window_layout.dashboard;
         self.settings.window_layout.dashboard = Some(DashboardPlacement {
             bounds,
             restored_bounds: if self.is_dashboard_maximized {
-                previous.and_then(|placement| placement.restored_bounds)
+                previous
+                    .and_then(|placement| placement.restored_bounds)
+                    .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds))
             } else {
                 Some(bounds)
             },
@@ -1442,7 +1464,13 @@ impl RustyShareApp {
         if let Some(hwnd) = self.hwnd {
             if maximized {
                 win32_window::maximize_to_work_area(hwnd, self.settings.always_on_top);
-            } else if let Some(bounds) = self.settings.window_layout.dashboard.and_then(|p| p.restored_bounds) {
+            } else if let Some(bounds) = self
+                .settings
+                .window_layout
+                .dashboard
+                .and_then(|placement| placement.restored_bounds)
+                .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds))
+            {
                 win32_window::place_dashboard(hwnd, bounds, false, self.settings.always_on_top);
             } else {
                 win32_window::restore_centered_window(hwnd, 1200, 780, self.settings.always_on_top);

@@ -639,10 +639,16 @@ pub struct DashboardPlacement {
 }
 
 /// Dialog placement relative to the dashboard, in egui points.
+///
+/// When `relative_to_center` is set, `position` is the offset of the dialog's top-left corner
+/// from the dashboard window center so dialogs stay centered across maximize/restore. Legacy
+/// placements stored absolute window coordinates and are re-centered once on load.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DialogPlacement {
     pub position: [f32; 2],
     pub content_size: [f32; 2],
+    #[serde(default)]
+    pub relative_to_center: bool,
 }
 
 /// Complete persisted settings for RustyShare.

@@ -64,7 +64,7 @@ extern "system" {
 }
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, PostMessageW,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPlacement,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
@@ -111,11 +111,54 @@ unsafe fn monitor_work_area(hwnd: HWND) -> RECT {
     }
 }
 
+/// Returns `true` when Windows currently holds the window in its native maximized (zoomed) state,
+/// e.g. after Aero Snap or Win+Up. In that state `SetWindowPos` cannot resize the window and
+/// `winit` keeps re-applying `SW_MAXIMIZE` on the next style change, so callers must leave zoom
+/// before placing the window.
+pub fn is_window_zoomed(raw_hwnd: isize) -> bool {
+    unsafe { IsZoomed(to_hwnd(raw_hwnd)).as_bool() }
+}
+
+/// Leaves Windows' native maximized state so `SetWindowPos` sizing applies again and `winit`
+/// clears its internal `MAXIMIZED` flag through the resulting `WM_SIZE`.
+unsafe fn leave_native_zoom(hwnd: HWND) {
+    if IsZoomed(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+}
+
+/// Returns `true` when `bounds` covers the whole work area of the monitor it sits on, which means
+/// the rectangle describes a maximized window rather than a restored size.
+pub(crate) fn bounds_fill_work_area(bounds: CaptureRect) -> bool {
+    unsafe {
+        let rect = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(bounds.width.min(i32::MAX as u32) as i32),
+            bottom: bounds.y.saturating_add(bounds.height.min(i32::MAX as u32) as i32),
+        };
+        let hmon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return false;
+        }
+        let work = info.rcWork;
+        rect.left <= work.left
+            && rect.top <= work.top
+            && rect.right >= work.right
+            && rect.bottom >= work.bottom
+    }
+}
+
 /// Positions a borderless topmost window across exact virtual desktop pixel coordinates.
 pub fn set_overlay_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
         set_noactivate_style(hwnd, false);
+        leave_native_zoom(hwnd);
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetWindowPos(
             hwnd,
@@ -135,6 +178,7 @@ pub fn set_hud_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, height
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
         set_noactivate_style(hwnd, false);
+        leave_native_zoom(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
@@ -152,6 +196,7 @@ pub fn set_hud_window_bounds(raw_hwnd: isize, x: i32, y: i32, width: u32, height
 pub fn resize_hud_window_preserve_pos(raw_hwnd: isize, width: u32, height: u32) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
+        leave_native_zoom(hwnd);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -221,6 +266,7 @@ pub fn show_notification_window_bottom_right(raw_hwnd: isize, logical_w: f32, lo
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);
         set_noactivate_style(hwnd, false);
+        leave_native_zoom(hwnd);
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -308,6 +354,7 @@ pub fn maximize_to_work_area(raw_hwnd: isize, always_on_top: bool) {
         } else {
             HWND_NOTOPMOST
         };
+        leave_native_zoom(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
@@ -375,6 +422,7 @@ pub(crate) fn place_dashboard(
         };
         let z_order = if always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
         ensure_taskbar_style(hwnd);
+        leave_native_zoom(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd, z_order, position.left, position.top,
@@ -452,6 +500,7 @@ pub fn restore_centered_window(raw_hwnd: isize, width: u32, height: u32, always_
         } else {
             HWND_NOTOPMOST
         };
+        leave_native_zoom(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
@@ -538,6 +587,8 @@ pub fn park_hidden_window_offscreen(raw_hwnd: isize) {
         if GetForegroundWindow() == hwnd {
             release_foreground_focus(hwnd);
         }
+        // A natively zoomed window ignores SetWindowPos sizing, so leave zoom before parking.
+        leave_native_zoom(hwnd);
         // Hide briefly before mutating extended style so Explorer removes any taskbar button cleanly.
         if IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
