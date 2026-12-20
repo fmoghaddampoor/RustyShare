@@ -22,19 +22,20 @@ winresource = "0.1.34"
 [dependencies]
 ab_glyph = "0.2.29"
 aes-gcm = "0.10"
+anyhow = "1"
 arboard = "3.4.1"
+async-channel = "2"
+epaint_default_fonts = "0.31.1"
 bs58 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 crossbeam-channel = "0.5"
 dirs = "6"
-eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts"] }
-egui = "0.31.1"
-epaint_default_fonts = "0.31.1"
-wgpu = { version = "24.0.5", default-features = false, features = ["dx12", "wgsl"] }
 env_logger = "0.11"
 gif = "0.13.3"
 getrandom = "0.3"
 global-hotkey = "0.7.0"
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = "0.3.0"
 image = { version = "0.25.5", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 kamadak-exif = "0.6"
 log = "0.4"
@@ -49,8 +50,10 @@ rqrr = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+smallvec = "1"
 tiny-skia = "0.11.4"
 tray-icon = "0.20.0"
+unicode-segmentation = "1"
 url = "2"
 uuid = { version = "1.11", features = ["v4"] }
 ssh2 = "0.9.7"
@@ -86,3 +89,9 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Stabilize GPUI 0.3.0 on stable Rust: vendor tiny fixes for unstable std APIs
+# (`str::trim_prefix` in gpui-macros and `std::mem::DropGuard` in gpui).
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui-macros = { path = "vendor/gpui-macros" }

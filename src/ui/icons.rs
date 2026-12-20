@@ -1,8 +1,12 @@
-use crate::editor::AnnotationTool;
-use crate::ui::theme::AppPalette;
-use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+//! Bespoke vector brand emblem and monochrome geometric icons painted via GPUI paths and quads.
 
-/// Bespoke icon identifiers for RustyShare navigation & controls (distinct from ShareX).
+use crate::ui::theme::{rgb_u8, rgba_u8};
+use gpui::{
+    Bounds, IntoElement, PathBuilder, Pixels, Point, Rgba, StrokeOptions, Window, canvas, point,
+    prelude::*, px, quad, size,
+};
+
+/// Bespoke icon identifiers for RustyShare navigation & controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarIcon {
     CaptureRegion,
@@ -48,817 +52,778 @@ pub enum SidebarIcon {
     WindowClose,
 }
 
-/// Paints RustyShare's original forged-rust Hex-Shutter emblem (distinct from ShareX's swirl).
-pub fn paint_rustyshare_emblem(painter: &Painter, center: Pos2, radius: f32) {
-    let rust_orange = Color32::from_rgb(242, 100, 25);
-    let warm_amber = Color32::from_rgb(255, 166, 43);
-    let cyber_cyan = Color32::from_rgb(6, 182, 212);
-    let deep_slate = Color32::from_rgb(20, 24, 33);
+/// Renders RustyShare's forged-rust Hex-Shutter emblem inside a `size_px x size_px` GPUI element.
+pub fn rustyshare_emblem(size_px: f32) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_rustyshare_emblem(bounds, window);
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
 
-    // Outer hexagonal frame
+/// Renders a bespoke geometric `SidebarIcon` inside a `size_px x size_px` GPUI element.
+pub fn sidebar_icon(icon: SidebarIcon, size_px: f32, color: Rgba) -> impl IntoElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_sidebar_icon(bounds, window, icon, color);
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+/// Paints RustyShare's original forged-rust Hex-Shutter emblem inside `bounds`.
+pub fn paint_rustyshare_emblem(bounds: Bounds<Pixels>, window: &mut Window) {
+    let rust_orange = rgb_u8(242, 100, 25);
+    let warm_amber = rgb_u8(255, 166, 43);
+    let cyber_cyan = rgb_u8(6, 182, 212);
+    let deep_slate = rgb_u8(20, 24, 33);
+
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let radius = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.45;
+    if radius <= 0.0 {
+        return;
+    }
+
     let mut hex_pts = Vec::with_capacity(6);
     for i in 0..6 {
         let angle = (i as f32) * (std::f32::consts::TAU / 6.0) - std::f32::consts::FRAC_PI_6;
-        hex_pts.push(Pos2::new(
-            center.x + radius * angle.cos(),
-            center.y + radius * angle.sin(),
-        ));
+        hex_pts.push(pt(cx + radius * angle.cos(), cy + radius * angle.sin()));
     }
-    painter.add(egui::Shape::convex_polygon(
-        hex_pts.clone(),
-        deep_slate,
-        Stroke::new((radius * 0.14).max(1.5_f32), rust_orange),
-    ));
-
-    // Inner rotated shutter diamond
-    let d_r = radius * 0.58;
-    let diamond = vec![
-        Pos2::new(center.x, center.y - d_r),
-        Pos2::new(center.x + d_r, center.y),
-        Pos2::new(center.x, center.y + d_r),
-        Pos2::new(center.x - d_r, center.y),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        diamond,
-        Color32::TRANSPARENT,
-        Stroke::new((radius * 0.11).max(1.2_f32), cyber_cyan),
-    ));
-
-    // Accent notch + bright optical core
-    painter.circle_filled(center, (radius * 0.22).max(2.2_f32), warm_amber);
-    painter.circle_stroke(
-        center,
-        (radius * 0.31).max(3.0_f32),
-        Stroke::new(1.2_f32, cyber_cyan),
+    paint_polygon_filled(window, &hex_pts, deep_slate);
+    paint_polyline(
+        window,
+        &hex_pts,
+        true,
+        (radius * 0.14).max(1.5),
+        rust_orange,
     );
+
+    let d_r = radius * 0.58;
+    let diamond = [
+        pt(cx, cy - d_r),
+        pt(cx + d_r, cy),
+        pt(cx, cy + d_r),
+        pt(cx - d_r, cy),
+    ];
+    paint_polyline(window, &diamond, true, (radius * 0.11).max(1.2), cyber_cyan);
+
+    paint_circle_filled(window, cx, cy, (radius * 0.22).max(2.2), warm_amber);
+    paint_circle_stroke(window, cx, cy, (radius * 0.31).max(3.0), 1.2, cyber_cyan);
 }
 
-/// Paints a bespoke 16x16 geometric vector icon for a sidebar item or header action.
-pub fn paint_sidebar_icon(painter: &Painter, rect: Rect, icon: SidebarIcon, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.42;
-    let stroke = Stroke::new(1.5_f32, color);
+/// Paints a bespoke geometric vector icon for a sidebar item or header action.
+pub fn paint_sidebar_icon(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    icon: SidebarIcon,
+    color: Rgba,
+) {
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let r = f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.42;
+    if r <= 0.0 {
+        return;
+    }
+    let stroke_w = 1.5_f32;
+    let cyan = rgb_u8(6, 182, 212);
+    let orange = rgb_u8(242, 100, 25);
+    let amber = rgb_u8(245, 166, 35);
 
     match icon {
         SidebarIcon::CaptureRegion => {
-            // Dashed-style corner brackets + center crosshair
             let b = r * 0.85;
             let seg = r * 0.42;
             for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = Pos2::new(c.x + sx * b, c.y + sy * b);
-                painter.line_segment([corner, Pos2::new(corner.x - sx * seg, corner.y)], stroke);
-                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * seg)], stroke);
+                let corner_x = cx + sx * b;
+                let corner_y = cy + sy * b;
+                paint_line(
+                    window,
+                    pt(corner_x, corner_y),
+                    pt(corner_x - sx * seg, corner_y),
+                    stroke_w,
+                    color,
+                );
+                paint_line(
+                    window,
+                    pt(corner_x, corner_y),
+                    pt(corner_x, corner_y - sy * seg),
+                    stroke_w,
+                    color,
+                );
             }
-            painter.circle_filled(c, 2.0_f32, Color32::from_rgb(6, 182, 212));
+            paint_circle_filled(window, cx, cy, 2.0, cyan);
         }
         SidebarIcon::RepeatLastRegion => {
-            // Dotted/bracket corner frame + circular replay arrow inside
             let b = r * 0.88;
             let seg = r * 0.34;
             for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = Pos2::new(c.x + sx * b, c.y + sy * b);
-                painter.line_segment([corner, Pos2::new(corner.x - sx * seg, corner.y)], stroke);
-                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * seg)], stroke);
+                let corner_x = cx + sx * b;
+                let corner_y = cy + sy * b;
+                paint_line(
+                    window,
+                    pt(corner_x, corner_y),
+                    pt(corner_x - sx * seg, corner_y),
+                    stroke_w,
+                    color,
+                );
+                paint_line(
+                    window,
+                    pt(corner_x, corner_y),
+                    pt(corner_x, corner_y - sy * seg),
+                    stroke_w,
+                    color,
+                );
             }
             let arc_r = r * 0.42;
             let mut pts = Vec::with_capacity(11);
             for i in 0..=10 {
                 let a = -0.3 + (i as f32 / 10.0) * (std::f32::consts::TAU * 0.72);
-                pts.push(Pos2::new(c.x + arc_r * a.cos(), c.y + arc_r * a.sin()));
+                pts.push(pt(cx + arc_r * a.cos(), cy + arc_r * a.sin()));
             }
-            painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, Color32::from_rgb(6, 182, 212))));
-            let tip = Pos2::new(c.x + arc_r, c.y - arc_r * 0.25);
-            painter.add(egui::Shape::convex_polygon(
-                vec![tip, tip + Vec2::new(-3.2, -1.5), tip + Vec2::new(-1.0, 2.8)],
-                Color32::from_rgb(6, 182, 212),
-                Stroke::NONE,
-            ));
+            paint_polyline(window, &pts, false, 1.4, cyan);
+            let tip_x = cx + arc_r;
+            let tip_y = cy - arc_r * 0.25;
+            paint_polygon_filled(
+                window,
+                &[
+                    pt(tip_x, tip_y),
+                    pt(tip_x - 3.2, tip_y - 1.5),
+                    pt(tip_x - 1.0, tip_y + 2.8),
+                ],
+                cyan,
+            );
         }
         SidebarIcon::ScrollingCapture => {
-            // Tall scroll page with up/down scroll chevrons
-            let page = Rect::from_center_size(c, Vec2::new(r * 1.45, r * 1.85));
-            painter.rect_stroke(page, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            paint_rect_stroke_center(window, cx, cy, r * 1.45, r * 1.85, 2.0, stroke_w, color);
             let up = [
-                Pos2::new(c.x - r * 0.34, c.y - r * 0.12),
-                Pos2::new(c.x, c.y - r * 0.48),
-                Pos2::new(c.x + r * 0.34, c.y - r * 0.12),
+                pt(cx - r * 0.34, cy - r * 0.12),
+                pt(cx, cy - r * 0.48),
+                pt(cx + r * 0.34, cy - r * 0.12),
             ];
             let down = [
-                Pos2::new(c.x - r * 0.34, c.y + r * 0.12),
-                Pos2::new(c.x, c.y + r * 0.48),
-                Pos2::new(c.x + r * 0.34, c.y + r * 0.12),
+                pt(cx - r * 0.34, cy + r * 0.12),
+                pt(cx, cy + r * 0.48),
+                pt(cx + r * 0.34, cy + r * 0.12),
             ];
-            let cyan = Stroke::new(1.4_f32, Color32::from_rgb(6, 182, 212));
-            painter.add(egui::Shape::line(up.to_vec(), cyan));
-            painter.add(egui::Shape::line(down.to_vec(), cyan));
+            paint_polyline(window, &up, false, 1.4, cyan);
+            paint_polyline(window, &down, false, 1.4, cyan);
         }
         SidebarIcon::ScreenRuler => {
-            // Horizontal ruler bar with vertical calibration ticks
-            let bar = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 0.9));
-            painter.rect_stroke(bar, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            let bar_w = r * 1.9;
+            let bar_h = r * 0.9;
+            let bar_top = cy - bar_h * 0.5;
+            paint_rect_stroke_center(window, cx, cy, bar_w, bar_h, 1.0, stroke_w, color);
             for (idx, frac) in [-0.55_f32, -0.18, 0.18, 0.55].iter().enumerate() {
-                let x = c.x + r * frac;
+                let x = cx + r * frac;
                 let h = if idx % 2 == 0 { r * 0.45 } else { r * 0.28 };
-                painter.line_segment(
-                    [Pos2::new(x, bar.min.y), Pos2::new(x, bar.min.y + h)],
-                    stroke,
-                );
+                paint_line(window, pt(x, bar_top), pt(x, bar_top + h), stroke_w, color);
             }
         }
         SidebarIcon::ScanQr => {
-            // 3 QR finder boxes + center module
             let q = r * 0.62;
-            let tl = Rect::from_center_size(Pos2::new(c.x - r * 0.46, c.y - r * 0.46), Vec2::splat(q));
-            let tr = Rect::from_center_size(Pos2::new(c.x + r * 0.46, c.y - r * 0.46), Vec2::splat(q));
-            let bl = Rect::from_center_size(Pos2::new(c.x - r * 0.46, c.y + r * 0.46), Vec2::splat(q));
-            painter.rect_stroke(tl, CornerRadius::ZERO, stroke, StrokeKind::Inside);
-            painter.rect_stroke(tr, CornerRadius::ZERO, stroke, StrokeKind::Inside);
-            painter.rect_stroke(bl, CornerRadius::ZERO, stroke, StrokeKind::Inside);
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + r * 0.42, c.y + r * 0.42), Vec2::splat(r * 0.42)),
-                CornerRadius::ZERO,
-                Color32::from_rgb(6, 182, 212),
-            );
+            paint_rect_stroke_center(window, cx - r * 0.46, cy - r * 0.46, q, q, 0.0, stroke_w, color);
+            paint_rect_stroke_center(window, cx + r * 0.46, cy - r * 0.46, q, q, 0.0, stroke_w, color);
+            paint_rect_stroke_center(window, cx - r * 0.46, cy + r * 0.46, q, q, 0.0, stroke_w, color);
+            paint_rect_filled_center(window, cx + r * 0.42, cy + r * 0.42, r * 0.42, r * 0.42, 0.0, cyan);
         }
         SidebarIcon::ColorPicker => {
-            // Eyedropper pipette angled bottom-left to top-right
-            let tip = Pos2::new(c.x - r * 0.72, c.y + r * 0.72);
-            let collar = Pos2::new(c.x + r * 0.2, c.y - r * 0.2);
-            let bulb = Pos2::new(c.x + r * 0.65, c.y - r * 0.65);
-            painter.line_segment([tip, collar], stroke);
-            painter.line_segment(
-                [collar + Vec2::new(-r * 0.25, -r * 0.25), collar + Vec2::new(r * 0.25, r * 0.25)],
-                Stroke::new(1.8_f32, color),
+            let tip = pt(cx - r * 0.72, cy + r * 0.72);
+            let collar_x = cx + r * 0.2;
+            let collar_y = cy - r * 0.2;
+            let bulb = pt(cx + r * 0.65, cy - r * 0.65);
+            paint_line(window, tip, pt(collar_x, collar_y), stroke_w, color);
+            paint_line(
+                window,
+                pt(collar_x - r * 0.25, collar_y - r * 0.25),
+                pt(collar_x + r * 0.25, collar_y + r * 0.25),
+                1.8,
+                color,
             );
-            painter.line_segment([collar, bulb], Stroke::new(3.2_f32, color));
-            painter.circle_filled(tip, 1.8_f32, Color32::from_rgb(6, 182, 212));
+            paint_line(window, pt(collar_x, collar_y), bulb, 3.2, color);
+            paint_circle_filled(window, cx - r * 0.72, cy + r * 0.72, 1.8, cyan);
         }
         SidebarIcon::CaptureFullscreen => {
-            let box_r = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.45));
-            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [box_r.left_top() + Vec2::new(2.0, 2.0), box_r.right_bottom() - Vec2::new(2.0, 2.0)],
-                Stroke::new(1.1_f32, color),
+            let w = r * 1.9;
+            let h = r * 1.45;
+            paint_rect_stroke_center(window, cx, cy, w, h, 2.0, stroke_w, color);
+            paint_line(
+                window,
+                pt(cx - w * 0.5 + 2.0, cy - h * 0.5 + 2.0),
+                pt(cx + w * 0.5 - 2.0, cy + h * 0.5 - 2.0),
+                1.1,
+                color,
             );
         }
         SidebarIcon::CaptureActiveWindow => {
-            let win_r = Rect::from_center_size(c, Vec2::new(r * 1.85, r * 1.55));
-            painter.rect_stroke(win_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            let bar_y = win_r.min.y + r * 0.48;
-            painter.line_segment([Pos2::new(win_r.min.x, bar_y), Pos2::new(win_r.max.x, bar_y)], stroke);
+            let w = r * 1.85;
+            let h = r * 1.55;
+            let bar_y = cy - h * 0.5 + r * 0.48;
+            paint_rect_stroke_center(window, cx, cy, w, h, 2.0, stroke_w, color);
+            paint_line(window, pt(cx - w * 0.5, bar_y), pt(cx + w * 0.5, bar_y), stroke_w, color);
         }
         SidebarIcon::OcrRegion => {
-            // Frame around crisp 'T' & text scan lines
-            let scan_r = Rect::from_center_size(c, Vec2::new(r * 1.75, r * 1.65));
-            painter.rect_stroke(scan_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.48, c.y - r * 0.25), Pos2::new(c.x + r * 0.48, c.y - r * 0.25)],
-                Stroke::new(1.4_f32, Color32::from_rgb(6, 182, 212)),
+            paint_rect_stroke_center(window, cx, cy, r * 1.75, r * 1.65, 2.0, stroke_w, color);
+            paint_line(
+                window,
+                pt(cx - r * 0.48, cy - r * 0.25),
+                pt(cx + r * 0.48, cy - r * 0.25),
+                1.4,
+                cyan,
             );
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.48, c.y + r * 0.22), Pos2::new(c.x + r * 0.25, c.y + r * 0.22)],
-                stroke,
+            paint_line(
+                window,
+                pt(cx - r * 0.48, cy + r * 0.22),
+                pt(cx + r * 0.25, cy + r * 0.22),
+                stroke_w,
+                color,
             );
         }
         SidebarIcon::RecordVideoRegion | SidebarIcon::RecordVideoScreen => {
-            let cam_r = Rect::from_center_size(c - Vec2::new(r * 0.15, 0.0), Vec2::new(r * 1.35, r * 1.1));
-            painter.rect_stroke(cam_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            let tri = vec![
-                Pos2::new(cam_r.max.x + 1.0, c.y),
-                Pos2::new(c.x + r * 0.95, c.y - r * 0.42),
-                Pos2::new(c.x + r * 0.95, c.y + r * 0.42),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            let cam_cx = cx - r * 0.15;
+            let cam_w = r * 1.35;
+            let cam_h = r * 1.1;
+            paint_rect_stroke_center(window, cam_cx, cy, cam_w, cam_h, 2.0, stroke_w, color);
+            let cam_right = cam_cx + cam_w * 0.5;
+            paint_polygon_filled(
+                window,
+                &[
+                    pt(cam_right + 1.0, cy),
+                    pt(cx + r * 0.95, cy - r * 0.42),
+                    pt(cx + r * 0.95, cy + r * 0.42),
+                ],
+                color,
+            );
             if icon == SidebarIcon::RecordVideoRegion {
-                painter.circle_filled(cam_r.center(), 2.2_f32, Color32::from_rgb(242, 100, 25));
+                paint_circle_filled(window, cam_cx, cy, 2.2, orange);
             }
         }
         SidebarIcon::RecordGif => {
-            let pill = Rect::from_center_size(c, Vec2::new(r * 2.0, r * 1.35));
-            painter.rect_stroke(pill, CornerRadius::same(4), stroke, StrokeKind::Inside);
-            painter.circle_filled(Pos2::new(c.x - r * 0.42, c.y), 2.1_f32, Color32::from_rgb(245, 166, 35));
-            painter.circle_filled(Pos2::new(c.x + r * 0.35, c.y), 2.1_f32, Color32::from_rgb(6, 182, 212));
+            paint_rect_stroke_center(window, cx, cy, r * 2.0, r * 1.35, 4.0, stroke_w, color);
+            paint_circle_filled(window, cx - r * 0.42, cy, 2.1, amber);
+            paint_circle_filled(window, cx + r * 0.35, cy, 2.1, cyan);
         }
         SidebarIcon::RecordAudio => {
-            // Microphone capsule + U cradle + base stand
-            let cap = Rect::from_center_size(c - Vec2::new(0.0, r * 0.22), Vec2::new(r * 0.72, r * 1.05));
-            painter.rect_stroke(cap, CornerRadius::same(4), stroke, StrokeKind::Inside);
-            let cradle = vec![
-                Pos2::new(c.x - r * 0.62, c.y - r * 0.1),
-                Pos2::new(c.x - r * 0.45, c.y + r * 0.42),
-                Pos2::new(c.x + r * 0.45, c.y + r * 0.42),
-                Pos2::new(c.x + r * 0.62, c.y - r * 0.1),
+            paint_rect_stroke_center(window, cx, cy - r * 0.22, r * 0.72, r * 1.05, 4.0, stroke_w, color);
+            let cradle = [
+                pt(cx - r * 0.62, cy - r * 0.1),
+                pt(cx - r * 0.45, cy + r * 0.42),
+                pt(cx + r * 0.45, cy + r * 0.42),
+                pt(cx + r * 0.62, cy - r * 0.1),
             ];
-            painter.add(egui::Shape::line(cradle, stroke));
-            painter.line_segment([Pos2::new(c.x, c.y + r * 0.42), Pos2::new(c.x, c.y + r * 0.78)], stroke);
-            painter.line_segment([Pos2::new(c.x - r * 0.38, c.y + r * 0.78), Pos2::new(c.x + r * 0.38, c.y + r * 0.78)], stroke);
+            paint_polyline(window, &cradle, false, stroke_w, color);
+            paint_line(window, pt(cx, cy + r * 0.42), pt(cx, cy + r * 0.78), stroke_w, color);
+            paint_line(
+                window,
+                pt(cx - r * 0.38, cy + r * 0.78),
+                pt(cx + r * 0.38, cy + r * 0.78),
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::StopRecording => {
-            let sq = Rect::from_center_size(c, Vec2::splat(r * 1.25));
-            painter.rect_filled(sq, CornerRadius::same(2), Color32::WHITE);
+            paint_rect_filled_center(window, cx, cy, r * 1.25, r * 1.25, 2.0, rgb_u8(255, 255, 255));
         }
         SidebarIcon::HomeShortcuts => {
-            // Lightning bolt inside rounded keycap
-            let key_r = Rect::from_center_size(c, Vec2::splat(r * 1.75));
-            painter.rect_stroke(key_r, CornerRadius::same(3), stroke, StrokeKind::Inside);
-            let pts = vec![
-                Pos2::new(c.x + r * 0.15, c.y - r * 0.55),
-                Pos2::new(c.x - r * 0.3, c.y + r * 0.05),
-                Pos2::new(c.x + r * 0.05, c.y + r * 0.05),
-                Pos2::new(c.x - r * 0.15, c.y + r * 0.55),
+            paint_rect_stroke_center(window, cx, cy, r * 1.75, r * 1.75, 3.0, stroke_w, color);
+            let bolt = [
+                pt(cx + r * 0.15, cy - r * 0.55),
+                pt(cx - r * 0.3, cy + r * 0.05),
+                pt(cx + r * 0.05, cy + r * 0.05),
+                pt(cx - r * 0.15, cy + r * 0.55),
             ];
-            painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
+            paint_polyline(window, &bolt, false, stroke_w, color);
         }
         SidebarIcon::History => {
-            // 2x2 mosaic grid
             let gap = 1.5_f32;
             let sz = r * 0.72;
             for (ox, oy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let cell = Rect::from_center_size(
-                    Pos2::new(c.x + ox * (sz * 0.5 + gap * 0.5), c.y + oy * (sz * 0.5 + gap * 0.5)),
-                    Vec2::splat(sz),
+                paint_rect_stroke_center(
+                    window,
+                    cx + ox * (sz * 0.5 + gap * 0.5),
+                    cy + oy * (sz * 0.5 + gap * 0.5),
+                    sz,
+                    sz,
+                    1.0,
+                    stroke_w,
+                    color,
                 );
-                painter.rect_stroke(cell, CornerRadius::same(1), stroke, StrokeKind::Inside);
             }
         }
         SidebarIcon::ImageHistory => {
-            let frame = Rect::from_center_size(c, Vec2::new(r * 1.8, r * 1.45));
-            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            let mountain = vec![
-                Pos2::new(frame.min.x + 2.0, frame.max.y - 2.0),
-                Pos2::new(c.x - r * 0.15, c.y),
-                Pos2::new(frame.max.x - 2.0, frame.max.y - 2.0),
-            ];
-            painter.add(egui::Shape::line(mountain, stroke));
+            let w = r * 1.8;
+            let h = r * 1.45;
+            paint_rect_stroke_center(window, cx, cy, w, h, 2.0, stroke_w, color);
+            let left = cx - w * 0.5;
+            let right = cx + w * 0.5;
+            let bottom = cy + h * 0.5;
+            paint_polyline(
+                window,
+                &[
+                    pt(left + 2.0, bottom - 2.0),
+                    pt(cx - r * 0.15, cy),
+                    pt(right - 2.0, bottom - 2.0),
+                ],
+                false,
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::GifHistory => {
-            painter.circle_stroke(c, r * 0.82, stroke);
-            let tri = vec![
-                Pos2::new(c.x - r * 0.2, c.y - r * 0.38),
-                Pos2::new(c.x + r * 0.45, c.y),
-                Pos2::new(c.x - r * 0.2, c.y + r * 0.38),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            paint_circle_stroke(window, cx, cy, r * 0.82, stroke_w, color);
+            paint_polygon_filled(
+                window,
+                &[
+                    pt(cx - r * 0.2, cy - r * 0.38),
+                    pt(cx + r * 0.45, cy),
+                    pt(cx - r * 0.2, cy + r * 0.38),
+                ],
+                color,
+            );
         }
         SidebarIcon::VideoHistory => {
-            let film = Rect::from_center_size(c, Vec2::new(r * 1.85, r * 1.4));
-            painter.rect_stroke(film, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            let tri = vec![
-                Pos2::new(c.x - r * 0.22, c.y - r * 0.35),
-                Pos2::new(c.x + r * 0.42, c.y),
-                Pos2::new(c.x - r * 0.22, c.y + r * 0.35),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            paint_rect_stroke_center(window, cx, cy, r * 1.85, r * 1.4, 2.0, stroke_w, color);
+            paint_polygon_filled(
+                window,
+                &[
+                    pt(cx - r * 0.22, cy - r * 0.35),
+                    pt(cx + r * 0.42, cy),
+                    pt(cx - r * 0.22, cy + r * 0.35),
+                ],
+                color,
+            );
         }
         SidebarIcon::AudioHistory => {
-            // 4 balanced equalizer waveform bars
             let heights = [0.45_f32, 0.95, 0.65, 0.8];
             for (i, h) in heights.iter().enumerate() {
-                let x = c.x + (i as f32 - 1.5) * (r * 0.44);
-                painter.line_segment(
-                    [Pos2::new(x, c.y - r * h * 0.72), Pos2::new(x, c.y + r * h * 0.72)],
-                    Stroke::new(2.0_f32, color),
+                let x = cx + (i as f32 - 1.5) * (r * 0.44);
+                paint_line(
+                    window,
+                    pt(x, cy - r * h * 0.72),
+                    pt(x, cy + r * h * 0.72),
+                    2.0,
+                    color,
                 );
             }
         }
         SidebarIcon::ImageEditor => {
-            // Diagonal stylus nib
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.7, c.y + r * 0.7), Pos2::new(c.x + r * 0.65, c.y - r * 0.65)],
-                Stroke::new(2.2_f32, color),
+            paint_line(
+                window,
+                pt(cx - r * 0.7, cy + r * 0.7),
+                pt(cx + r * 0.65, cy - r * 0.65),
+                2.2,
+                color,
             );
-            painter.circle_filled(Pos2::new(c.x - r * 0.72, c.y + r * 0.72), 1.8_f32, Color32::from_rgb(242, 100, 25));
+            paint_circle_filled(window, cx - r * 0.72, cy + r * 0.72, 1.8, orange);
         }
         SidebarIcon::Tools => {
-            // Two crisp horizontal utility sliders (distinct from Settings gear)
             for (y_off, knob_x) in [(-r * 0.38, r * 0.25), (r * 0.38, -r * 0.28)] {
-                painter.line_segment(
-                    [Pos2::new(c.x - r * 0.85, c.y + y_off), Pos2::new(c.x + r * 0.85, c.y + y_off)],
-                    stroke,
+                paint_line(
+                    window,
+                    pt(cx - r * 0.85, cy + y_off),
+                    pt(cx + r * 0.85, cy + y_off),
+                    stroke_w,
+                    color,
                 );
-                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + y_off), 2.3_f32, color);
+                paint_circle_filled(window, cx + knob_x, cy + y_off, 2.3, color);
             }
         }
         SidebarIcon::Settings => {
-            // Hex nut / gear ring
-            let mut pts = Vec::with_capacity(7);
-            for i in 0..=6 {
+            let mut pts = Vec::with_capacity(6);
+            for i in 0..6 {
                 let a = (i as f32) * (std::f32::consts::TAU / 6.0);
-                pts.push(Pos2::new(c.x + r * 0.85 * a.cos(), c.y + r * 0.85 * a.sin()));
+                pts.push(pt(cx + r * 0.85 * a.cos(), cy + r * 0.85 * a.sin()));
             }
-            painter.add(egui::Shape::line(pts, stroke));
-            painter.circle_stroke(c, r * 0.32, stroke);
+            paint_polyline(window, &pts, true, stroke_w, color);
+            paint_circle_stroke(window, cx, cy, r * 0.32, stroke_w, color);
         }
         SidebarIcon::Hotkeys => {
-            let cap = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.35));
-            painter.rect_stroke(cap, CornerRadius::same(3), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.45, c.y + r * 0.25), Pos2::new(c.x + r * 0.45, c.y + r * 0.25)],
-                stroke,
+            paint_rect_stroke_center(window, cx, cy, r * 1.9, r * 1.35, 3.0, stroke_w, color);
+            paint_line(
+                window,
+                pt(cx - r * 0.45, cy + r * 0.25),
+                pt(cx + r * 0.45, cy + r * 0.25),
+                stroke_w,
+                color,
             );
         }
         SidebarIcon::Folder => {
-            let body = Rect::from_center_size(c + Vec2::new(0.0, r * 0.15), Vec2::new(r * 1.85, r * 1.25));
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            let tab = Rect::from_min_size(
-                Pos2::new(body.min.x, body.min.y - r * 0.32),
-                Vec2::new(r * 0.8, r * 0.34),
-            );
-            painter.rect_stroke(tab, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            let body_cx = cx;
+            let body_cy = cy + r * 0.15;
+            let body_w = r * 1.85;
+            let body_h = r * 1.25;
+            paint_rect_stroke_center(window, body_cx, body_cy, body_w, body_h, 2.0, stroke_w, color);
+            let tab_left = body_cx - body_w * 0.5;
+            let tab_top = body_cy - body_h * 0.5 - r * 0.32;
+            let tab_w = r * 0.8;
+            let tab_h = r * 0.34;
+            paint_rect_stroke(window, tab_left, tab_top, tab_w, tab_h, 1.0, stroke_w, color);
         }
         SidebarIcon::About => {
-            painter.circle_stroke(c, r * 0.86, stroke);
-            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.38), 1.3_f32, color);
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.1), Pos2::new(c.x, c.y + r * 0.46)],
-                Stroke::new(1.8_f32, color),
-            );
+            paint_circle_stroke(window, cx, cy, r * 0.86, stroke_w, color);
+            paint_circle_filled(window, cx, cy - r * 0.38, 1.3, color);
+            paint_line(window, pt(cx, cy - r * 0.1), pt(cx, cy + r * 0.46), 1.8, color);
         }
         SidebarIcon::ThemeMoon => {
             use std::f32::consts::{FRAC_PI_4, PI, TAU};
-
-            // The two circles meet at the crescent's tips. Fill the strip between their arcs.
             let radius = r * 0.90;
             let direction = -FRAC_PI_4;
             let tip_angle = 1.16_f32;
-            let cutout = c + Vec2::angled(direction) * (2.0 * radius * tip_angle.cos());
-            let mut moon = egui::Mesh::default();
-            let mut outline = Vec::with_capacity(34);
+            let offset = 2.0 * radius * tip_angle.cos();
+            let cutout_x = cx + direction.cos() * offset;
+            let cutout_y = cy + direction.sin() * offset;
+            let mut polygon = Vec::with_capacity(34);
             for segment in 0..=16 {
                 let t = segment as f32 / 16.0;
-                let outer_angle = direction + tip_angle + t * (TAU - 2.0 * tip_angle);
-                let inner_angle = direction + PI - tip_angle + t * (2.0 * tip_angle);
-                let outer = c + Vec2::angled(outer_angle) * radius;
-                let inner = cutout + Vec2::angled(inner_angle) * radius;
-                moon.colored_vertex(outer, color);
-                moon.colored_vertex(inner, color);
-                outline.push(outer);
-                if segment > 0 {
-                    let vertex = 2 * segment;
-                    moon.add_triangle(vertex - 2, vertex - 1, vertex);
-                    moon.add_triangle(vertex - 1, vertex + 1, vertex);
-                }
+                let angle = direction + tip_angle + t * (TAU - 2.0 * tip_angle);
+                polygon.push(pt(cx + angle.cos() * radius, cy + angle.sin() * radius));
             }
-            outline.extend((1..16).rev().map(|segment| moon.vertices[2 * segment + 1].pos));
-            painter.add(egui::Shape::mesh(moon));
-            painter.add(egui::Shape::closed_line(outline, Stroke::new(0.8_f32, color)));
+            for segment in (0..=16).rev() {
+                let t = segment as f32 / 16.0;
+                let angle = direction + PI - tip_angle + t * (2.0 * tip_angle);
+                polygon.push(pt(cutout_x + angle.cos() * radius, cutout_y + angle.sin() * radius));
+            }
+            paint_polygon_filled(window, &polygon, color);
+            paint_polyline(window, &polygon, true, 0.8, color);
         }
         SidebarIcon::ThemeSun => {
-            painter.circle_stroke(c, r * 0.45, stroke);
+            paint_circle_stroke(window, cx, cy, r * 0.45, stroke_w, color);
             for i in 0..8 {
                 let a = (i as f32) * (std::f32::consts::TAU / 8.0);
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + r * 0.65 * a.cos(), c.y + r * 0.65 * a.sin()),
-                        Pos2::new(c.x + r * 0.95 * a.cos(), c.y + r * 0.95 * a.sin()),
-                    ],
-                    stroke,
+                paint_line(
+                    window,
+                    pt(cx + r * 0.65 * a.cos(), cy + r * 0.65 * a.sin()),
+                    pt(cx + r * 0.95 * a.cos(), cy + r * 0.95 * a.sin()),
+                    stroke_w,
+                    color,
                 );
             }
         }
         SidebarIcon::Pin => {
-            // Crisp tilted pushpin glyph (top head, collar bar, pointed needle)
-            let p_top_l = Pos2::new(c.x - r * 0.1, c.y - r * 0.72);
-            let p_top_r = Pos2::new(c.x + r * 0.72, c.y + r * 0.1);
-            let p_mid_l = Pos2::new(c.x - r * 0.48, c.y - r * 0.1);
-            let p_mid_r = Pos2::new(c.x + r * 0.1, c.y + r * 0.48);
-            painter.line_segment([p_top_l, p_top_r], Stroke::new(1.8_f32, color));
-            painter.line_segment([p_top_l, p_mid_l], stroke);
-            painter.line_segment([p_top_r, p_mid_r], stroke);
-            painter.line_segment([p_mid_l, p_mid_r], Stroke::new(1.8_f32, color));
-            let base = Pos2::new(c.x - r * 0.19, c.y + r * 0.19);
-            let tip = Pos2::new(c.x - r * 0.78, c.y + r * 0.78);
-            painter.line_segment([base, tip], Stroke::new(1.7_f32, color));
+            let p_top_l = pt(cx - r * 0.1, cy - r * 0.72);
+            let p_top_r = pt(cx + r * 0.72, cy + r * 0.1);
+            let p_mid_l = pt(cx - r * 0.48, cy - r * 0.1);
+            let p_mid_r = pt(cx + r * 0.1, cy + r * 0.48);
+            paint_line(window, p_top_l, p_top_r, 1.8, color);
+            paint_line(window, p_top_l, p_mid_l, stroke_w, color);
+            paint_line(window, p_top_r, p_mid_r, stroke_w, color);
+            paint_line(window, p_mid_l, p_mid_r, 1.8, color);
+            paint_line(
+                window,
+                pt(cx - r * 0.19, cy + r * 0.19),
+                pt(cx - r * 0.78, cy + r * 0.78),
+                1.7,
+                color,
+            );
         }
         SidebarIcon::WindowMinimize => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.7, c.y), Pos2::new(c.x + r * 0.7, c.y)],
-                stroke,
-            );
+            paint_line(window, pt(cx - r * 0.7, cy), pt(cx + r * 0.7, cy), stroke_w, color);
         }
         SidebarIcon::WindowMaximize => {
-            let box_r = Rect::from_center_size(c, Vec2::splat(r * 1.45));
-            painter.rect_stroke(box_r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            paint_rect_stroke_center(window, cx, cy, r * 1.45, r * 1.45, 1.0, stroke_w, color);
         }
         SidebarIcon::WindowRestore => {
-            let front = Rect::from_center_size(
-                c + Vec2::new(-r * 0.15, r * 0.15),
-                Vec2::splat(r * 1.15),
+            let front_cx = cx - r * 0.15;
+            let front_cy = cy + r * 0.15;
+            let front_sz = r * 1.15;
+            let front_left = front_cx - front_sz * 0.5;
+            let front_right = front_cx + front_sz * 0.5;
+            let front_top = front_cy - front_sz * 0.5;
+            let front_bottom = front_cy + front_sz * 0.5;
+            let shift_x = r * 0.25;
+            let shift_y = -r * 0.25;
+            paint_polyline(
+                window,
+                &[
+                    pt(front_left + shift_x, front_top + shift_y),
+                    pt(front_right + shift_x, front_top + shift_y),
+                    pt(front_right + shift_x, front_bottom + shift_y),
+                ],
+                false,
+                stroke_w,
+                color,
             );
-            let back_r = front.right_top() + Vec2::new(r * 0.25, -r * 0.25);
-            let back_l = front.left_top() + Vec2::new(r * 0.25, -r * 0.25);
-            let back_b = front.right_bottom() + Vec2::new(r * 0.25, -r * 0.25);
-            painter.add(egui::Shape::line(vec![back_l, back_r, back_b], stroke));
-            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            paint_rect_stroke(
+                window,
+                front_left,
+                front_top,
+                front_sz,
+                front_sz,
+                1.0,
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::WindowClose => {
             let d = r * 0.65;
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                Stroke::new(1.6_f32, color),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
-                Stroke::new(1.6_f32, color),
-            );
+            paint_line(window, pt(cx - d, cy - d), pt(cx + d, cy + d), 1.6, color);
+            paint_line(window, pt(cx + d, cy - d), pt(cx - d, cy + d), 1.6, color);
         }
         SidebarIcon::CanvasOps => {
-            // Crisp canvas rectangle with bottom-right corner expand brackets & axis ticks
-            let frame = Rect::from_center_size(c, Vec2::new(r * 1.55, r * 1.3));
-            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            // Inner diagonal resize arrow indicating canvas transform (rotate/resize/frame)
-            let p1 = Pos2::new(c.x - r * 0.42, c.y + r * 0.32);
-            let p2 = Pos2::new(c.x + r * 0.42, c.y - r * 0.32);
-            painter.line_segment([p1, p2], stroke);
-            painter.add(egui::Shape::convex_polygon(
-                vec![p2, p2 + Vec2::new(-3.2, 0.2), p2 + Vec2::new(-0.2, 3.2)],
+            paint_rect_stroke_center(window, cx, cy, r * 1.55, r * 1.3, 2.0, stroke_w, color);
+            let p1 = pt(cx - r * 0.42, cy + r * 0.32);
+            let p2 = pt(cx + r * 0.42, cy - r * 0.32);
+            paint_line(window, p1, p2, stroke_w, color);
+            paint_polygon_filled(
+                window,
+                &[
+                    p2,
+                    pt(cx + r * 0.42 - 3.2, cy - r * 0.32 + 0.2),
+                    pt(cx + r * 0.42 - 0.2, cy - r * 0.32 + 3.2),
+                ],
                 color,
-                Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![p1, p1 + Vec2::new(3.2, -0.2), p1 + Vec2::new(0.2, -3.2)],
+            );
+            paint_polygon_filled(
+                window,
+                &[
+                    p1,
+                    pt(cx - r * 0.42 + 3.2, cy + r * 0.32 - 0.2),
+                    pt(cx - r * 0.42 + 0.2, cy + r * 0.32 - 3.2),
+                ],
                 color,
-                Stroke::NONE,
-            ));
+            );
         }
         SidebarIcon::StarFilled | SidebarIcon::StarOutline => {
-            let mut star = Vec::with_capacity(11);
-            for i in 0..=10 {
+            let mut star = Vec::with_capacity(10);
+            for i in 0..10 {
                 let rad = if i % 2 == 0 { r * 0.92 } else { r * 0.42 };
                 let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 10.0);
-                star.push(Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin()));
+                star.push(pt(cx + rad * a.cos(), cy + rad * a.sin()));
             }
             if icon == SidebarIcon::StarFilled {
-                star.pop();
-                painter.add(egui::Shape::convex_polygon(
-                    vec![star[0], star[2], star[4], star[6], star[8]],
+                paint_polygon_filled(
+                    window,
+                    &[star[0], star[2], star[4], star[6], star[8]],
                     color,
-                    Stroke::NONE,
-                ));
-                painter.add(egui::Shape::closed_line(star, Stroke::new(1.3_f32, color)));
+                );
+                paint_polyline(window, &star, true, 1.3, color);
             } else {
-                painter.add(egui::Shape::line(star, Stroke::new(1.3_f32, color)));
+                paint_polyline(window, &star, true, 1.3, color);
             }
         }
         SidebarIcon::DragOut => {
-            // Rounded square tray + crisp top-right export arrow
-            let tray = vec![
-                Pos2::new(c.x, c.y - r * 0.72),
-                Pos2::new(c.x - r * 0.72, c.y - r * 0.72),
-                Pos2::new(c.x - r * 0.72, c.y + r * 0.72),
-                Pos2::new(c.x + r * 0.72, c.y + r * 0.72),
-                Pos2::new(c.x + r * 0.72, c.y),
+            let tray = [
+                pt(cx, cy - r * 0.72),
+                pt(cx - r * 0.72, cy - r * 0.72),
+                pt(cx - r * 0.72, cy + r * 0.72),
+                pt(cx + r * 0.72, cy + r * 0.72),
+                pt(cx + r * 0.72, cy),
             ];
-            painter.add(egui::Shape::line(tray, stroke));
-            let tip = Pos2::new(c.x + r * 0.78, c.y - r * 0.78);
-            painter.line_segment([c + Vec2::new(-r * 0.15, r * 0.15), tip], Stroke::new(1.7_f32, color));
-            painter.line_segment([tip, tip - Vec2::new(r * 0.48, 0.0)], stroke);
-            painter.line_segment([tip, tip + Vec2::new(0.0, r * 0.48)], stroke);
+            paint_polyline(window, &tray, false, stroke_w, color);
+            let tip_x = cx + r * 0.78;
+            let tip_y = cy - r * 0.78;
+            let tip = pt(tip_x, tip_y);
+            paint_line(window, pt(cx - r * 0.15, cy + r * 0.15), tip, 1.7, color);
+            paint_line(window, tip, pt(tip_x - r * 0.48, tip_y), stroke_w, color);
+            paint_line(window, tip, pt(tip_x, tip_y + r * 0.48), stroke_w, color);
         }
         SidebarIcon::ChevronDown => {
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(c.x - r * 0.52, c.y - r * 0.2),
-                    Pos2::new(c.x, c.y + r * 0.34),
-                    Pos2::new(c.x + r * 0.52, c.y - r * 0.2),
+            paint_polyline(
+                window,
+                &[
+                    pt(cx - r * 0.52, cy - r * 0.2),
+                    pt(cx, cy + r * 0.34),
+                    pt(cx + r * 0.52, cy - r * 0.2),
                 ],
-                stroke,
-            ));
+                false,
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::ChevronUp => {
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(c.x - r * 0.52, c.y + r * 0.24),
-                    Pos2::new(c.x, c.y - r * 0.3),
-                    Pos2::new(c.x + r * 0.52, c.y + r * 0.24),
+            paint_polyline(
+                window,
+                &[
+                    pt(cx - r * 0.52, cy + r * 0.24),
+                    pt(cx, cy - r * 0.3),
+                    pt(cx + r * 0.52, cy + r * 0.24),
                 ],
-                stroke,
-            ));
+                false,
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::ChevronLeft => {
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(c.x + r * 0.24, c.y - r * 0.52),
-                    Pos2::new(c.x - r * 0.3, c.y),
-                    Pos2::new(c.x + r * 0.24, c.y + r * 0.52),
+            paint_polyline(
+                window,
+                &[
+                    pt(cx + r * 0.24, cy - r * 0.52),
+                    pt(cx - r * 0.3, cy),
+                    pt(cx + r * 0.24, cy + r * 0.52),
                 ],
-                stroke,
-            ));
+                false,
+                stroke_w,
+                color,
+            );
         }
         SidebarIcon::ChevronRight => {
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(c.x - r * 0.24, c.y - r * 0.52),
-                    Pos2::new(c.x + r * 0.3, c.y),
-                    Pos2::new(c.x - r * 0.24, c.y + r * 0.52),
+            paint_polyline(
+                window,
+                &[
+                    pt(cx - r * 0.24, cy - r * 0.52),
+                    pt(cx + r * 0.3, cy),
+                    pt(cx - r * 0.24, cy + r * 0.52),
                 ],
-                stroke,
-            ));
+                false,
+                stroke_w,
+                color,
+            );
         }
     }
 }
 
-/// Renders a crisp bordered icon-only square button with balanced padding and hover accent.
-pub fn icon_square_button(
-    ui: &mut Ui,
-    palette: &AppPalette,
-    icon: SidebarIcon,
-    size: Vec2,
-    sense: Sense,
-    active: bool,
-    fg_override: Option<Color32>,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let hovered = resp.hovered();
-    let fill = if active {
-        palette.accent
-    } else if hovered {
-        palette.hover_bg
-    } else {
-        palette.card_bg
-    };
-    let border = if active || hovered {
-        palette.accent
-    } else {
-        palette.card_border
-    };
-    let fg = fg_override.unwrap_or(if active {
-        Color32::WHITE
-    } else {
-        palette.text_primary
-    });
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), fill);
-    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat((size.x.min(size.y) - 6.0).max(12.0)));
-    paint_sidebar_icon(painter, icon_rect, icon, fg);
-    resp
+fn pt(x: f32, y: f32) -> Point<Pixels> {
+    point(px(x), px(y))
 }
 
-/// Renders a compact bordered `[icon] label [chevron]` button at uniform toolbar height.
-pub fn icon_text_chevron_button(
-    ui: &mut Ui,
-    palette: &AppPalette,
-    left_icon: SidebarIcon,
-    text: &str,
-    right_chevron: Option<SidebarIcon>,
-    active: bool,
+fn paint_line(
+    window: &mut Window,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    width: f32,
+    color: Rgba,
+) {
+    let mut builder = PathBuilder::stroke(px(width)).with_style(gpui::PathStyle::Stroke(
+        StrokeOptions {
+            line_width: width,
+            line_cap: gpui::LineCap::Round,
+            line_join: gpui::LineJoin::Round,
+            ..Default::default()
+        },
+    ));
+    builder.move_to(start);
+    builder.line_to(end);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_polyline(
+    window: &mut Window,
+    points: &[Point<Pixels>],
+    closed: bool,
+    width: f32,
+    color: Rgba,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut builder = PathBuilder::stroke(px(width)).with_style(gpui::PathStyle::Stroke(
+        StrokeOptions {
+            line_width: width,
+            line_cap: gpui::LineCap::Round,
+            line_join: gpui::LineJoin::Round,
+            ..Default::default()
+        },
+    ));
+    builder.add_polygon(points, closed);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_polygon_filled(window: &mut Window, points: &[Point<Pixels>], color: Rgba) {
+    if points.len() < 3 {
+        return;
+    }
+    let mut builder = PathBuilder::fill();
+    builder.add_polygon(points, true);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_rect_filled_center(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    width: f32,
     height: f32,
-    corner_radius: u8,
-) -> egui::Response {
-    let fg = if active {
-        Color32::WHITE
-    } else {
-        palette.text_primary
-    };
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        FontId::proportional(13.0),
-        fg,
+    radius: f32,
+    color: Rgba,
+) {
+    let rect = Bounds::new(
+        point(px(cx - width * 0.5), px(cy - height * 0.5)),
+        size(px(width), px(height)),
     );
-    let chev_w = if right_chevron.is_some() { 14.0 } else { 0.0 };
-    let total_w = 8.0 + 15.0 + 6.0 + galley.size().x + if right_chevron.is_some() { 4.0 + chev_w } else { 0.0 } + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
-    let hovered = resp.hovered();
-    let fill = if active {
-        palette.accent
-    } else if hovered {
-        palette.hover_bg
-    } else {
-        palette.card_header_bg
-    };
-    let border = if active || hovered {
-        palette.accent
-    } else {
-        palette.card_border
-    };
-    let cr = CornerRadius::same(corner_radius);
-    let painter = ui.painter();
-    painter.rect_filled(rect, cr, fill);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-    let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.min.x + 8.0, rect.center().y - 7.5),
-        Vec2::splat(15.0),
-    );
-    paint_sidebar_icon(painter, icon_rect, left_icon, fg);
-    let text_pos = Pos2::new(icon_rect.max.x + 6.0, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley, fg);
-    if let Some(chev) = right_chevron {
-        let chev_rect = Rect::from_min_size(
-            Pos2::new(rect.max.x - 8.0 - 12.0, rect.center().y - 6.0),
-            Vec2::splat(12.0),
-        );
-        paint_sidebar_icon(painter, chev_rect, chev, fg);
-    }
-    resp
+    window.paint_quad(quad(
+        rect,
+        px(radius),
+        color,
+        px(0.0),
+        rgba_u8(0, 0, 0, 0),
+        Default::default(),
+    ));
 }
 
-/// Paints bespoke geometric vector icons for each ShareX-style annotation tool button.
-pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: AnnotationTool, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.36;
-    let stroke = Stroke::new(1.6_f32, color);
+fn paint_rect_stroke_center(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    stroke_w: f32,
+    color: Rgba,
+) {
+    paint_rect_stroke(
+        window,
+        cx - width * 0.5,
+        cy - height * 0.5,
+        width,
+        height,
+        radius,
+        stroke_w,
+        color,
+    );
+}
 
-    match tool {
-        AnnotationTool::Select => {
-            let pts = vec![
-                Pos2::new(c.x - r * 0.55, c.y - r * 0.75),
-                Pos2::new(c.x - r * 0.55, c.y + r * 0.65),
-                Pos2::new(c.x - r * 0.1, c.y + r * 0.25),
-                Pos2::new(c.x + r * 0.65, c.y + r * 0.2),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        AnnotationTool::Rectangle => {
-            let box_r = Rect::from_center_size(c, Vec2::new(r * 1.75, r * 1.35));
-            painter.rect_stroke(box_r, CornerRadius::same(1), stroke, StrokeKind::Inside);
-        }
-        AnnotationTool::Ellipse => {
-            painter.circle_stroke(c, r * 0.82, stroke);
-        }
-        AnnotationTool::Line => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.75, c.y + r * 0.65), Pos2::new(c.x + r * 0.75, c.y - r * 0.65)],
-                Stroke::new(2.0_f32, color),
-            );
-        }
-        AnnotationTool::Arrow => {
-            let p1 = Pos2::new(c.x - r * 0.75, c.y + r * 0.65);
-            let p2 = Pos2::new(c.x + r * 0.75, c.y - r * 0.65);
-            painter.line_segment([p1, p2], Stroke::new(2.0_f32, color));
-            let head = vec![
-                p2,
-                Pos2::new(p2.x - r * 0.65, p2.y + r * 0.08),
-                Pos2::new(p2.x - r * 0.08, p2.y + r * 0.65),
-            ];
-            painter.add(egui::Shape::convex_polygon(head, color, Stroke::NONE));
-        }
-        AnnotationTool::CurvedArrow => {
-            let pts = vec![
-                Pos2::new(c.x - r * 0.75, c.y + r * 0.65),
-                Pos2::new(c.x - r * 0.2, c.y - r * 0.55),
-                Pos2::new(c.x + r * 0.7, c.y - r * 0.45),
-            ];
-            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
-            let tip = Pos2::new(c.x + r * 0.75, c.y - r * 0.42);
-            painter.circle_filled(tip, 2.4, color);
-        }
-        AnnotationTool::Sticker => {
-            let mut pts = Vec::with_capacity(10);
-            for i in 0..10 {
-                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
-                let rad = if i % 2 == 0 { r * 0.85 } else { r * 0.4 };
-                pts.push(Pos2::new(c.x + ang.cos() * rad, c.y + ang.sin() * rad));
-            }
-            painter.add(egui::Shape::closed_line(pts, stroke));
-        }
-        AnnotationTool::Freehand => {
-            let pts = vec![
-                Pos2::new(c.x - r * 0.8, c.y + r * 0.4),
-                Pos2::new(c.x - r * 0.25, c.y - r * 0.55),
-                Pos2::new(c.x + r * 0.25, c.y + r * 0.45),
-                Pos2::new(c.x + r * 0.8, c.y - r * 0.35),
-            ];
-            painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
-        }
-        AnnotationTool::Highlighter => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.7, c.y + r * 0.35), Pos2::new(c.x + r * 0.7, c.y - r * 0.35)],
-                Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)),
-            );
-        }
-        AnnotationTool::Text => {
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.7, c.y - r * 0.65), Pos2::new(c.x + r * 0.7, c.y - r * 0.65)],
-                Stroke::new(2.0_f32, color),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.65), Pos2::new(c.x, c.y + r * 0.75)],
-                Stroke::new(2.0_f32, color),
-            );
-        }
-        AnnotationTool::SpeechBalloon => {
-            let b = Rect::from_center_size(c - Vec2::new(0.0, r * 0.15), Vec2::new(r * 1.7, r * 1.15));
-            painter.rect_stroke(b, CornerRadius::same(3), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.25, b.max.y), Pos2::new(c.x - r * 0.45, c.y + r * 0.85)],
-                stroke,
-            );
-        }
-        AnnotationTool::StepBadge => {
-            painter.circle_filled(c, r * 0.82, color);
-            painter.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                "1",
-                egui::FontId::proportional(r * 1.1),
-                Color32::from_rgb(20, 24, 30),
-            );
-        }
-        AnnotationTool::Blur => {
-            // Smooth water droplet / frosted privacy blur shape
-            let top = Pos2::new(c.x, c.y - r * 0.85);
-            let left = Pos2::new(c.x - r * 0.62, c.y + r * 0.18);
-            let bot = Pos2::new(c.x, c.y + r * 0.78);
-            let right = Pos2::new(c.x + r * 0.62, c.y + r * 0.18);
-            painter.add(egui::Shape::convex_polygon(
-                vec![top, right, bot, left],
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85),
-                stroke,
-            ));
-            painter.circle_filled(c + Vec2::new(0.0, r * 0.15), r * 0.34, color);
-        }
-        AnnotationTool::Pixelate => {
-            let sz = r * 0.75;
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(c.x - sz, c.y - sz), Vec2::splat(sz)),
-                CornerRadius::ZERO,
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(c, Vec2::splat(sz)),
-                CornerRadius::ZERO,
-                color,
-            );
-            painter.rect_stroke(
-                Rect::from_center_size(c, Vec2::splat(sz * 2.0)),
-                CornerRadius::ZERO,
-                Stroke::new(1.0_f32, color),
-                StrokeKind::Inside,
-            );
-        }
-        AnnotationTool::Crop => {
-            let p1 = Pos2::new(c.x - r * 0.75, c.y - r * 0.35);
-            let p2 = Pos2::new(c.x + r * 0.45, c.y - r * 0.35);
-            let p3 = Pos2::new(c.x + r * 0.45, c.y + r * 0.85);
-            painter.add(egui::Shape::line(vec![p1, p2, p3], stroke));
-            let q1 = Pos2::new(c.x - r * 0.45, c.y - r * 0.85);
-            let q2 = Pos2::new(c.x - r * 0.45, c.y + r * 0.35);
-            let q3 = Pos2::new(c.x + r * 0.75, c.y + r * 0.35);
-            painter.add(egui::Shape::line(vec![q1, q2, q3], stroke));
-        }
-        AnnotationTool::Spotlight => {
-            // Dimmed outer frame + bright spotlight focus beam circle
-            let outer = Rect::from_center_size(c, Vec2::new(r * 1.75, r * 1.35));
-            painter.rect_filled(
-                outer,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55),
-            );
-            painter.rect_stroke(outer, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.circle_stroke(c, r * 0.44, Stroke::new(1.8_f32, color));
-        }
-        AnnotationTool::Magnifier => {
-            let lens_c = c + Vec2::new(-r * 0.18, -r * 0.18);
-            painter.circle_stroke(lens_c, r * 0.56, stroke);
-            painter.line_segment(
-                [lens_c + Vec2::new(r * 0.38, r * 0.38), c + Vec2::new(r * 0.78, r * 0.78)],
-                Stroke::new(2.2_f32, color),
-            );
-        }
-        AnnotationTool::SmartEraser => {
-            // Tilted two-tone eraser block + baseline sweep
-            let body = Rect::from_center_size(c - Vec2::new(0.0, r * 0.12), Vec2::new(r * 1.35, r * 0.85));
-            painter.rect_filled(
-                Rect::from_min_max(body.min, Pos2::new(c.x - r * 0.08, body.max.y)),
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
-            );
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.75, c.y + r * 0.65), Pos2::new(c.x + r * 0.75, c.y + r * 0.65)],
-                Stroke::new(1.5_f32, Color32::from_rgb(6, 182, 212)),
-            );
-        }
-        AnnotationTool::CutOut => {
-            // Torn slice gap across a page (top half + zig-zag + bottom half)
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.8, c.y - r * 0.5), Pos2::new(c.x + r * 0.8, c.y - r * 0.5)],
-                stroke,
-            );
-            let zig = vec![
-                Pos2::new(c.x - r * 0.8, c.y - r * 0.05),
-                Pos2::new(c.x - r * 0.35, c.y + r * 0.2),
-                Pos2::new(c.x + r * 0.15, c.y - r * 0.2),
-                Pos2::new(c.x + r * 0.8, c.y + r * 0.1),
-            ];
-            painter.add(egui::Shape::line(zig, Stroke::new(1.4_f32, Color32::from_rgb(242, 100, 25))));
-            painter.line_segment(
-                [Pos2::new(c.x - r * 0.8, c.y + r * 0.55), Pos2::new(c.x + r * 0.8, c.y + r * 0.55)],
-                stroke,
-            );
-        }
-        AnnotationTool::ImageOverlay => {
-            let frame = Rect::from_center_size(c, Vec2::new(r * 1.7, r * 1.3));
-            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.circle_filled(Pos2::new(frame.min.x + r * 0.45, frame.min.y + r * 0.4), r * 0.16, color);
-            let mountain = vec![
-                Pos2::new(frame.min.x + r * 0.2, frame.max.y - r * 0.15),
-                Pos2::new(c.x, c.y),
-                Pos2::new(frame.max.x - r * 0.2, frame.max.y - r * 0.15),
-            ];
-            painter.add(egui::Shape::convex_polygon(mountain, color, Stroke::NONE));
-        }
-    }
+fn paint_rect_stroke(
+    window: &mut Window,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    stroke_w: f32,
+    color: Rgba,
+) {
+    let rect = Bounds::new(point(px(left), px(top)), size(px(width), px(height)));
+    window.paint_quad(quad(
+        rect,
+        px(radius),
+        rgba_u8(0, 0, 0, 0),
+        px(stroke_w),
+        color,
+        Default::default(),
+    ));
+}
+
+fn paint_circle_filled(window: &mut Window, cx: f32, cy: f32, radius: f32, color: Rgba) {
+    paint_rect_filled_center(window, cx, cy, radius * 2.0, radius * 2.0, radius, color);
+}
+
+fn paint_circle_stroke(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    color: Rgba,
+) {
+    paint_rect_stroke_center(
+        window,
+        cx,
+        cy,
+        radius * 2.0,
+        radius * 2.0,
+        radius,
+        stroke_w,
+        color,
+    );
 }

@@ -80,7 +80,7 @@ pub fn enable_per_monitor_dpi_awareness() {
     }
 }
 
-/// Extracts the Win32 `HWND` from an `eframe::CreationContext` or `eframe::Frame`.
+/// Extracts the Win32 `HWND` from any window handle source (such as `&mut gpui::Window`).
 pub fn extract_hwnd(handle_source: &impl HasWindowHandle) -> Option<isize> {
     let raw = handle_source.window_handle().ok()?.as_raw();
     match raw {
@@ -207,7 +207,7 @@ pub fn set_toolwindow_style(raw_hwnd: isize, toolwindow: bool) {
     }
 }
 
-/// Ensures the parked tray window is shown off-screen (`16x16` at `-32000,-32000`) and invalidates it so `App::update` runs.
+/// Ensures the parked tray window is shown off-screen (`16x16` at `-32000,-32000`) and invalidates it so the UI loop runs.
 pub fn wake_hidden_window_offscreen(raw_hwnd: isize) {
     park_hidden_window_offscreen(raw_hwnd);
     unsafe {
@@ -474,7 +474,7 @@ pub fn hide_window(raw_hwnd: isize) {
     }
 }
 
-/// Wakes a hidden `eframe` window without activating it so `App::update` processes background events.
+/// Wakes a hidden UI window without activating it so queued background events process immediately.
 pub fn wake_hidden_window(raw_hwnd: isize) {
     unsafe {
         let hwnd = to_hwnd(raw_hwnd);

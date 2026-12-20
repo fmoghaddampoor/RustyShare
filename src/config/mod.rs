@@ -6,7 +6,7 @@ pub mod i18n;
 pub mod settings;
 
 pub use hotkeys::{
-    egui_key_to_binding_name, parse_key_code, CustomWorkflow, HotkeyAction, HotkeyBinding,
+    gpui_key_to_binding_name, parse_key_code, CustomWorkflow, HotkeyAction, HotkeyBinding,
     HotkeySettings, HotkeyTaskOverride, WorkflowActionKind,
 };
 pub use i18n::{tr, UiLanguage};

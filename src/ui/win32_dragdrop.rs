@@ -175,7 +175,7 @@ impl Drop for DragGuard {
 }
 
 /// Starts a native Windows Explorer / Teams / Chrome OLE drag-and-drop operation on a dedicated STA thread
-/// so the main `eframe::App::update()` UI loop is never blocked or re-entered.
+/// so the main GPUI UI thread is never blocked or re-entered.
 pub fn start_external_file_drag(paths: &[PathBuf]) -> bool {
     let Some(first) = paths.iter().find(|p| p.exists()).cloned() else {
         log::warn!("Drag-out skipped: no existing file path in {:?}", paths);

@@ -1,39 +1,42 @@
-use crate::config::settings::{DialogPlacement, WindowLayout};
-use egui::{Context, InnerResponse, Pos2, Ui, Vec2, Window};
+//! Dialog geometry restoration and persistence relative to window work areas.
 
-/// Restores in-app geometry for a new session and records it after layout.
-pub(crate) fn show_dialog<R>(
-    ctx: &Context,
-    key: &str,
+use crate::config::settings::{DialogPlacement, WindowLayout};
+use crate::ui::geom::{Point2, Rect2, Vec2};
+
+/// Computes clamped dialog placement within `screen`, restoring `saved` bounds when valid.
+pub(crate) fn resolve_dialog_placement(
+    screen: Rect2,
     saved: Option<DialogPlacement>,
-    window: Window<'_>,
     default_size: Vec2,
-    content: impl FnOnce(&mut Ui) -> R,
-) -> (Option<InnerResponse<Option<R>>>, Option<DialogPlacement>) {
-    let screen = ctx.screen_rect();
-    let (position, size) = if let Some(saved) = saved.filter(is_valid) {
-        (Pos2::from(saved.position), Vec2::from(saved.content_size))
-    } else {
-        (screen.center() - default_size * 0.5, default_size)
+) -> DialogPlacement {
+    let screen_size = screen.size();
+    let max_size = Vec2 {
+        x: screen_size.x.max(1.0),
+        y: screen_size.y.max(1.0),
     };
-    let mut content_size = Vec2::ZERO;
-    let response = window
-        .id(egui::Id::new(("dialog-placement", key)))
-        .default_pos(position)
-        .default_size(size.min(screen.size()))
-        .constrain_to(screen)
-        .show(ctx, |ui| {
-            content_size = ui.available_size_before_wrap();
-            content(ui)
-        });
-    let placement = response
-        .as_ref()
-        .map(|response| DialogPlacement {
-            position: response.response.rect.min.into(),
-            content_size: content_size.into(),
-        })
-        .filter(is_valid);
-    (response, placement)
+    let (raw_pos, raw_size) = if let Some(saved) = saved.filter(is_valid) {
+        (Point2::from(saved.position), Vec2::from(saved.content_size))
+    } else {
+        let center = screen.center();
+        let pos = Point2 {
+            x: center.x - default_size.x * 0.5,
+            y: center.y - default_size.y * 0.5,
+        };
+        (pos, default_size)
+    };
+
+    let size = raw_size.min(max_size);
+    let max_x = (screen.max.x - size.x).max(screen.min.x);
+    let max_y = (screen.max.y - size.y).max(screen.min.y);
+    let pos = Point2 {
+        x: raw_pos.x.clamp(screen.min.x, max_x),
+        y: raw_pos.y.clamp(screen.min.y, max_y),
+    };
+
+    DialogPlacement {
+        position: pos.into(),
+        content_size: size.into(),
+    }
 }
 
 fn is_valid(placement: &DialogPlacement) -> bool {
@@ -44,6 +47,7 @@ fn is_valid(placement: &DialogPlacement) -> bool {
             .all(|value| value.is_finite() && *value > 0.0)
 }
 
+/// Persists updated dialog placement if it differs from the previously stored entry.
 pub(crate) fn remember_dialog(
     layout: &mut WindowLayout,
     key: &str,
@@ -73,32 +77,12 @@ mod tests {
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         let saved = loaded.window_layout.dialogs.get("about").copied();
 
-        let ctx = Context::default();
-        let mut recorded = None;
-        for _ in 0..3 {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Pos2::ZERO,
-                        Vec2::new(1200.0, 800.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    let (_, actual) = show_dialog(
-                        ctx,
-                        "about",
-                        saved,
-                        Window::new("About").collapsible(false),
-                        Vec2::new(420.0, 250.0),
-                        |ui| {
-                            ui.allocate_space(ui.available_size());
-                        },
-                    );
-                    recorded = actual;
-                },
-            );
-        }
-        assert_eq!(recorded, Some(placement));
+        let screen = Rect2::from_min_size(Point2::ZERO, Vec2 { x: 1200.0, y: 800.0 });
+        let restored = resolve_dialog_placement(
+            screen,
+            saved,
+            Vec2 { x: 420.0, y: 250.0 },
+        );
+        assert_eq!(restored, placement);
     }
 }
