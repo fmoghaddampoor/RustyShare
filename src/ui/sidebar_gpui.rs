@@ -9,7 +9,7 @@ use crate::ui::capture_overlay_gpui::CapturePurpose;
 use crate::ui::dashboard::DashboardView;
 use crate::ui::icons::{sidebar_icon, SidebarIcon};
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
-use crate::ui::widgets::styled_checkbox;
+use crate::ui::widgets::{help_tooltip, styled_checkbox};
 use gpui::{div, prelude::*, px, Context, ElementId, FontWeight, SharedString, Stateful};
 
 /// Runs a closure against the shared core entity and notifies observers.
@@ -59,8 +59,11 @@ fn sidebar_row(
     };
     let hover = palette.hover_bg;
     let border_hover = palette.card_border;
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -252,6 +255,7 @@ impl DashboardView {
             delay_row = delay_row.child(
                 div()
                     .id(SharedString::from(format!("sb-delay-{d}")))
+                    .tooltip(help_tooltip(palette, "sb-delay-"))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -348,6 +352,7 @@ impl DashboardView {
             col = col.child(
                 div()
                     .id("sb-stop-recording")
+                    .tooltip(help_tooltip(palette, "sb-stop-recording"))
                     .flex()
                     .items_center()
                     .justify_center()

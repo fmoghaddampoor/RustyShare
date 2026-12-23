@@ -40,6 +40,8 @@ pub mod sidebar_gpui;
 /// GPUI Settings page.
 pub mod settings_page;
 mod subject_mask;
+/// Tooltip texts that tell what each button does.
+pub mod button_help;
 /// Theme palettes (eight presets) and font registration.
 pub mod theme;
 /// Theme preset picker cards and gallery grid.

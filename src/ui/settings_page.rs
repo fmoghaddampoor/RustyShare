@@ -10,8 +10,8 @@ use crate::ui::dashboard::{card_section, page_header, setting_row, DashboardView
 use crate::ui::theme::{rgba_u8, AppPalette};
 use crate::ui::theme_picker::render_theme_gallery;
 use crate::ui::widgets::{
-    accent_button, body, chip_button, cycle_select, muted, slider_bar, status_badge, stepper,
-    styled_button, tab_button, toggle_switch,
+    accent_button, body, chip_button, cycle_select, muted, setting_stepper, setting_tooltip,
+    slider_bar, status_badge, styled_button, tab_button, toggle_switch, toggle_tooltip,
 };
 use crate::uploader::{UploaderProvider, UrlShortenerProvider, WatchFolderRule};
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, SharedString};
@@ -30,7 +30,7 @@ fn toggle_row(
         label,
         hint,
         palette,
-        toggle_switch(id, checked, palette).on_click(move |_, _, cx| {
+        toggle_switch(id, checked, palette).tooltip(toggle_tooltip(palette, checked, label, hint)).on_click(move |_, _, cx| {
             core_t.update(cx, |core, cx| {
                 mutate(core);
                 core.persist_settings();
@@ -57,9 +57,11 @@ pub(crate) fn stepper_row(
         label,
         hint,
         palette,
-        stepper(
+        setting_stepper(
             id_prefix,
             value,
+            label,
+            hint,
             palette,
             move |_, cx| {
                 core_d.update(cx, |core, cx| {
@@ -94,7 +96,7 @@ fn cycle_row(
         label,
         hint,
         palette,
-        cycle_select(id, value, palette).on_click(move |_, _, cx| {
+        cycle_select(id, value, palette).tooltip(setting_tooltip(palette, format!("Switch to the next option: {label}"), hint)).on_click(move |_, _, cx| {
             core_c.update(cx, |core, cx| {
                 on_cycle(core);
                 core.persist_settings();

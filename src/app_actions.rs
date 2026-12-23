@@ -16,7 +16,7 @@ use crate::config::{
     AppSettings, FilenameContext, ImageFormatSetting, TrayClickAction, WorkflowActionKind,
 };
 use crate::editor::rasterize_annotations;
-use crate::history::{HistoryEntry, MediaKind};
+use crate::history::{HistoryEntry, MediaKind, CLIPBOARD_ONLY_FILE_NAME};
 use crate::ipc::IpcResponse;
 use crate::logging::set_crash_breadcrumb;
 use crate::ocr::recognize_rgba_image;
@@ -345,7 +345,11 @@ impl RustyShareCore {
         self.restore_dashboard_after_overlay();
         match self.save_snapshot_image(&image, copy_to_clipboard, save_to_file) {
             Ok(entry) => {
-                self.set_status(format!("Saved {}", entry.file_name));
+                self.set_status(if entry.is_saved_to_file() {
+                    format!("Saved {}", entry.file_name)
+                } else {
+                    "Copied capture to the clipboard".to_string()
+                });
                 self.finish_snapshot_capture(entry, image, open_ed_final, stay_on_dashboard);
             }
             Err(err) => {
@@ -448,7 +452,7 @@ impl RustyShareCore {
             return;
         }
         if open_in_editor {
-            self.open_image_file_in_editor(&entry.file_path);
+            self.open_capture_in_editor(&entry, &image);
             self.show_capture_toast(&entry, &image);
             return;
         }
@@ -591,7 +595,7 @@ impl RustyShareCore {
         }
         if !save_file {
             return Ok(HistoryEntry::new(
-                PathBuf::from("clipboard.png"),
+                PathBuf::from(CLIPBOARD_ONLY_FILE_NAME),
                 None,
                 MediaKind::Image,
                 image.width(),
@@ -1062,6 +1066,15 @@ impl RustyShareCore {
                 log::error!("Failed to open image in editor {}: {err}", path.display());
                 self.set_status(format!("Failed to open image in editor: {err}"));
             }
+        }
+    }
+
+    /// Opens a capture in the editor, using its pixels when it was never saved to a file.
+    pub fn open_capture_in_editor(&mut self, entry: &HistoryEntry, image: &RgbaImage) {
+        if entry.is_saved_to_file() && entry.file_path.is_file() {
+            self.open_image_file_in_editor(&entry.file_path);
+        } else {
+            self.open_raw_image_in_editor(image.clone(), None);
         }
     }
 

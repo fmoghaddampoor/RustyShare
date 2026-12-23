@@ -241,6 +241,7 @@ pub fn theme_card(
 
     div()
         .id(id)
+        .tooltip(crate::ui::widgets::text_tooltip(palette, format!("Use the {} theme", preset.label())))
         .relative()
         .w(px(CARD_WIDTH))
         .h(px(CARD_HEIGHT))

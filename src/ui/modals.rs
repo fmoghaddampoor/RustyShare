@@ -474,7 +474,8 @@ impl DashboardView {
             let core_upload = self.core.clone();
             let core_pin = self.core.clone();
             let core_close = self.core.clone();
-            let edit_path = entry.file_path.clone();
+            let edit_entry = entry.clone();
+            let is_saved = entry.is_saved_to_file();
             let path_text = entry.file_path.to_string_lossy().to_string();
             let img_copy = image.clone();
             let img_pin = image.clone();
@@ -504,10 +505,9 @@ impl DashboardView {
                         .flex_wrap()
                         .gap(px(6.0))
                         .child(accent_button("after-edit", "Open in Editor", palette).on_click(move |_, _, cx| {
-                            let p = edit_path.clone();
                             core_edit.update(cx, |core, cx| {
                                 core.after_capture_menu = None;
-                                core.open_image_file_in_editor(&p);
+                                core.open_capture_in_editor(&edit_entry, &image);
                                 cx.notify();
                             });
                         }))
@@ -518,14 +518,14 @@ impl DashboardView {
                                 cx.notify();
                             });
                         }))
-                        .child(styled_button("after-path", "Copy Path", palette).on_click(move |_, _, cx| {
+                        .children(is_saved.then(|| styled_button("after-path", "Copy Path", palette).on_click(move |_, _, cx| {
                             let _ = copy_text_to_clipboard(&path_text);
                             core_path.update(cx, |core, cx| {
                                 core.set_status("Copied capture path to clipboard");
                                 cx.notify();
                             });
-                        }))
-                        .child(styled_button("after-upload", "Upload", palette).on_click(move |_, _, cx| {
+                        })))
+                        .children(is_saved.then(|| styled_button("after-upload", "Upload", palette).on_click(move |_, _, cx| {
                             let e = entry_upload.clone();
                             core_upload.update(cx, |core, cx| {
                                 core.after_capture_menu = None;
@@ -536,7 +536,7 @@ impl DashboardView {
                                 );
                                 cx.notify();
                             });
-                        }))
+                        })))
                         .child(styled_button("after-pin", "Pin to Screen", palette).on_click(move |_, _, cx| {
                             let img = img_pin.clone();
                             let title = entry_pin.file_name.clone();

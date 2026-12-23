@@ -8,11 +8,12 @@ use crate::editor::{
     StickerKind,
 };
 use crate::history::MediaFilter;
+use crate::ui::annotation_icons::{icon_chip, icon_label, AnnotationIcon};
 use crate::ui::dashboard::{page_header, DashboardView};
 use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use crate::ui::widgets::{
-    accent_button, chip_button, muted, status_badge, stepper, styled_button,
+    accent_button, muted, status_badge, stepper, text_tooltip, styled_button,
 };
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Corners, Hsla,
@@ -81,6 +82,10 @@ pub const EDITOR_COLORS: &[[u8; 4]] = &[
     [255, 255, 255, 255],
     [17, 24, 39, 255],
 ];
+
+/// Tooltip names of [`EDITOR_COLORS`], in the same order.
+pub const EDITOR_COLOR_NAMES: [&str; EDITOR_COLORS.len()] =
+    ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black"];
 
 /// Editor session stored in [`RustyShareCore`] while the Editor page is open.
 pub struct EditorSession {
@@ -617,7 +622,7 @@ impl DashboardView {
             .flex_wrap()
             .gap(px(5.0))
             .child(
-                accent_button("editor-save", "Save", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-save", AnnotationIcon::Save, "Save the edited image, replacing the original file", true, true, palette).on_click(move |_, _, cx| {
                     let mut need_dialog = false;
                     let mut saved_ok = false;
                     let mut err_msg: Option<String> = None;
@@ -667,7 +672,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-save-as", "Save As...", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-save-as", AnnotationIcon::SaveAs, "Save the edited image as a new file", false, true, palette).on_click(move |_, _, cx| {
                     let core_save_as = core_save_as.clone();
                     let dialog = rfd::FileDialog::new()
                         .add_filter("PNG", &["png"])
@@ -692,7 +697,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-copy", "Copy Image", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-copy", AnnotationIcon::Copy, "Copy the edited image to the clipboard", false, true, palette).on_click(move |_, _, cx| {
                     let mut ok = false;
                     core_copy.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_ref() {
@@ -709,7 +714,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-to-history", "Add to History", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-to-history", AnnotationIcon::AddToHistory, "Save the edited image as a new item in History", false, true, palette).on_click(move |_, _, cx| {
                     let mut flat_opt = None;
                     core_history.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_ref() {
@@ -726,7 +731,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-undo", "Undo", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-undo", AnnotationIcon::Undo, "Undo the last change", false, true, palette).on_click(move |_, _, cx| {
                     core_undo.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             if ed.doc.undo() {
@@ -738,7 +743,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-redo", "Redo", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-redo", AnnotationIcon::Redo, "Repeat the change that was undone", false, true, palette).on_click(move |_, _, cx| {
                     core_redo.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             if ed.doc.redo() {
@@ -750,7 +755,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-clear", "Clear Annotations", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-clear", AnnotationIcon::ClearAll, "Remove all annotations from the image", false, true, palette).on_click(move |_, _, cx| {
                     core_clear.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.clear_annotations();
@@ -761,7 +766,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                styled_button("editor-del-selected", "Delete Selected", palette).on_click(move |_, _, cx| {
+                icon_chip("editor-del-selected", AnnotationIcon::Delete, "Delete the selected annotation", false, true, palette).on_click(move |_, _, cx| {
                     core_del_sel.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             if ed.doc.delete_selected() {
@@ -773,7 +778,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                chip_button("editor-rot-cw", "Rotate ↻", palette, false).on_click(move |_, _, cx| {
+                icon_chip("editor-rot-cw", AnnotationIcon::RotateClockwise, "Turn the image 90° to the right", false, true, palette).on_click(move |_, _, cx| {
                     core_rot_cw.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.rotate_90_cw();
@@ -784,7 +789,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                chip_button("editor-rot-ccw", "Rotate ↺", palette, false).on_click(move |_, _, cx| {
+                icon_chip("editor-rot-ccw", AnnotationIcon::RotateCounterclockwise, "Turn the image 90° to the left", false, true, palette).on_click(move |_, _, cx| {
                     core_rot_ccw.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.rotate_90_ccw();
@@ -795,7 +800,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                chip_button("editor-flip-h", "Flip H", palette, false).on_click(move |_, _, cx| {
+                icon_chip("editor-flip-h", AnnotationIcon::FlipHorizontal, "Mirror the image left to right", false, true, palette).on_click(move |_, _, cx| {
                     core_flip_h.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.flip_horizontal();
@@ -806,7 +811,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                chip_button("editor-flip-v", "Flip V", palette, false).on_click(move |_, _, cx| {
+                icon_chip("editor-flip-v", AnnotationIcon::FlipVertical, "Mirror the image top to bottom", false, true, palette).on_click(move |_, _, cx| {
                     core_flip_v.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.flip_vertical();
@@ -817,7 +822,7 @@ impl DashboardView {
                 }),
             )
             .child(
-                chip_button("editor-autocrop", "Auto Crop", palette, false).on_click(move |_, _, cx| {
+                icon_chip("editor-autocrop", AnnotationIcon::AutoCrop, "Cut away the plain borders around the image", false, true, palette).on_click(move |_, _, cx| {
                     core_autocrop.update(cx, |core, cx| {
                         if let Some(ed) = core.editor.as_mut() {
                             ed.doc.auto_crop(18);
@@ -827,7 +832,7 @@ impl DashboardView {
                     });
                 }),
             )
-            .child(chip_button("editor-zoom-out", "−", palette, false).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-zoom-out", AnnotationIcon::ZoomOut, "Show the image smaller", false, true, palette).on_click(move |_, _, cx| {
                 core_zoom_out.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.zoom = (ed.zoom - 0.25).max(0.25);
@@ -836,7 +841,7 @@ impl DashboardView {
                 });
             }))
             .child(muted(format!("{:.0}%", zoom * 100.0), palette))
-            .child(chip_button("editor-zoom-in", "+", palette, false).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-zoom-in", AnnotationIcon::ZoomIn, "Show the image larger", false, true, palette).on_click(move |_, _, cx| {
                 core_zoom_in.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.zoom = (ed.zoom + 0.25).min(4.0);
@@ -844,7 +849,7 @@ impl DashboardView {
                     cx.notify();
                 });
             }))
-            .child(chip_button("editor-zoom-fit", "Fit", palette, zoom == 1.0).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-zoom-fit", AnnotationIcon::ZoomFit, "Show the whole image in the window", zoom == 1.0, true, palette).on_click(move |_, _, cx| {
                 core_zoom_fit.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.zoom = 1.0;
@@ -860,11 +865,13 @@ impl DashboardView {
             let target = *t;
             let active = tool == target;
             tool_row = tool_row.child(
-                chip_button(
-                    gpui::SharedString::from(format!("editor-tool-{:?}", target)),
-                    target.short_icon(),
-                    palette,
+                icon_chip(
+                    format!("editor-tool-{:?}", target),
+                    AnnotationIcon::Tool(target),
+                    target.description(),
                     active,
+                    true,
+                    palette,
                 )
                 .on_click(move |_, _, cx| {
                     core_tool.update(cx, |core, cx| {
@@ -888,6 +895,7 @@ impl DashboardView {
             color_row = color_row.child(
                 div()
                     .id(gpui::SharedString::from(format!("editor-color-{idx}")))
+                    .tooltip(text_tooltip(palette, format!("Draw in {}", EDITOR_COLOR_NAMES[idx].to_lowercase())))
                     .size(px(20.0))
                     .rounded_sm()
                     .bg(rgb_u8(col[0], col[1], col[2]))
@@ -921,7 +929,7 @@ impl DashboardView {
             .items_center()
             .flex_wrap()
             .gap(px(8.0))
-            .child(muted("Stroke", palette))
+            .child(icon_label("editor-stroke-icon", AnnotationIcon::StrokeWidth, "Line width", palette))
             .child(stepper(
                 "editor-sw",
                 format!("{:.0}", style.stroke_width),
@@ -943,7 +951,7 @@ impl DashboardView {
                     });
                 },
             ))
-            .child(muted("Font", palette))
+            .child(icon_label("editor-font-icon", AnnotationIcon::Tool(AnnotationTool::Text), "Text size", palette))
             .child(stepper(
                 "editor-fs",
                 format!("{:.0}", style.font_size),
@@ -965,7 +973,7 @@ impl DashboardView {
                     });
                 },
             ))
-            .child(chip_button("editor-bold", "Bold", palette, style.bold).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-bold", AnnotationIcon::Bold, "Write new text in bold", style.bold, true, palette).on_click(move |_, _, cx| {
                 core_bold.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.style.bold = !ed.style.bold;
@@ -973,7 +981,7 @@ impl DashboardView {
                     cx.notify();
                 });
             }))
-            .child(chip_button("editor-italic", "Italic", palette, style.italic).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-italic", AnnotationIcon::Italic, "Write new text in italics", style.italic, true, palette).on_click(move |_, _, cx| {
                 core_italic.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.style.italic = !ed.style.italic;
@@ -981,7 +989,7 @@ impl DashboardView {
                     cx.notify();
                 });
             }))
-            .child(chip_button("editor-shadow", "Shadow", palette, style.drop_shadow).on_click(move |_, _, cx| {
+            .child(icon_chip("editor-shadow", AnnotationIcon::Shadow, "Put a shadow behind new text", style.drop_shadow, true, palette).on_click(move |_, _, cx| {
                 core_shadow.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.style.drop_shadow = !ed.style.drop_shadow;
@@ -990,7 +998,7 @@ impl DashboardView {
                 });
             }))
             .child(
-                chip_button("editor-sticker", format!("Sticker: {}", style.sticker_kind.label()), palette, false)
+                icon_chip("editor-sticker", AnnotationIcon::Sticker(style.sticker_kind), "Switch to the next sticker and place it with a click", false, true, palette)
                     .on_click(move |_, _, cx| {
                         core_sticker.update(cx, |core, cx| {
                             if let Some(ed) = core.editor.as_mut() {
@@ -1004,7 +1012,7 @@ impl DashboardView {
                     }),
             )
             .child(
-                chip_button("editor-step-style", format!("Step: {}", style.step_style.label()), palette, false)
+                icon_chip("editor-step-style", AnnotationIcon::Step(style.step_style), "Switch step badges between 1, 2, 3 and A, B, C and a, b, c", false, true, palette)
                     .on_click(move |_, _, cx| {
                         core_step.update(cx, |core, cx| {
                             if let Some(ed) = core.editor.as_mut() {
@@ -1017,7 +1025,7 @@ impl DashboardView {
                     }),
             )
             .child(
-                chip_button("editor-cutout-style", format!("Cutout: {}", style.cutout_style.label()), palette, false)
+                icon_chip("editor-cutout-style", AnnotationIcon::Cutout(style.cutout_style), "Switch the edge of a cut-out between dashed, zigzag and wave", false, true, palette)
                     .on_click(move |_, _, cx| {
                         core_cutout.update(cx, |core, cx| {
                             if let Some(ed) = core.editor.as_mut() {
@@ -1031,11 +1039,13 @@ impl DashboardView {
                     }),
             )
             .child(
-                chip_button(
+                icon_chip(
                     "editor-pick-overlay",
-                    if has_pending_overlay { "Overlay Image: Ready" } else { "Overlay Image..." },
-                    palette,
+                    AnnotationIcon::Tool(AnnotationTool::ImageOverlay),
+                    if has_pending_overlay { "Click in the picture to place the chosen image" } else { "Choose an image to place on this picture" },
                     has_pending_overlay,
+                    true,
+                    palette,
                 )
                 .on_click(move |_, _, cx| {
                     let core_overlay_pick = core_overlay_pick.clone();

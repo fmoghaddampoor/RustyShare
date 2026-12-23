@@ -3,6 +3,7 @@
 use crate::app::RustyShareCore;
 use crate::capture::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::ui::gpui_image::rgba_to_render_image;
+use crate::ui::widgets::help_tooltip;
 use crate::ui::theme::AppPalette;
 use gpui::{
     div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, ObjectFit,
@@ -57,6 +58,7 @@ impl PinnedSnipView {
         let fg = palette.text_primary;
         div()
             .id(id)
+            .tooltip(help_tooltip(palette, id))
             .px(px(6.0))
             .py(px(2.0))
             .rounded_sm()
@@ -137,6 +139,7 @@ impl Render for PinnedSnipView {
                             .child(
                                 div()
                                     .id("pin-close")
+                                    .tooltip(help_tooltip(&palette, "pin-close"))
                                     .flex()
                                     .items_center()
                                     .justify_center()

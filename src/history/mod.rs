@@ -66,6 +66,9 @@ impl MediaFilter {
     }
 }
 
+/// Stand-in file name of a capture that was copied without saving it to a file.
+pub const CLIPBOARD_ONLY_FILE_NAME: &str = "clipboard.png";
+
 /// Single capture record stored in the persistent history catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -90,6 +93,11 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    /// Tells whether the capture has a file, or only went to the clipboard.
+    pub fn is_saved_to_file(&self) -> bool {
+        self.file_path != Path::new(CLIPBOARD_ONLY_FILE_NAME)
+    }
+
     /// Builds a new `HistoryEntry` with a fresh UUID and current file size if present.
     pub fn new(
         file_path: PathBuf,
@@ -532,5 +540,17 @@ impl HistoryStore {
             self.save()?;
         }
         Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod clipboard_only_tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_capture_is_not_treated_as_a_saved_file() {
+        let entry_at = |path: &str| HistoryEntry::new(PathBuf::from(path), None, MediaKind::Image, 8, 8, None);
+        assert!(!entry_at(CLIPBOARD_ONLY_FILE_NAME).is_saved_to_file());
+        assert!(entry_at("C:/Shots/clipboard.png").is_saved_to_file());
     }
 }

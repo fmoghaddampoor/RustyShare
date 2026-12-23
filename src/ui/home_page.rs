@@ -5,7 +5,7 @@ use crate::config::HotkeyAction;
 use crate::ui::dashboard::DashboardView;
 use crate::ui::icons::{sidebar_icon, SidebarIcon};
 use crate::ui::theme::{rgb_u8, AppPalette};
-use crate::ui::widgets::styled_button;
+use crate::ui::widgets::{help_tooltip, styled_button, text_tooltip};
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 
 impl DashboardView {
@@ -95,6 +95,7 @@ impl DashboardView {
             let core_trigger = self.core.clone();
             let action_button = div()
                 .id(SharedString::from(format!("home-action-{action:?}")))
+                .tooltip(text_tooltip(palette, action.description()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -194,6 +195,7 @@ impl DashboardView {
                     .child(
                         div()
                             .id("home-view-history")
+                            .tooltip(help_tooltip(palette, "home-view-history"))
                             .flex()
                             .items_center()
                             .justify_center()

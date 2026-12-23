@@ -2,7 +2,9 @@
 
 use crate::app::RustyShareCore;
 use crate::recording::RecordingMode;
+use crate::ui::button_help::button_help;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
+use crate::ui::widgets::help_tooltip;
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window,
     WindowControlArea,
@@ -18,6 +20,7 @@ fn format_elapsed(elapsed_secs: f64) -> String {
 pub struct RecordingHudView {
     core: Entity<RustyShareCore>,
     focus_handle: FocusHandle,
+    hovered_button_help: Option<&'static str>,
     _sub: Subscription,
 }
 
@@ -28,6 +31,7 @@ impl RecordingHudView {
         Self {
             core,
             focus_handle: cx.focus_handle(),
+            hovered_button_help: None,
             _sub: sub,
         }
     }
@@ -40,7 +44,8 @@ impl RecordingHudView {
         bg: gpui::Rgba,
         fg: gpui::Rgba,
         on_click: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let hover = palette.hover_bg;
         div()
             .id(id)
@@ -56,6 +61,14 @@ impl RecordingHudView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(move |_, window, cx| on_click(window, cx))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered_button_help = button_help(id);
+                } else if this.hovered_button_help == button_help(id) {
+                    this.hovered_button_help = None;
+                }
+                cx.notify();
+            }))
             .child(label.into())
     }
 }
@@ -128,6 +141,7 @@ impl Render for RecordingHudView {
                 .child(
                     div()
                         .id("hud-countdown-cancel")
+                        .tooltip(help_tooltip(&palette, "hud-countdown-cancel"))
                         .mt(px(2.0))
                         .px(px(10.0))
                         .py(px(3.0))
@@ -210,10 +224,13 @@ impl Render for RecordingHudView {
                     )
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(if self.hovered_button_help.is_some() { 11.5 } else { 15.0 }))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
-                            .child(if stopping {
+                            // This bar is too low for a tooltip, so the timer's place explains the button.
+                            .child(if let Some(button_help) = self.hovered_button_help {
+                                button_help.to_string()
+                            } else if stopping {
                                 "Saving...".to_string()
                             } else if mode == Some(RecordingMode::Video) && elapsed_secs <= 0.0 {
                                 // A hardware encoder can take seconds to open; nothing is captured yet.
@@ -250,7 +267,7 @@ impl Render for RecordingHudView {
                                     }
                                     cx.notify();
                                 });
-                            }),
+                            }, cx),
                         )
                     })
                     .when(!is_gif, |d| {
@@ -267,7 +284,7 @@ impl Render for RecordingHudView {
                                     }
                                     cx.notify();
                                 });
-                            }),
+                            }, cx),
                         )
                     })
                     .child(self.action_button(
@@ -288,6 +305,7 @@ impl Render for RecordingHudView {
                                 cx.notify();
                             });
                         },
+                        cx,
                     ))
                     .child(self.action_button(
                         "hud-stop",
@@ -301,6 +319,7 @@ impl Render for RecordingHudView {
                                 cx.notify();
                             });
                         },
+                        cx,
                     )),
             )
     }

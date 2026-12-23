@@ -1,6 +1,7 @@
 //! Reusable GPUI controls, tooltips, and single-line text input for RustyShare.
 
 use crate::ui::icons::{sidebar_icon, SidebarIcon};
+use crate::ui::button_help::button_help;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, relative, size, AnyView, App, Bounds,
@@ -842,7 +843,8 @@ impl Render for UsageTooltipView {
             .gap(px(2.0))
             .px(px(10.0))
             .py(px(6.0))
-            .max_w(px(300.0))
+            // Wrapped text would be measured as a single line and spill out of the box.
+            .whitespace_nowrap()
             .rounded_md()
             .bg(self.palette.card_header_bg)
             .border_1()
@@ -882,6 +884,52 @@ pub fn usage_tooltip(
     .into()
 }
 
+/// Tooltip callback showing one line of text, for `.tooltip(...)`.
+pub fn text_tooltip(
+    palette: &AppPalette,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let palette = palette.clone();
+    let text = text.into();
+    move |_window, cx| usage_tooltip(&palette, text.clone(), "", cx)
+}
+
+/// Tooltip callback telling what the button with this id does (see `button_help`).
+pub fn help_tooltip(
+    palette: &AppPalette,
+    id: impl Into<ElementId>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let palette = palette.clone();
+    let id = id.into();
+    move |_window, cx| {
+        let description = button_help(&id.to_string()).unwrap_or_default();
+        usage_tooltip(&palette, description, "", cx)
+    }
+}
+
+/// Tooltip callback for a setting's control: what a click does, then what the setting is for.
+pub fn setting_tooltip(
+    palette: &AppPalette,
+    action: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let palette = palette.clone();
+    let action = action.into();
+    let hint = hint.into();
+    move |_window, cx| usage_tooltip(&palette, action.clone(), hint.clone(), cx)
+}
+
+/// Tooltip callback for an on/off switch, naming the setting that a click changes.
+pub fn toggle_tooltip(
+    palette: &AppPalette,
+    is_on: bool,
+    setting_name: &'static str,
+    hint: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let action = if is_on { "Turn off" } else { "Turn on" };
+    setting_tooltip(palette, format!("{action}: {setting_name}"), hint)
+}
+
 /// Secondary button styled with the theme's control surface and border tokens.
 /// Matches the original egui button metrics: 13px label, 10x5 padding, 6px radius, 26px height.
 pub fn styled_button(
@@ -893,8 +941,11 @@ pub fn styled_button(
     let hover = palette.hover_bg;
     let border = palette.button_border();
     let accent = palette.accent;
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .justify_center()
@@ -920,8 +971,11 @@ pub fn accent_button(
     let bg = palette.accent;
     let hover = palette.accent_hover();
     let border = palette.button_border();
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .justify_center()
@@ -947,8 +1001,11 @@ pub fn danger_button(
     let bg = palette.danger;
     let hover = brighten_rgba(palette.danger, 14.0);
     let border = palette.button_border();
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .justify_center()
@@ -1109,8 +1166,11 @@ pub fn styled_checkbox(
             )
         });
 
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     let mut row = div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -1151,8 +1211,11 @@ pub fn slider_bar(
     let cb_down = Rc::clone(&on_change_rc);
     let cb_move = Rc::clone(&on_change_rc);
 
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .w_full()
@@ -1244,8 +1307,11 @@ pub fn tab_button(
     } else {
         palette.text_primary
     };
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .px(px(10.0))
@@ -1429,17 +1495,33 @@ pub fn stepper(
     on_dec: impl Fn(&mut Window, &mut App) + 'static,
     on_inc: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
-    let dec = mini_icon_button(
+    let value_name = button_help(id_prefix).unwrap_or_default();
+    setting_stepper(id_prefix, value_label, value_name, "", palette, on_dec, on_inc)
+}
+
+/// Stepper whose tooltips name the value it changes and explain what the value is for.
+pub fn setting_stepper(
+    id_prefix: &'static str,
+    value_label: impl Into<SharedString>,
+    value_name: &'static str,
+    hint: &'static str,
+    palette: &AppPalette,
+    on_dec: impl Fn(&mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let dec = plain_mini_icon_button(
         SharedString::from(format!("{id_prefix}-dec")),
         "−",
         palette,
     )
+    .tooltip(setting_tooltip(palette, format!("Decrease: {value_name}"), hint))
     .on_click(move |_, window, cx| on_dec(window, cx));
-    let inc = mini_icon_button(
+    let inc = plain_mini_icon_button(
         SharedString::from(format!("{id_prefix}-inc")),
         "+",
         palette,
     )
+    .tooltip(setting_tooltip(palette, format!("Increase: {value_name}"), hint))
     .on_click(move |_, window, cx| on_inc(window, cx));
     div()
         .flex()
@@ -1457,8 +1539,19 @@ pub fn stepper(
         .child(inc)
 }
 
-/// Small square button showing a single glyph, used by steppers and compact toolbars.
+/// Small square button showing a single glyph, used by compact toolbars.
 pub fn mini_icon_button(
+    id: impl Into<ElementId>,
+    glyph: impl Into<SharedString>,
+    palette: &AppPalette,
+) -> Stateful<Div> {
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
+    plain_mini_icon_button(id, glyph, palette).tooltip(tooltip)
+}
+
+/// `mini_icon_button` without a tooltip.
+fn plain_mini_icon_button(
     id: impl Into<ElementId>,
     glyph: impl Into<SharedString>,
     palette: &AppPalette,
@@ -1498,8 +1591,11 @@ pub fn chip_button(
     } else {
         palette.text_primary
     };
+    let id = id.into();
+    let tooltip = help_tooltip(palette, id.clone());
     div()
         .id(id)
+        .tooltip(tooltip)
         .flex()
         .items_center()
         .justify_center()

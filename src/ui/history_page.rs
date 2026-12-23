@@ -8,8 +8,8 @@ use crate::ui::dashboard::{page_header, DashboardView};
 use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use crate::ui::widgets::{
-    accent_button, chip_button, danger_button, mini_icon_button, muted, status_badge,
-    styled_button, tab_button,
+    accent_button, chip_button, danger_button, help_tooltip, mini_icon_button, muted,
+    status_badge, styled_button, tab_button,
 };
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, Stateful};
 use std::sync::Arc;
@@ -754,6 +754,7 @@ impl DashboardView {
                                 .child(
                                     div()
                                         .id(gpui::SharedString::from(format!("hist-check-{}", entry.id)))
+                                        .tooltip(help_tooltip(palette, "hist-check-"))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -872,6 +873,7 @@ impl DashboardView {
                     row = row.child(
                         div()
                             .id(gpui::SharedString::from(format!("hist-lcheck-{}", entry.id)))
+                            .tooltip(help_tooltip(palette, "hist-lcheck-"))
                             .flex()
                             .items_center()
                             .justify_center()

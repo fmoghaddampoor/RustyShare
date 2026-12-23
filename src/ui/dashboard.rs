@@ -354,6 +354,7 @@ impl DashboardView {
         let tip_palette_theme = palette.clone();
         let tip_palette_about = palette.clone();
         let tip_palette_close = palette.clone();
+        let close_to_tray = self.core.read(cx).settings.close_to_tray;
 
         let theme_summary = format!(
             "Theme: {} — {}",
@@ -539,8 +540,8 @@ impl DashboardView {
                         .tooltip(move |_window, cx| {
                             usage_tooltip(
                                 &tip_palette_min,
-                                "Minimize to System Tray",
-                                "Hides the dashboard to the Windows notification area tray icon.",
+                                "Minimize",
+                                "Shrinks the window to the taskbar.",
                                 cx,
                             )
                         })
@@ -589,8 +590,16 @@ impl DashboardView {
                             .tooltip(move |_window, cx| {
                                 usage_tooltip(
                                     &tip_palette_close,
-                                    "Close Window (Hide to System Tray)",
-                                    "Minimizes to tray and keeps global hotkeys active. Use tray -> Exit to quit.",
+                                    if close_to_tray {
+                                        "Close the window"
+                                    } else {
+                                        "Quit RustyShare"
+                                    },
+                                    if close_to_tray {
+                                        "RustyShare stays in the tray and its hotkeys keep working. To quit, use Exit in the tray menu."
+                                    } else {
+                                        "Closes the window and turns off the hotkeys."
+                                    },
                                     cx,
                                 )
                             })

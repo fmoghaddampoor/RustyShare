@@ -4,6 +4,7 @@ use crate::app::{DashboardPage, RustyShareCore, ToastData};
 use crate::capture::{copy_file_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::history::MediaFilter;
 use crate::ui::gpui_image::rgba_to_render_image;
+use crate::ui::widgets::text_tooltip;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use gpui::{
     div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, ObjectFit, Render,
@@ -69,6 +70,7 @@ impl CaptureToastView {
         label: &'static str,
         palette: &AppPalette,
         accent: bool,
+        tooltip: &'static str,
         on_click: impl Fn(&mut Window, &mut App) + 'static,
     ) -> impl IntoElement {
         let hover = if accent {
@@ -98,6 +100,7 @@ impl CaptureToastView {
             .text_color(fg)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
+            .tooltip(text_tooltip(palette, tooltip))
             .on_click(move |_, window, cx| on_click(window, cx))
             .child(label)
     }
@@ -116,9 +119,10 @@ impl Render for CaptureToastView {
         let core_path = self.core.clone();
         let core_upload = self.core.clone();
         let image_for_pin = Arc::clone(&self.raw_image);
+        let image_for_edit = Arc::clone(&self.raw_image);
         let entry_for_edit = entry.clone();
+        let is_saved = entry.is_saved_to_file();
         let entry_for_path = entry.clone();
-        let entry_for_open = entry.clone();
         let entry_for_upload = entry.clone();
         let _ = self.toast_id;
 
@@ -176,14 +180,14 @@ impl Render for CaptureToastView {
                                     .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child("Capture saved"),
+                                    .child(if is_saved { "Capture saved" } else { "Copied to clipboard" }),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(palette.text_secondary)
                                     .overflow_hidden()
-                                    .child(entry.file_name.clone()),
+                                    .child(if is_saved { entry.file_name.clone() } else { "Not saved to a file".into() }),
                             )
                             .child(
                                 div()
@@ -216,38 +220,38 @@ impl Render for CaptureToastView {
                     .gap(px(5.0))
                     .px(px(10.0))
                     .pb(px(10.0))
-                    .child(self.chip("toast-open", "Open", &palette, true, move |window, cx| {
+                    .children(is_saved.then(|| self.chip("toast-open", "Open", &palette, true, "Open History, where this capture is listed", move |window, cx| {
                         core_open.update(cx, |core, cx| {
                             core.dismiss_capture_toast();
                             core.show_dashboard(DashboardPage::History(MediaFilter::All));
                             cx.notify();
                         });
                         window.remove_window();
-                    }))
-                    .child(self.chip("toast-edit", "Edit", &palette, false, move |window, cx| {
+                    })))
+                    .child(self.chip("toast-edit", "Edit", &palette, false, "Open this capture in the image editor", move |window, cx| {
                         core_edit.update(cx, |core, cx| {
                             core.dismiss_capture_toast();
-                            core.open_image_file_in_editor(&entry_for_edit.file_path);
+                            core.open_capture_in_editor(&entry_for_edit, &image_for_edit);
                             cx.notify();
                         });
                         window.remove_window();
                     }))
-                    .child(self.chip("toast-copy-img", "Copy Image", &palette, false, move |_, cx| {
+                    .child(self.chip("toast-copy-img", "Copy Image", &palette, false, "Copy this image to the clipboard", move |_, cx| {
                         let _ = copy_image_to_clipboard(&raw_image);
                         core_copy.update(cx, |core, cx| {
                             core.set_status("Copied captured image to clipboard");
                             cx.notify();
                         });
                     }))
-                    .child(self.chip("toast-copy-path", "Copy Path", &palette, false, move |_, cx| {
+                    .children(is_saved.then(|| self.chip("toast-copy-path", "Copy Path", &palette, false, "Copy the file and its path to the clipboard", move |_, cx| {
                         let _ = copy_file_to_clipboard(&entry_for_path.file_path);
                         let _ = copy_text_to_clipboard(&entry_for_path.file_path.to_string_lossy());
                         core_path.update(cx, |core, cx| {
                             core.set_status("Copied screenshot file and path to clipboard");
                             cx.notify();
                         });
-                    }))
-                    .child(self.chip("toast-pin", "Pin", &palette, false, move |window, cx| {
+                    })))
+                    .child(self.chip("toast-pin", "Pin", &palette, false, "Keep this image on top of other windows", move |window, cx| {
                         core_pin.update(cx, |core, cx| {
                             core.dismiss_capture_toast();
                             core.pin_image((*image_for_pin).clone(), entry.file_name.clone());
@@ -255,7 +259,7 @@ impl Render for CaptureToastView {
                         });
                         window.remove_window();
                     }))
-                    .child(self.chip("toast-upload", "Upload", &palette, false, move |_, cx| {
+                    .children(is_saved.then(|| self.chip("toast-upload", "Upload", &palette, false, "Upload this file", move |_, cx| {
                         core_upload.update(cx, |core, cx| {
                             core.spawn_upload_job(
                                 entry_for_upload.id.clone(),
@@ -264,8 +268,8 @@ impl Render for CaptureToastView {
                             );
                             cx.notify();
                         });
-                    }))
-                    .child(self.chip("toast-close", "Close", &palette, false, move |window, cx| {
+                    })))
+                    .child(self.chip("toast-close", "Close", &palette, false, "Close this notification; the capture is kept", move |window, cx| {
                         core_close.update(cx, |core, cx| {
                             core.dismiss_capture_toast();
                             cx.notify();

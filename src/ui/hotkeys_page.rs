@@ -9,6 +9,7 @@ use crate::ui::dashboard::{card_section, page_header, setting_row, DashboardView
 use crate::ui::theme::{rgba_u8, AppPalette};
 use crate::ui::widgets::{
     accent_button, body, chip_button, muted, status_badge, stepper, styled_button, toggle_switch,
+    toggle_tooltip,
 };
 use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight};
 
@@ -93,6 +94,7 @@ impl DashboardView {
                     checked,
                     palette,
                 )
+                .tooltip(toggle_tooltip(palette, checked, label, hint))
                 .on_click(move |_, window, cx| on_click(window, cx)),
             )
         };
@@ -114,7 +116,9 @@ impl DashboardView {
                 "Enable task override",
                 "Apply the options below when this hotkey fires",
                 palette,
-                toggle_switch("hk-ov-enabled", enabled, palette).on_click({
+                toggle_switch("hk-ov-enabled", enabled, palette)
+                    .tooltip(toggle_tooltip(palette, enabled, "Task override", "Use the options below when this hotkey fires"))
+                    .on_click({
                     let view_core = self.core.clone();
                     let t = t_enable.clone();
                     move |_, _, cx| {

@@ -11,12 +11,12 @@ use crate::editor::{
     format_step_value, rasterize_annotations, Annotation, AnnotationStyle, AnnotationTool,
     EditorDocument, StepStyle, StickerKind,
 };
-use crate::ui::annotation_icons::{annotation_icon, AnnotationIcon};
+use crate::ui::annotation_icons::{icon_chip, icon_label, AnnotationIcon};
 use crate::ui::annotation_preview::AnnotationPreview;
-use crate::ui::editor_page::{build_annotation_from_drag, EDITOR_COLORS};
+use crate::ui::editor_page::{build_annotation_from_drag, EDITOR_COLORS, EDITOR_COLOR_NAMES};
 use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::{mix, rgb_u8, rgba_u8, AppPalette};
-use crate::ui::widgets::{chip_button, stepper, styled_checkbox, usage_tooltip, TextInput};
+use crate::ui::widgets::{stepper, text_tooltip, TextInput};
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, App, BorderStyle, Bounds, Context,
     Corners, CursorStyle, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
@@ -102,6 +102,16 @@ impl RegionShape {
             RegionShape::Ellipse => "Ellipse region",
             RegionShape::Freehand => "Freehand region",
             RegionShape::Polygon => "Polygon region",
+        }
+    }
+
+    /// Tells how to select a region with this shape.
+    pub fn description(self) -> &'static str {
+        match self {
+            RegionShape::Rectangle => "Select a rectangle: drag from corner to corner",
+            RegionShape::Ellipse => "Select an ellipse: drag from corner to corner",
+            RegionShape::Freehand => "Select any shape: draw around it with the mouse",
+            RegionShape::Polygon => "Select a polygon: click each corner",
         }
     }
 
@@ -1055,6 +1065,7 @@ impl CaptureOverlayView {
                     "ov-save", "Save", palette, rgb_u8(22, 163, 74), rgb_u8(21, 128, 61), white,
                     rgb_u8(34, 180, 88), 68.0, 30.0, true,
                 )
+                .tooltip(text_tooltip(palette, "Save the region as a file and copy it (Enter)"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     let target = this.selection.unwrap_or(this.anchor_monitor);
@@ -1064,6 +1075,7 @@ impl CaptureOverlayView {
                     "ov-copy", "Copy", palette, palette.accent, palette.accent, white,
                     palette.accent_hover(), 56.0, 30.0, false,
                 )
+                .tooltip(text_tooltip(palette, "Copy the region to the clipboard without saving a file (Ctrl+C)"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     let target = this.selection.unwrap_or(this.anchor_monitor);
@@ -1073,6 +1085,7 @@ impl CaptureOverlayView {
                     "ov-pin", "Pin", palette, palette.card_bg, palette.card_border,
                     palette.text_primary, palette.hover_bg, 42.0, 30.0, false,
                 )
+                .tooltip(text_tooltip(palette, "Keep the region as an image on top of other windows"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     let target = this.selection.unwrap_or(this.anchor_monitor);
@@ -1082,6 +1095,7 @@ impl CaptureOverlayView {
                     "ov-ocr", "OCR", palette, palette.card_bg, palette.card_border,
                     palette.text_primary, palette.hover_bg, 46.0, 30.0, false,
                 )
+                .tooltip(text_tooltip(palette, "Turn the text in the region into editable text"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     let target = this.selection.unwrap_or(this.anchor_monitor);
@@ -1091,6 +1105,7 @@ impl CaptureOverlayView {
                     "ov-cancel", "Cancel", palette, palette.card_bg, palette.card_border,
                     palette.text_primary, palette.hover_bg, 58.0, 30.0, false,
                 )
+                .tooltip(text_tooltip(palette, "Close without capturing (Esc)"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.cancel(window, cx);
@@ -1138,7 +1153,7 @@ impl CaptureOverlayView {
                         icon_chip(
                             format!("ov-shape-{:?}", shape),
                             shape.icon(),
-                            shape.label(),
+                            shape.description(),
                             active,
                             true,
                             palette,
@@ -1159,6 +1174,7 @@ impl CaptureOverlayView {
                             "ov-preset-720p", "1280×720", palette, palette.card_header_bg,
                             palette.card_border, palette.text_primary, palette.hover_bg, 58.0, 20.0, false,
                         )
+                        .tooltip(text_tooltip(palette, "Select a region of exactly 1280×720 pixels"))
                         .text_size(px(11.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -1221,7 +1237,7 @@ impl CaptureOverlayView {
                             icon_chip(
                                 format!("ov-tool-{:?}", tool),
                                 AnnotationIcon::Tool(tool),
-                                tool.label(),
+                                tool.description(),
                                 active,
                                 true,
                                 palette,
@@ -1238,7 +1254,7 @@ impl CaptureOverlayView {
                 }
                 let can_undo = self.annot_doc.can_undo();
                 let can_redo = self.annot_doc.can_redo();
-                let undo_btn = icon_chip("ov-undo".into(), AnnotationIcon::Undo, "Undo (Ctrl+Z)", false, can_undo, palette).on_click(
+                let undo_btn = icon_chip("ov-undo", AnnotationIcon::Undo, "Undo the last annotation (Ctrl+Z)", false, can_undo, palette).on_click(
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if this.annot_doc.undo() {
@@ -1246,7 +1262,7 @@ impl CaptureOverlayView {
                         }
                     }),
                 );
-                let redo_btn = icon_chip("ov-redo".into(), AnnotationIcon::Redo, "Redo (Ctrl+Y)", false, can_redo, palette).on_click(
+                let redo_btn = icon_chip("ov-redo", AnnotationIcon::Redo, "Bring back the undone annotation (Ctrl+Y)", false, can_redo, palette).on_click(
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if this.annot_doc.redo() {
@@ -1254,7 +1270,7 @@ impl CaptureOverlayView {
                         }
                     }),
                 );
-                let del_btn = icon_chip("ov-del".into(), AnnotationIcon::Delete, "Delete selected (Del)", false, can_undo, palette).on_click(
+                let del_btn = icon_chip("ov-del", AnnotationIcon::Delete, "Delete the selected annotation (Del)", false, can_undo, palette).on_click(
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if this.annot_doc.delete_selected() {
@@ -1262,7 +1278,7 @@ impl CaptureOverlayView {
                         }
                     }),
                 );
-                let clear_btn = icon_chip("ov-clear".into(), AnnotationIcon::ClearAll, "Clear all annotations", false, can_undo, palette).on_click(
+                let clear_btn = icon_chip("ov-clear", AnnotationIcon::ClearAll, "Remove all annotations", false, can_undo, palette).on_click(
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if this.annot_doc.can_undo() {
@@ -1283,7 +1299,9 @@ impl CaptureOverlayView {
                     let col = *col;
                     let active = self.style.stroke_color == col;
                     row2 = row2.child(
-                        color_swatch(format!("ov-color-{idx}"), col, active, palette).on_click(
+                        color_swatch(format!("ov-color-{idx}"), col, active, palette)
+                            .tooltip(text_tooltip(palette, format!("Draw in {}", EDITOR_COLOR_NAMES[idx].to_lowercase())))
+                            .on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.style.stroke_color = col;
@@ -1319,7 +1337,7 @@ impl CaptureOverlayView {
                         },
                     ))
                     .child(
-                        icon_chip("ov-fill".into(), AnnotationIcon::Fill, "Fill shapes", self.style.fill_color.is_some(), true, palette).on_click(
+                        icon_chip("ov-fill", AnnotationIcon::Fill, "Fill new shapes with a light tint of the color", self.style.fill_color.is_some(), true, palette).on_click(
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.style.fill_color = if this.style.fill_color.is_some() {
@@ -1361,7 +1379,7 @@ impl CaptureOverlayView {
                             },
                         ))
                         .child(
-                            styled_checkbox("ov-bold", self.style.bold, "B", palette).on_click(
+                            icon_chip("ov-bold", AnnotationIcon::Bold, "Write new text in bold", self.style.bold, true, palette).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.style.bold = !this.style.bold;
@@ -1370,7 +1388,7 @@ impl CaptureOverlayView {
                             ),
                         )
                         .child(
-                            styled_checkbox("ov-italic", self.style.italic, "I", palette).on_click(
+                            icon_chip("ov-italic", AnnotationIcon::Italic, "Write new text in italics", self.style.italic, true, palette).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.style.italic = !this.style.italic;
@@ -1379,7 +1397,7 @@ impl CaptureOverlayView {
                             ),
                         )
                         .child(
-                            icon_chip("ov-shadow".into(), AnnotationIcon::Shadow, "Text shadow", self.style.drop_shadow, true, palette).on_click(
+                            icon_chip("ov-shadow", AnnotationIcon::Shadow, "Put a shadow behind new text", self.style.drop_shadow, true, palette).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.style.drop_shadow = !this.style.drop_shadow;
@@ -1393,11 +1411,13 @@ impl CaptureOverlayView {
                     for st in [StepStyle::Numbers, StepStyle::UpperLetters, StepStyle::LowerLetters] {
                         let active = self.style.step_style == st;
                         row2 = row2.child(
-                            chip_button(
-                                SharedString::from(format!("ov-step-{:?}", st)),
-                                st.label(),
-                                palette,
+                            icon_chip(
+                                format!("ov-step-{:?}", st),
+                                AnnotationIcon::Step(st),
+                                step_description(st),
                                 active,
+                                true,
+                                palette,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1410,7 +1430,14 @@ impl CaptureOverlayView {
                 if self.active_tool == AnnotationTool::Sticker {
                     row2 = row2.child(sep_v(palette));
                     row2 = row2.child(
-                        chip_button("ov-sticker-kind", self.style.sticker_kind.label(), palette, false)
+                        icon_chip(
+                            "ov-sticker-kind",
+                            AnnotationIcon::Sticker(self.style.sticker_kind),
+                            "Switch to the next sticker",
+                            false,
+                            true,
+                            palette,
+                        )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 let all = StickerKind::all();
@@ -1480,7 +1507,7 @@ impl CaptureOverlayView {
                 if self.active_tool == AnnotationTool::Pixelate {
                     row2 = row2
                         .child(sep_v(palette))
-                        .child(label_small("Pixel Size", palette))
+                        .child(icon_label("ov-pixel-icon", AnnotationIcon::Tool(AnnotationTool::Pixelate), "Pixel size", palette))
                         .child(stepper(
                             "ov-pixel",
                             format!("{}", self.style.pixelate_block_size),
@@ -1510,7 +1537,7 @@ impl CaptureOverlayView {
                 if self.active_tool == AnnotationTool::Magnifier {
                     row2 = row2
                         .child(sep_v(palette))
-                        .child(label_small("Zoom", palette))
+                        .child(icon_label("ov-zoom-icon", AnnotationIcon::Tool(AnnotationTool::Magnifier), "Magnification", palette))
                         .child(stepper(
                             "ov-zoom",
                             format!("{:.1}", self.style.magnifier_zoom),
@@ -1577,6 +1604,7 @@ impl CaptureOverlayView {
                         28.0,
                         true,
                     )
+                    .tooltip(text_tooltip(palette, "Use the selected region (Enter)"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         let sel = this.selection.unwrap_or(this.anchor_monitor);
@@ -1594,6 +1622,7 @@ impl CaptureOverlayView {
                         28.0,
                         false,
                     )
+                    .tooltip(text_tooltip(palette, "Discard this selection and select another region"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.selection = None;
@@ -1614,6 +1643,7 @@ impl CaptureOverlayView {
                         28.0,
                         false,
                     )
+                    .tooltip(text_tooltip(palette, "Close without capturing (Esc)"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.cancel(window, cx);
@@ -2073,6 +2103,7 @@ impl Render for CaptureOverlayView {
                     "ov-text-add", "Add", &palette, palette.accent, palette.accent,
                     rgb_u8(255, 255, 255), palette.accent_hover(), 44.0, 26.0, true,
                 )
+                .tooltip(text_tooltip(&palette, "Place the text on the image (Enter)"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.commit_pending_text(None);
@@ -2082,6 +2113,7 @@ impl Render for CaptureOverlayView {
                     "ov-text-cancel", "Cancel", &palette, palette.card_bg, palette.card_border,
                     palette.text_primary, palette.hover_bg, 56.0, 26.0, false,
                 )
+                .tooltip(text_tooltip(&palette, "Discard the text (Esc)"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.cancel_pending_text();
@@ -2323,10 +2355,6 @@ fn sep_v(palette: &AppPalette) -> Div {
     div().w(px(1.0)).h(px(18.0)).flex_none().bg(palette.card_border)
 }
 
-fn label_small(label: &'static str, palette: &AppPalette) -> Div {
-    div().text_size(px(11.5)).text_color(palette.text_secondary).child(label)
-}
-
 fn track_bounds(sink: Rc<RefCell<Vec<Bounds<Pixels>>>>) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
@@ -2377,58 +2405,12 @@ fn dock_button(
     btn.child(label.into())
 }
 
-/// Icon-only toolbar button; its name appears as a tooltip.
-fn icon_chip(
-    id: String,
-    icon: AnnotationIcon,
-    tooltip: &'static str,
-    active: bool,
-    enabled: bool,
-    palette: &AppPalette,
-) -> Stateful<Div> {
-    let fill = if active { palette.accent } else { palette.card_bg };
-    let hover = if active { palette.accent_hover() } else { palette.hover_bg };
-    let border = if active { palette.accent } else { palette.card_border };
-    let icon_color = if active {
-        rgb_u8(255, 255, 255)
-    } else if enabled {
-        palette.text_primary
-    } else {
-        mix(palette.card_bg, palette.text_secondary, 0.5)
-    };
-    let hover_border = palette.accent;
-    let tooltip_palette = palette.clone();
-    div()
-        .id(SharedString::from(id))
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(32.0))
-        .h(px(28.0))
-        .flex_none()
-        .rounded(px(6.0))
-        .bg(fill)
-        .border_1()
-        .border_color(border)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover).border_color(hover_border))
-        .tooltip(move |_window, cx| usage_tooltip(&tooltip_palette, tooltip, "", cx))
-        .child(annotation_icon(icon, 18.0, icon_color))
-}
-
-/// Icon standing in for a text label in front of a stepper.
-fn icon_label(
-    id: &'static str,
-    icon: AnnotationIcon,
-    tooltip: &'static str,
-    palette: &AppPalette,
-) -> Stateful<Div> {
-    let tooltip_palette = palette.clone();
-    div()
-        .id(id)
-        .flex_none()
-        .tooltip(move |_window, cx| usage_tooltip(&tooltip_palette, tooltip, "", cx))
-        .child(annotation_icon(icon, 16.0, palette.text_secondary))
+fn step_description(step_style: StepStyle) -> &'static str {
+    match step_style {
+        StepStyle::Numbers => "Count step badges 1, 2, 3",
+        StepStyle::UpperLetters => "Count step badges A, B, C",
+        StepStyle::LowerLetters => "Count step badges a, b, c",
+    }
 }
 
 fn color_swatch(id: String, rgba: [u8; 4], active: bool, palette: &AppPalette) -> Stateful<Div> {

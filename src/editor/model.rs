@@ -56,29 +56,29 @@ impl AnnotationTool {
         }
     }
 
-    /// Compact icon badge shown inside toolbar buttons.
-    pub fn short_icon(self) -> &'static str {
+    /// Tells what the tool does and how to use it, shown as its button's tooltip.
+    pub fn description(self) -> &'static str {
         match self {
-            AnnotationTool::Select => "Sel",
-            AnnotationTool::Rectangle => "Rect",
-            AnnotationTool::Ellipse => "Oval",
-            AnnotationTool::Line => "Line",
-            AnnotationTool::Arrow => "Arr",
-            AnnotationTool::CurvedArrow => "Curv",
-            AnnotationTool::Freehand => "Pen",
-            AnnotationTool::Highlighter => "Hi",
-            AnnotationTool::Text => "T",
-            AnnotationTool::SpeechBalloon => "Msg",
-            AnnotationTool::StepBadge => "#1",
-            AnnotationTool::Sticker => "Stkr",
-            AnnotationTool::Blur => "Blur",
-            AnnotationTool::Pixelate => "Pix",
-            AnnotationTool::Spotlight => "Spot",
-            AnnotationTool::Magnifier => "Zoom",
-            AnnotationTool::SmartEraser => "Erase",
-            AnnotationTool::CutOut => "Cut",
-            AnnotationTool::ImageOverlay => "Img",
-            AnnotationTool::Crop => "Crop",
+            AnnotationTool::Select => "Select an annotation to move or delete it",
+            AnnotationTool::Rectangle => "Draw a rectangle: drag from corner to corner",
+            AnnotationTool::Ellipse => "Draw an ellipse: drag from corner to corner",
+            AnnotationTool::Line => "Draw a straight line: drag from start to end",
+            AnnotationTool::Arrow => "Draw an arrow: drag from start to tip",
+            AnnotationTool::CurvedArrow => "Draw a curved arrow: drag from start to tip",
+            AnnotationTool::Freehand => "Draw freely with a pen",
+            AnnotationTool::Highlighter => "Mark text with a see-through stroke, like a highlighter pen",
+            AnnotationTool::Text => "Write text: click where it should start",
+            AnnotationTool::SpeechBalloon => "Add a speech balloon with text",
+            AnnotationTool::StepBadge => "Add a numbered badge with each click: 1, 2, 3",
+            AnnotationTool::Sticker => "Place a sticker such as a check mark, star or warning",
+            AnnotationTool::Blur => "Blur an area to hide its content",
+            AnnotationTool::Pixelate => "Hide an area behind large pixels",
+            AnnotationTool::Spotlight => "Highlight an area by darkening everything around it",
+            AnnotationTool::Magnifier => "Enlarge an area as if under a magnifying glass",
+            AnnotationTool::SmartEraser => "Cover an area with its surrounding color",
+            AnnotationTool::CutOut => "Cut a strip out of the image and join the rest",
+            AnnotationTool::ImageOverlay => "Place another image on this picture",
+            AnnotationTool::Crop => "Keep only the area that you drag over",
         }
     }
 }

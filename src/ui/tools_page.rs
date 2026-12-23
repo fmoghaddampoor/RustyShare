@@ -14,8 +14,8 @@ use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use crate::ui::settings_page::stepper_row;
 use crate::ui::widgets::{
-    accent_button, body, chip_button, danger_button, muted, slider_bar, status_badge, stepper,
-    styled_button,
+    accent_button, body, chip_button, danger_button, help_tooltip, muted, slider_bar,
+    status_badge, stepper, styled_button,
 };
 use crate::uploader::UploadTaskStatus;
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
@@ -183,6 +183,7 @@ impl DashboardView {
             tab_strip = tab_strip.child(
                 div()
                     .id(SharedString::from(format!("tools-tab-{:?}", target)))
+                    .tooltip(help_tooltip(palette, format!("tools-tab-{:?}", target)))
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
@@ -638,6 +639,7 @@ impl DashboardView {
             swatches = swatches.child(
                 div()
                     .id(SharedString::from(format!("color-hist-{i}")))
+                    .tooltip(help_tooltip(palette, "color-hist-"))
                     .size(px(22.0))
                     .rounded_sm()
                     .bg(rgb_u8(col[0], col[1], col[2]))
