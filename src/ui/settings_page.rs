@@ -223,13 +223,15 @@ impl DashboardView {
                             styled_button("set-output-browse", "Browse...", palette).on_click({
                                 let core_b = self.core.clone();
                                 move |_, _, cx| {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    let core_b = core_b.clone();
+                                    let dialog = rfd::FileDialog::new();
+                                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_folder(), move |dir, cx| {
                                         core_b.update(cx, |core, cx| {
                                             core.settings.output_directory = dir;
                                             core.persist_settings();
                                             cx.notify();
                                         });
-                                    }
+                                    });
                                 }
                             }),
                         ),
@@ -684,7 +686,7 @@ impl DashboardView {
                                     move |value, _window, cx| {
                                         core_s.update(cx, |core, cx| {
                                             core.settings.video.desktop_volume = value;
-                                            let _ = core.settings.save();
+                                            core.settings_save_pending = true;
                                             cx.notify();
                                         });
                                     }
@@ -708,7 +710,7 @@ impl DashboardView {
                                     move |value, _window, cx| {
                                         core_s.update(cx, |core, cx| {
                                             core.settings.video.microphone_volume = value;
-                                            let _ = core.settings.save();
+                                            core.settings_save_pending = true;
                                             cx.notify();
                                         });
                                     }
@@ -730,7 +732,7 @@ impl DashboardView {
                                     move |value, _window, cx| {
                                         core_s.update(cx, |core, cx| {
                                             core.settings.audio_playback_volume = value;
-                                            let _ = core.settings.save();
+                                            core.settings_save_pending = true;
                                             cx.notify();
                                         });
                                     }
@@ -1044,7 +1046,9 @@ impl DashboardView {
                         .child(
                             div().flex().items_center().gap(px(8.0)).child(
                                 accent_button("watch-add-btn", "+ Add Watch Folder...", palette).on_click(move |_, _, cx| {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    let core_add_watch = core_add_watch.clone();
+                                    let dialog = rfd::FileDialog::new();
+                                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_folder(), move |dir, cx| {
                                         core_add_watch.update(cx, |core, cx| {
                                             let mut rule = WatchFolderRule::default();
                                             rule.folder_path = dir;
@@ -1052,7 +1056,7 @@ impl DashboardView {
                                             core.persist_settings();
                                             cx.notify();
                                         });
-                                    }
+                                    });
                                 }),
                             ),
                         ),
@@ -1124,11 +1128,11 @@ impl DashboardView {
                                 .child(styled_button("mcp-export", "Export Settings...", palette).on_click({
                                     let core_e = self.core.clone();
                                     move |_, _, cx| {
-                                        if let Some(dest) = rfd::FileDialog::new()
+                                        let core_e = core_e.clone();
+                                        let dialog = rfd::FileDialog::new()
                                             .add_filter("JSON", &["json"])
-                                            .set_file_name("rustyshare-settings.json")
-                                            .save_file()
-                                        {
+                                            .set_file_name("rustyshare-settings.json");
+                                        crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                                             core_e.update(cx, |core, cx| {
                                                 match core.settings.export_settings_bundle(&dest) {
                                                     Ok(()) => core.set_status(format!("Exported settings -> {}", dest.display())),
@@ -1136,13 +1140,15 @@ impl DashboardView {
                                                 }
                                                 cx.notify();
                                             });
-                                        }
+                                        });
                                     }
                                 }))
                                 .child(styled_button("mcp-import", "Import Settings...", palette).on_click({
                                     let core_i = self.core.clone();
                                     move |_, _, cx| {
-                                        if let Some(src) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                                        let core_i = core_i.clone();
+                                        let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
+                                        crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |src, cx| {
                                             core_i.update(cx, |core, cx| {
                                                 match AppSettings::import_settings_bundle(&src) {
                                                     Ok(loaded) => {
@@ -1157,7 +1163,7 @@ impl DashboardView {
                                                 }
                                                 cx.notify();
                                             });
-                                        }
+                                        });
                                     }
                                 }))
                                 .child(muted(

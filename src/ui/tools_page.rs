@@ -79,23 +79,23 @@ fn load_last_capture(core: &mut RustyShareCore) -> Option<(String, RgbaImage)> {
 
 impl DashboardView {
     fn preview_panel(&mut self, palette: &AppPalette, cx: &mut Context<Self>) -> AnyElement {
-        let (rev, img_opt) = {
+        let (tab, rev, img_opt) = {
             let c = self.core.read(cx);
             let img = match c.tools_tab {
                 ToolsTab::QrCode => c.tools_qr_image.as_ref(),
                 ToolsTab::Effects => c.tools_effect_preview.as_ref().or(c.tools_effect_source.as_ref()),
-                ToolsTab::Combine | ToolsTab::CodeShot => c.tools_preview_image.as_ref(),
+                ToolsTab::Combine | ToolsTab::CodeShot | ToolsTab::Split => c.tools_preview_image.as_ref(),
                 ToolsTab::BackgroundRemover => c.tools_background_preview.as_ref().or(c.tools_background_image.as_ref().map(|(_, i)| i)),
                 ToolsTab::PhotoEditor => c.tools_photo_preview.as_ref().or(c.tools_photo_source.as_ref().map(|(_, i)| i)),
                 _ => None,
             };
-            (c.tools_ui.preview_rev, img.cloned())
+            (c.tools_tab, c.tools_ui.preview_rev, img.cloned())
         };
         let Some(preview_img) = img_opt else {
             return empty_state("No preview yet — choose an image or generate one above.", palette).into_any_element();
         };
-        if self.tool_preview_cache.as_ref().map(|(r, _)| *r) != Some(rev) {
-            self.tool_preview_cache = Some((rev, rgba_to_render_image(&preview_img)));
+        if self.tool_preview_cache.as_ref().map(|(key, _)| *key) != Some((tab, rev)) {
+            self.tool_preview_cache = Some(((tab, rev), rgba_to_render_image(&preview_img)));
         }
         let render = self.tool_preview_cache.as_ref().map(|(_, r)| Arc::clone(r));
         let core_save = self.core.clone();
@@ -369,10 +369,10 @@ impl DashboardView {
                             .items_center()
                             .gap(px(6.0))
                             .child(styled_button("qr-decode-file", "Decode Image File...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_file = core_file.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     let result = image::open(&path)
                                         .map_err(|e| format!("Could not open image: {e}"))
                                         .and_then(|img| decode_qr_from_image(&img.to_rgba8()));
@@ -386,7 +386,7 @@ impl DashboardView {
                                         core.tools_status = Some("Decoded QR code from file".to_string());
                                         cx.notify();
                                     });
-                                }
+                                });
                             }))
                             .child(accent_button("qr-scan-screen", "Scan QR from Screen", palette).on_click(move |_, _, cx| {
                                 core_scan.update(cx, |core, cx| {
@@ -466,10 +466,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("teff-pick", "Choose Image...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     if let Ok(img) = image::open(&path) {
                                         let rgba = img.to_rgba8();
                                         core_pick.update(cx, |core, cx| {
@@ -480,7 +480,7 @@ impl DashboardView {
                                             cx.notify();
                                         });
                                     }
-                                }
+                                });
                             }))
                             .child(styled_button("teff-last", "Use Last Capture", palette).on_click(move |_, _, cx| {
                                 core_last.update(cx, |core, cx| {
@@ -751,10 +751,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("combine-add", "Add Images...", palette).on_click(move |_, _, cx| {
-                                if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_files()
-                                {
+                                let core_add = core_add.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_files(), move |paths, cx| {
                                     core_add.update(cx, |core, cx| {
                                         for path in paths {
                                             if let Ok(img) = image::open(&path) {
@@ -764,7 +764,7 @@ impl DashboardView {
                                         }
                                         cx.notify();
                                     });
-                                }
+                                });
                             }))
                             .child(styled_button("combine-add-last", "Add Last Capture", palette).on_click(move |_, _, cx| {
                                 core_add_last.update(cx, |core, cx| {
@@ -844,10 +844,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("split-pick", "Choose Image...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     if let Ok(img) = image::open(&path) {
                                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
                                         core_pick.update(cx, |core, cx| {
@@ -856,7 +856,7 @@ impl DashboardView {
                                             cx.notify();
                                         });
                                     }
-                                }
+                                });
                             }))
                             .child(styled_button("split-last", "Use Last Capture", palette).on_click(move |_, _, cx| {
                                 core_last.update(cx, |core, cx| {
@@ -1018,15 +1018,15 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("batch-add", "Add Images...", palette).on_click(move |_, _, cx| {
-                                if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_files()
-                                {
+                                let core_add = core_add.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_files(), move |paths, cx| {
                                     core_add.update(cx, |core, cx| {
                                         core.tools_ui.batch_inputs.extend(paths);
                                         cx.notify();
                                     });
-                                }
+                                });
                             }))
                             .child(chip_button("batch-fmt", format!("Format: {}", FORMATS[fmt_idx % FORMATS.len()].0), palette, false).on_click(move |_, _, cx| {
                                 core_fmt.update(cx, |core, cx| {
@@ -1138,14 +1138,16 @@ impl DashboardView {
                             .items_center()
                             .gap(px(6.0))
                             .child(accent_button("hash-pick", "Choose File...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new();
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     let res = compute_file_hashes(&path);
                                     core_pick.update(cx, |core, cx| {
                                         core.tools_ui.hash_path = Some(path);
                                         core.tools_hash_result = Some(res);
                                         cx.notify();
                                     });
-                                }
+                                });
                             }))
                             .child(match path_label {
                                 Some(p) => muted(p, palette),
@@ -1192,12 +1194,14 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("index-pick", "Choose Folder...", palette).on_click(move |_, _, cx| {
-                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new();
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_folder(), move |dir, cx| {
                                     core_pick.update(cx, |core, cx| {
                                         core.tools_ui.index_dir = Some(dir);
                                         cx.notify();
                                     });
-                                }
+                                });
                             }))
                             .child(stepper("index-depth", format!("{} levels", depth), palette, move |_, cx| {
                                 core_d.update(cx, |core, cx| {
@@ -1272,7 +1276,9 @@ impl DashboardView {
                                     });
                                 }))
                                 .child(styled_button("index-save", "Save As...", palette).on_click(move |_, _, cx| {
-                                    if let Some(dest) = rfd::FileDialog::new().set_file_name("directory_index.md").save_file() {
+                                    let core_save = core_save.clone();
+                                    let dialog = rfd::FileDialog::new().set_file_name("directory_index.md");
+                                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                                         let text = core_save.read(cx).tools_index_html.clone().unwrap_or_default();
                                         core_save.update(cx, |core, cx| {
                                             match std::fs::write(&dest, text) {
@@ -1281,7 +1287,7 @@ impl DashboardView {
                                             }
                                             cx.notify();
                                         });
-                                    }
+                                    });
                                 })),
                         ),
                 )
@@ -1333,10 +1339,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("ocr-file", "OCR Image File...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_file = core_file.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     if let Ok(img) = image::open(&path) {
                                         let rgba = img.to_rgba8();
                                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
@@ -1345,7 +1351,7 @@ impl DashboardView {
                                             cx.notify();
                                         });
                                     }
-                                }
+                                });
                             }))
                             .child(accent_button("ocr-region", "OCR Screen Region", palette).on_click(move |_, _, cx| {
                                 core_region.update(cx, |core, cx| {
@@ -1625,10 +1631,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("bg-pick", "Choose Image...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     if let Ok(img) = image::open(&path) {
                                         let rgba = img.to_rgba8();
                                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
@@ -1639,7 +1645,7 @@ impl DashboardView {
                                             cx.notify();
                                         });
                                     }
-                                }
+                                });
                             }))
                             .child(styled_button("bg-last", "Use Last Capture", palette).on_click(move |_, _, cx| {
                                 core_last.update(cx, |core, cx| {
@@ -1735,10 +1741,10 @@ impl DashboardView {
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(accent_button("photo-pick", "Choose Image...", palette).on_click(move |_, _, cx| {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                    .pick_file()
-                                {
+                                let core_pick = core_pick.clone();
+                                let dialog = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                                crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                     if let Ok(img) = image::open(&path) {
                                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
                                         core_pick.update(cx, |core, cx| {
@@ -1747,7 +1753,7 @@ impl DashboardView {
                                             cx.notify();
                                         });
                                     }
-                                }
+                                });
                             }))
                             .child(styled_button("photo-last", "Use Last Capture", palette).on_click(move |_, _, cx| {
                                 core_last.update(cx, |core, cx| {

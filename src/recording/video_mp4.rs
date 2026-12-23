@@ -479,7 +479,8 @@ pub fn run_video_recording_thread(
     thread::Builder::new()
         .name("rustyshare-mp4-rec".to_string())
         .spawn(move || {
-            record_video_loop(
+            let recorded_path = output_path.clone();
+            let result = record_video_loop(
                 rect,
                 output_path,
                 thumbnail_path,
@@ -487,7 +488,13 @@ pub fn run_video_recording_thread(
                 use_dxgi_capture,
                 max_duration_secs,
                 state,
-            )
+            );
+
+            // A recording that failed before its first frame leaves an empty file behind.
+            if result.is_err() && std::fs::metadata(&recorded_path).is_ok_and(|metadata| metadata.len() == 0) {
+                let _ = std::fs::remove_file(&recorded_path);
+            }
+            result
         })
         .expect("Failed to spawn MP4 recording thread")
 }

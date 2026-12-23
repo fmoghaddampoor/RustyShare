@@ -693,7 +693,7 @@ pub fn paint_checkmark(window: &mut Window, bounds: Bounds<Pixels>, color: Rgba)
     paint_polyline(window, &points, false, 2.0, color);
 }
 
-fn paint_line(
+pub(crate) fn paint_line(
     window: &mut Window,
     start: Point<Pixels>,
     end: Point<Pixels>,
@@ -715,7 +715,7 @@ fn paint_line(
     }
 }
 
-fn paint_polyline(
+pub(crate) fn paint_polyline(
     window: &mut Window,
     points: &[Point<Pixels>],
     closed: bool,
@@ -739,7 +739,7 @@ fn paint_polyline(
     }
 }
 
-fn paint_polygon_filled(window: &mut Window, points: &[Point<Pixels>], color: Rgba) {
+pub(crate) fn paint_polygon_filled(window: &mut Window, points: &[Point<Pixels>], color: Rgba) {
     if points.len() < 3 {
         return;
     }
@@ -750,7 +750,7 @@ fn paint_polygon_filled(window: &mut Window, points: &[Point<Pixels>], color: Rg
     }
 }
 
-fn paint_rect_filled_center(
+pub(crate) fn paint_rect_filled_center(
     window: &mut Window,
     cx: f32,
     cy: f32,
@@ -773,7 +773,7 @@ fn paint_rect_filled_center(
     ));
 }
 
-fn paint_rect_stroke_center(
+pub(crate) fn paint_rect_stroke_center(
     window: &mut Window,
     cx: f32,
     cy: f32,
@@ -816,11 +816,11 @@ fn paint_rect_stroke(
     ));
 }
 
-fn paint_circle_filled(window: &mut Window, cx: f32, cy: f32, radius: f32, color: Rgba) {
+pub(crate) fn paint_circle_filled(window: &mut Window, cx: f32, cy: f32, radius: f32, color: Rgba) {
     paint_rect_filled_center(window, cx, cy, radius * 2.0, radius * 2.0, radius, color);
 }
 
-fn paint_circle_stroke(
+pub(crate) fn paint_circle_stroke(
     window: &mut Window,
     cx: f32,
     cy: f32,

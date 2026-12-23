@@ -5,7 +5,14 @@ use crate::recording::RecordingMode;
 use crate::ui::theme::{rgb_u8, rgba_u8, AppPalette};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window,
+    WindowControlArea,
 };
+
+/// Formats recorded time as `MM:SS`.
+fn format_elapsed(elapsed_secs: f64) -> String {
+    let total_secs = elapsed_secs.max(0.0) as u64;
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
 
 /// Compact always-on-top HUD showing recording status, elapsed time, and controls.
 pub struct RecordingHudView {
@@ -55,7 +62,7 @@ impl RecordingHudView {
 
 impl Render for RecordingHudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, countdown, recording, elapsed_ms, paused, stopping, mode, desktop_muted, mic_muted, desktop_available, mic_available) = {
+        let (palette, countdown, recording, elapsed_secs, paused, stopping, mode, desktop_muted, mic_muted, desktop_available, mic_available) = {
             let core = self.core.read(cx);
             let countdown = core.pending_video_countdown.as_ref().map(|cd| {
                 let rem = cd.start_at.saturating_duration_since(std::time::Instant::now());
@@ -154,10 +161,7 @@ impl Render for RecordingHudView {
                 .child("Ready");
         }
 
-        let total_secs = (elapsed_ms / 1000.0).floor() as u64;
-        let mins = total_secs / 60;
-        let secs = total_secs % 60;
-        let elapsed_label = format!("{mins:02}:{secs:02}");
+        let elapsed_label = format_elapsed(elapsed_secs);
         let (mode_label, badge_color) = match mode.unwrap_or(RecordingMode::Video) {
             RecordingMode::Video => ("VIDEO", palette.danger),
             RecordingMode::Gif => ("GIF", palette.accent),
@@ -187,9 +191,12 @@ impl Render for RecordingHudView {
             .track_focus(&self.focus_handle)
             .child(
                 div()
+                    .flex_1()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .px(px(6.0))
@@ -208,6 +215,9 @@ impl Render for RecordingHudView {
                             .text_color(palette.text_primary)
                             .child(if stopping {
                                 "Saving...".to_string()
+                            } else if mode == Some(RecordingMode::Video) && elapsed_secs <= 0.0 {
+                                // A hardware encoder can take seconds to open; nothing is captured yet.
+                                "Starting...".to_string()
                             } else {
                                 elapsed_label
                             }),
@@ -299,5 +309,17 @@ impl Render for RecordingHudView {
 impl Focusable for RecordingHudView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_elapsed;
+
+    #[test]
+    fn elapsed_time_counts_in_seconds() {
+        assert_eq!(format_elapsed(0.0), "00:00");
+        assert_eq!(format_elapsed(5.9), "00:05");
+        assert_eq!(format_elapsed(83.0), "01:23");
     }
 }

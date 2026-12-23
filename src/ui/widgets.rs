@@ -1143,16 +1143,11 @@ pub fn slider_bar(
     let accent = palette.accent;
     let thumb_fg = rgb_u8(255, 255, 255);
     let bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-    let dragging = Rc::new(Cell::new(false));
     let on_change_rc: Rc<dyn Fn(f32, &mut Window, &mut App)> = Rc::new(on_change);
 
     let bounds_for_paint = Rc::clone(&bounds_cell);
     let bounds_for_down = Rc::clone(&bounds_cell);
     let bounds_for_move = Rc::clone(&bounds_cell);
-    let dragging_down = Rc::clone(&dragging);
-    let dragging_move = Rc::clone(&dragging);
-    let dragging_up = Rc::clone(&dragging);
-    let dragging_up_out = Rc::clone(&dragging);
     let cb_down = Rc::clone(&on_change_rc);
     let cb_move = Rc::clone(&on_change_rc);
 
@@ -1164,7 +1159,6 @@ pub fn slider_bar(
         .h(px(20.0))
         .cursor(CursorStyle::PointingHand)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            dragging_down.set(true);
             if let Some(bounds) = bounds_for_down.get() {
                 if let Some(next) = slider_value_from_x(event.position.x, bounds, min, max) {
                     cb_down(next, window, cx);
@@ -1172,7 +1166,8 @@ pub fn slider_bar(
             }
         })
         .on_mouse_move(move |event, window, cx| {
-            if !dragging_move.get() {
+            // Each change re-renders the slider, so the button state must come from the event.
+            if event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
             if let Some(bounds) = bounds_for_move.get() {
@@ -1180,12 +1175,6 @@ pub fn slider_bar(
                     cb_move(next, window, cx);
                 }
             }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, _| {
-            dragging_up.set(false);
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_, _, _| {
-            dragging_up_out.set(false);
         })
         .child(
             canvas(

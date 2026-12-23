@@ -5,8 +5,8 @@ use crate::capture::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::ui::gpui_image::rgba_to_render_image;
 use crate::ui::theme::AppPalette;
 use gpui::{
-    div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, MouseButton, ObjectFit,
-    Render, Window,
+    div, img, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, ObjectFit,
+    Render, Window, WindowControlArea,
 };
 use image::RgbaImage;
 use std::sync::Arc;
@@ -103,11 +103,13 @@ impl Render for PinnedSnipView {
                     .bg(palette.header_bg)
                     .border_b_1()
                     .border_color(palette.card_border)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    })
                     .child(
                         div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
@@ -154,9 +156,7 @@ impl Render for PinnedSnipView {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    })
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         img(Arc::clone(&self.render_image))
                             .size_full()

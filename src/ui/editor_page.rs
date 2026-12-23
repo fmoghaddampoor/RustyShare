@@ -118,7 +118,20 @@ impl EditorSession {
         self.rev = self.rev.wrapping_add(1);
     }
 
-    /// Commits text typed into the shared inline editor for Text / Balloon / Step tools.
+    /// Places the next numbered step badge at an image position.
+    pub fn place_step_badge(&mut self, image_x: f32, image_y: f32) {
+        self.doc.push_annotation(Annotation::StepLabel {
+            x: image_x,
+            y: image_y,
+            label: format_step_value(self.doc.next_step_number, self.style.step_style),
+            radius: 16.0,
+            fill_color: self.style.effective_stroke_color(),
+            text_color: [255, 255, 255, 255],
+        });
+        self.bump();
+    }
+
+    /// Commits text typed into the shared inline editor for the Text and Balloon tools.
     pub fn commit_text(&mut self, text: String) {
         let text = text.trim_end().to_string();
         if text.is_empty() {
@@ -149,14 +162,6 @@ impl EditorSession {
                     font_size,
                 }
             }
-            AnnotationTool::StepBadge => Annotation::StepLabel {
-                x: px,
-                y: py,
-                label: format_step_value(self.doc.next_step_number, self.style.step_style),
-                radius: 16.0,
-                fill_color: color,
-                text_color: [255, 255, 255, 255],
-            },
             _ => Annotation::StyledText {
                 x: px,
                 y: py,
@@ -182,8 +187,21 @@ fn build_drag_annotation(
     drag: &EditorDrag,
     doc: &EditorDocument,
 ) -> Option<Annotation> {
-    let (sx, sy) = drag.start;
-    let (ex, ey) = drag.current;
+    build_annotation_from_drag(tool, style, drag.start, drag.current, &drag.points, doc)
+}
+
+/// Builds a new annotation from drag geometry in image pixel coordinates.
+/// Shared by the Image Editor page and the capture overlay's live annotation tools.
+pub(crate) fn build_annotation_from_drag(
+    tool: AnnotationTool,
+    style: &AnnotationStyle,
+    start: (f32, f32),
+    current: (f32, f32),
+    points: &[[f32; 2]],
+    doc: &EditorDocument,
+) -> Option<Annotation> {
+    let (sx, sy) = start;
+    let (ex, ey) = current;
     let x = sx.min(ex);
     let y = sy.min(ey);
     let w = (ex - sx).abs();
@@ -209,12 +227,12 @@ fn build_drag_annotation(
             })
         }
         AnnotationTool::Freehand => Some(Annotation::Freehand {
-            points: drag.points.clone(),
+            points: points.to_vec(),
             color,
             stroke_width: sw,
         }),
         AnnotationTool::Highlighter => Some(Annotation::Highlighter {
-            points: drag.points.clone(),
+            points: points.to_vec(),
             color: [255, 235, 59, 120],
             stroke_width: 18.0,
         }),
@@ -277,7 +295,15 @@ impl DashboardView {
             return;
         }
         match tool.unwrap_or(AnnotationTool::Rectangle) {
-            AnnotationTool::Text | AnnotationTool::SpeechBalloon | AnnotationTool::StepBadge => {
+            AnnotationTool::StepBadge => {
+                self.core.update(cx, |core, cx| {
+                    if let Some(ed) = core.editor.as_mut() {
+                        ed.place_step_badge(ix, iy);
+                    }
+                    cx.notify();
+                });
+            }
+            AnnotationTool::Text | AnnotationTool::SpeechBalloon => {
                 self.core.update(cx, |core, cx| {
                     if let Some(ed) = core.editor.as_mut() {
                         ed.pending_text_pos = Some((ix, iy));
@@ -424,7 +450,8 @@ impl DashboardView {
                             (drag.start.1.min(iy).round() as i32, drag.start.1.max(iy).round() as i32)
                         };
                         if (end - start).abs() >= 4 {
-                            ed.doc.apply_cutout_styled(horizontal, start, end, ed.style.cutout_style);
+                            // A sideways drag removes columns; `true` would remove rows.
+                            ed.doc.apply_cutout_styled(!horizontal, start, end, ed.style.cutout_style);
                             ed.bump();
                             core.set_status("Applied cut-out band");
                         }
@@ -474,15 +501,15 @@ impl DashboardView {
                         .flex()
                         .gap(px(8.0))
                         .child(accent_button("editor-open-file", "Open Image File...", palette).on_click(move |_, _, cx| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"])
-                                .pick_file()
-                            {
+                            let core_open = core_open.clone();
+                            let dialog = rfd::FileDialog::new()
+                                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"]);
+                            crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                                 core_open.update(cx, |core, cx| {
                                     core.open_image_file_in_editor(&path);
                                     cx.notify();
                                 });
-                            }
+                            });
                         }))
                         .child(styled_button("editor-open-history", "Back to History", palette).on_click(move |_, _, cx| {
                             core_hist.update(cx, |core, cx| {
@@ -493,7 +520,27 @@ impl DashboardView {
                 )
                 .into_any_element();
         }
-        if self.editor_preview.as_ref().map(|p| p.rev) != Some(rev) {
+        // Moving an annotation redraws only that annotation; the full image is flattened again
+        // once the drag ends.
+        let is_moving = self.editor_drag.as_ref().is_some_and(|drag| drag.moving);
+        let mut move_preview = self.editor_move_preview.take().unwrap_or_default();
+        let moving_layers = {
+            let c = self.core.read(cx);
+            c.editor.as_ref().filter(|_| is_moving).and_then(|ed| {
+                let selected_index = ed.doc.selected_index?;
+                let mut settled = ed.doc.annotations.clone();
+                if selected_index >= settled.len() {
+                    return None;
+                }
+                let moved_annotation = settled.remove(selected_index);
+                move_preview.update(&ed.doc.base_image, settled, Some(moved_annotation));
+                Some((move_preview.background_render(&ed.doc.base_image), move_preview.live_patch()))
+            })
+        };
+        self.editor_move_preview = moving_layers.is_some().then_some(move_preview);
+        if moving_layers.is_none()
+            && self.editor_preview.as_ref().map(|p| p.rev) != Some(rev)
+        {
             let flattened = {
                 let c = self.core.read(cx);
                 c.editor.as_ref().map(|e| e.doc.render_flattened())
@@ -596,12 +643,12 @@ impl DashboardView {
                     });
                     if need_dialog {
                         let core_dlg = core_save.clone();
-                        if let Some(dest) = rfd::FileDialog::new()
+                        let core_dlg = core_dlg.clone();
+                        let dialog = rfd::FileDialog::new()
                             .add_filter("PNG", &["png"])
                             .add_filter("JPEG", &["jpg", "jpeg"])
-                            .set_file_name("annotated.png")
-                            .save_file()
-                        {
+                            .set_file_name("annotated.png");
+                        crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                             core_dlg.update(cx, |core, cx| {
                                 if let Some(ed) = core.editor.as_mut() {
                                     let flat = ed.doc.render_flattened();
@@ -615,19 +662,19 @@ impl DashboardView {
                                 }
                                 cx.notify();
                             });
-                        }
+                        });
                     }
                 }),
             )
             .child(
                 styled_button("editor-save-as", "Save As...", palette).on_click(move |_, _, cx| {
-                    if let Some(dest) = rfd::FileDialog::new()
+                    let core_save_as = core_save_as.clone();
+                    let dialog = rfd::FileDialog::new()
                         .add_filter("PNG", &["png"])
                         .add_filter("JPEG", &["jpg", "jpeg"])
                         .add_filter("WebP", &["webp"])
-                        .set_file_name("annotated.png")
-                        .save_file()
-                    {
+                        .set_file_name("annotated.png");
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                         core_save_as.update(cx, |core, cx| {
                             if let Some(ed) = core.editor.as_mut() {
                                 let flat = ed.doc.render_flattened();
@@ -641,7 +688,7 @@ impl DashboardView {
                             }
                             cx.notify();
                         });
-                    }
+                    });
                 }),
             )
             .child(
@@ -991,10 +1038,10 @@ impl DashboardView {
                     has_pending_overlay,
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-                        .pick_file()
-                    {
+                    let core_overlay_pick = core_overlay_pick.clone();
+                    let dialog = rfd::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]);
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |path, cx| {
                         if let Ok(img) = image::open(&path) {
                             let rgba = img.to_rgba8();
                             core_overlay_pick.update(cx, |core, cx| {
@@ -1006,13 +1053,16 @@ impl DashboardView {
                                 cx.notify();
                             });
                         }
-                    }
+                    });
                 }),
             );
 
         // ---- Canvas ----
         let transform_cell = Rc::clone(&self.editor_view);
-        let render = self.editor_preview.as_ref().map(|p| Arc::clone(&p.render));
+        let (render, moved_patch) = match moving_layers {
+            Some((background, patch)) => (Some(background), patch),
+            None => (self.editor_preview.as_ref().map(|p| Arc::clone(&p.render)), None),
+        };
         let drag_overlay = self.editor_drag.clone();
         let selected_bounds: Option<(f32, f32, f32, f32)> = {
             let c = self.core.read(cx);
@@ -1051,6 +1101,9 @@ impl DashboardView {
                 );
                 if let Some(render) = &render {
                     let _ = window.paint_image(disp, disp, Corners::default(), Arc::clone(render), 0, false);
+                }
+                if let Some(patch) = &moved_patch {
+                    patch.paint(window, disp, (img_w, img_h));
                 }
                 window.paint_quad(gpui::quad(
                     disp,
@@ -1117,6 +1170,7 @@ impl DashboardView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))
             .on_mouse_move(cx.listener(Self::editor_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::editor_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::editor_mouse_up))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _window, cx| {
                 this.editor_drag = None;
                 this.core.update(cx, |core, cx| {

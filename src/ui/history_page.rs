@@ -15,29 +15,44 @@ use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit,
 use std::sync::Arc;
 
 impl DashboardView {
-    /// Returns a cached `RenderImage` thumbnail for `entry`, loading it from disk on first use.
+    /// Returns the thumbnail for `entry` when cached, otherwise decodes it in the background.
     pub(crate) fn entry_thumbnail(
         &mut self,
         entry: &HistoryEntry,
         cx: &mut Context<Self>,
     ) -> Option<Arc<gpui::RenderImage>> {
-        let _ = cx;
         if let Some(img) = self.thumb_cache.get(&entry.id) {
             return Some(img);
         }
         if entry.media_kind != MediaKind::Image && entry.thumbnail_path.is_none() {
             return None;
         }
-        let path = entry
-            .thumbnail_path
-            .clone()
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| entry.file_path.clone());
-        let img = image::open(&path).ok()?;
-        let rgba = img.thumbnail(480, 300).to_rgba8();
-        let render = rgba_to_render_image(&rgba);
-        self.thumb_cache.insert(entry.id.clone(), Arc::clone(&render));
-        Some(render)
+
+        // Requested ids stay in the set, so a file that cannot be decoded is not retried on
+        // every render.
+        if !self.requested_thumbnails.insert(entry.id.clone()) {
+            return None;
+        }
+        let entry_id = entry.id.clone();
+        let thumbnail_path = entry.thumbnail_path.clone();
+        let file_path = entry.file_path.clone();
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_spawn(async move {
+                    let path = thumbnail_path.filter(|path| path.exists()).unwrap_or(file_path);
+                    let decoded = image::open(&path).ok()?;
+                    Some(rgba_to_render_image(&decoded.thumbnail(480, 300).to_rgba8()))
+                })
+                .await;
+            let Some(render) = decoded else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.requested_thumbnails.remove(&entry_id);
+                this.thumb_cache.insert(entry_id, render);
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
 
     fn history_actions(&self, entry: &HistoryEntry, palette: &AppPalette, compact: bool) -> Stateful<gpui::Div> {
@@ -508,11 +523,11 @@ impl DashboardView {
             .gap(px(6.0))
             .child(
                 styled_button("hist-exp-csv", "Export CSV", palette).on_click(move |_, _, cx| {
-                    if let Some(dest) = rfd::FileDialog::new()
+                    let core_exp_csv = core_exp_csv.clone();
+                    let dialog = rfd::FileDialog::new()
                         .add_filter("CSV", &["csv"])
-                        .set_file_name("rustyshare_history.csv")
-                        .save_file()
-                    {
+                        .set_file_name("rustyshare_history.csv");
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                         core_exp_csv.update(cx, |core, cx| {
                             match core.history.export_csv(&dest) {
                                 Ok(()) => core.set_status(format!("Exported CSV -> {}", dest.display())),
@@ -520,16 +535,16 @@ impl DashboardView {
                             }
                             cx.notify();
                         });
-                    }
+                    });
                 }),
             )
             .child(
                 styled_button("hist-exp-html", "Export HTML", palette).on_click(move |_, _, cx| {
-                    if let Some(dest) = rfd::FileDialog::new()
+                    let core_exp_html = core_exp_html.clone();
+                    let dialog = rfd::FileDialog::new()
                         .add_filter("HTML", &["html"])
-                        .set_file_name("rustyshare_history.html")
-                        .save_file()
-                    {
+                        .set_file_name("rustyshare_history.html");
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                         core_exp_html.update(cx, |core, cx| {
                             match core.history.export_html(&dest) {
                                 Ok(()) => core.set_status(format!("Exported HTML -> {}", dest.display())),
@@ -537,16 +552,16 @@ impl DashboardView {
                             }
                             cx.notify();
                         });
-                    }
+                    });
                 }),
             )
             .child(
                 styled_button("hist-exp-json", "Export JSON", palette).on_click(move |_, _, cx| {
-                    if let Some(dest) = rfd::FileDialog::new()
+                    let core_exp_json = core_exp_json.clone();
+                    let dialog = rfd::FileDialog::new()
                         .add_filter("JSON", &["json"])
-                        .set_file_name("rustyshare_history.json")
-                        .save_file()
-                    {
+                        .set_file_name("rustyshare_history.json");
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.save_file(), move |dest, cx| {
                         core_exp_json.update(cx, |core, cx| {
                             match core.history.export_json(&dest) {
                                 Ok(()) => core.set_status(format!("Exported JSON -> {}", dest.display())),
@@ -554,12 +569,14 @@ impl DashboardView {
                             }
                             cx.notify();
                         });
-                    }
+                    });
                 }),
             )
             .child(
                 styled_button("hist-imp-json", "Import JSON", palette).on_click(move |_, _, cx| {
-                    if let Some(src) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                    let core_imp_json = core_imp_json.clone();
+                    let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
+                    crate::ui::file_dialog::choose(cx, dialog, |dialog| dialog.pick_file(), move |src, cx| {
                         core_imp_json.update(cx, |core, cx| {
                             match core.history.import_json(&src) {
                                 Ok(cnt) => core.set_status(format!("Imported {cnt} history entry(s)")),
@@ -567,7 +584,7 @@ impl DashboardView {
                             }
                             cx.notify();
                         });
-                    }
+                    });
                 }),
             )
             .child(muted(
@@ -679,6 +696,9 @@ impl DashboardView {
         let total_filtered = entries.len();
         let has_entries = !entries.is_empty();
         let history_limit = self.core.read(cx).history_limit;
+
+        // A cache smaller than the page would decode every thumbnail again on each render.
+        self.thumb_cache.ensure_capacity(history_limit + 24);
         let shown = entries.into_iter().take(history_limit);
         let mut list_container = div().flex().flex_col().gap(px(8.0));
         let mut grid = div().flex().flex_wrap().gap(px(10.0));
@@ -747,6 +767,8 @@ impl DashboardView {
                                         .cursor_pointer()
                                         .when(selected, |d| d.child("✓"))
                                         .on_click(move |_, _, cx| {
+                                            // The card behind the checkbox opens the viewer.
+                                            cx.stop_propagation();
                                             core_sel.update(cx, |core, cx| {
                                                 if !core.history_selected.remove(&sel_id) {
                                                     core.history_selected.insert(sel_id.clone());

@@ -79,16 +79,28 @@ impl DashboardView {
 
             let check_updates = styled_button("about-check-updates", "Check Updates", palette).on_click(
                 cx.listener(move |this, _, _, cx| {
-                    let status = match crate::tools::check_github_latest_release("fmoghaddampoor/RustyShare") {
-                        Ok(info) if info.is_newer => {
-                            crate::ui::win32_window::open_url_in_browser(&info.release_url);
-                            format!("Update available: v{} (opened release page)", info.latest_version)
-                        }
-                        Ok(info) => format!("Up to date (latest: v{})", info.latest_version),
-                        Err(err) => format!("Update check failed: {err}"),
-                    };
-                    this.about_status = Some(status);
+                    this.about_status = Some("Checking for updates...".to_string());
                     cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let release = cx
+                            .background_spawn(async {
+                                crate::tools::check_github_latest_release("fmoghaddampoor/RustyShare")
+                            })
+                            .await;
+                        let status = match release {
+                            Ok(info) if info.is_newer => {
+                                crate::ui::win32_window::open_url_in_browser(&info.release_url);
+                                format!("Update available: v{} (opened release page)", info.latest_version)
+                            }
+                            Ok(info) => format!("Up to date (latest: v{})", info.latest_version),
+                            Err(err) => format!("Update check failed: {err}"),
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.about_status = Some(status);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }),
             );
 
@@ -647,7 +659,19 @@ impl DashboardView {
 
         if has_scrolling {
             let preview = self.core.read(cx).scrolling_preview.clone()?;
-            let render = rgba_to_render_image(&preview);
+
+            // Only the picture on screen is reduced; saving uses the full image.
+            let preview_key = std::sync::Arc::as_ptr(&preview) as usize;
+            if self.scrolling_preview_cache.as_ref().map(|(key, _)| *key) != Some(preview_key) {
+                let shrink = (1600.0 / preview.width() as f32).min(4096.0 / preview.height() as f32).min(1.0);
+                let reduced = image::imageops::thumbnail(
+                    &*preview,
+                    ((preview.width() as f32 * shrink) as u32).max(1),
+                    ((preview.height() as f32 * shrink) as u32).max(1),
+                );
+                self.scrolling_preview_cache = Some((preview_key, rgba_to_render_image(&reduced)));
+            }
+            let render = self.scrolling_preview_cache.as_ref().map(|(_, render)| render.clone())?;
             let core_save = self.core.clone();
             let core_discard = self.core.clone();
             let save_img = preview.clone();
@@ -684,6 +708,7 @@ impl DashboardView {
                             .on_click(move |_, _, cx| {
                                 core_discard.update(cx, |core, cx| {
                                     core.scrolling_preview = None;
+                                    core.active_hotkey_override = None;
                                     core.set_status("Discarded scrolling capture");
                                     cx.notify();
                                 });
@@ -694,7 +719,7 @@ impl DashboardView {
                                 let img = save_img.clone();
                                 core_save.update(cx, |core, cx| {
                                     core.scrolling_preview = None;
-                                    core.save_scrolling_capture(img);
+                                    core.save_scrolling_capture((*img).clone());
                                     cx.notify();
                                 });
                             })

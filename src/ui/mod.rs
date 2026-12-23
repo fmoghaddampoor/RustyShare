@@ -4,6 +4,10 @@
 pub mod capture_shapes;
 /// GPUI capture overlay window.
 pub mod capture_overlay_gpui;
+/// Vector icons for the capture overlay's annotation toolbar.
+pub mod annotation_icons;
+/// Incremental annotation preview shared by the overlay and the editor.
+pub mod annotation_preview;
 /// Root dashboard window, titlebar, sidebar, and shared helpers.
 pub mod dashboard;
 /// GPUI annotation editor page.
@@ -11,6 +15,7 @@ pub mod editor_page;
 /// Framework-agnostic 2D geometry primitives shared across layout and retouching modules.
 pub mod geom;
 /// RGBA-to-BGRA `RenderImage` conversion and bounded thumbnail caching for GPUI.
+pub mod file_dialog;
 pub mod gpui_image;
 /// GPUI Home dashboard page.
 pub mod home_page;

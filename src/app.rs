@@ -226,6 +226,23 @@ pub struct OverlayLaunch {
     pub windows: Vec<WindowInfo>,
 }
 
+impl OverlayLaunch {
+    /// Topmost window under a virtual-desktop position.
+    ///
+    /// A window that covers several whole monitors is an invisible helper layer; proposing it
+    /// would capture every monitor instead of the one the user points at.
+    pub fn window_under(&self, virtual_x: i32, virtual_y: i32) -> Option<&WindowInfo> {
+        self.windows.iter().find(|window| {
+            let covered_monitor_count = self
+                .monitors
+                .iter()
+                .filter(|monitor| window.rect.intersect(monitor.rect) == Some(monitor.rect))
+                .count();
+            window.rect.contains_point(virtual_x, virtual_y) && covered_monitor_count < 2
+        })
+    }
+}
+
 /// Data shown inside the post-capture toast window.
 #[derive(Clone)]
 pub struct ToastData {
@@ -275,6 +292,7 @@ pub(crate) enum BackgroundJobResult {
     UpdateChecked(Result<UpdateCheckInfo, String>),
     UpdateDownloaded(Result<PathBuf, String>),
     FfmpegInstalled(Result<PathBuf, String>),
+    UploadPathChosen { path: PathBuf, is_folder: bool },
     FolderArchived(Result<PathBuf, String>),
     TrimmedMp4(Result<crate::recording::PostProcessResult, String>),
     ExportedGif(Result<crate::recording::PostProcessResult, String>),
@@ -290,6 +308,8 @@ pub(crate) enum BackgroundJobResult {
 /// `WM_MOVE`/`WM_SIZE` callbacks never re-enter a borrowed GPUI `App`.
 pub(crate) enum WinOp {
     PlaceDashboard { hwnd: isize, bounds: CaptureRect, maximized: bool, always_on_top: bool },
+    /// Restores the dashboard to `bounds` and immediately starts a native header drag.
+    PlaceDashboardAndDrag { hwnd: isize, bounds: CaptureRect, always_on_top: bool },
     MaximizeDashboard { hwnd: isize, always_on_top: bool },
     RestoreCentered { hwnd: isize, width: u32, height: u32, always_on_top: bool },
     BringToForeground(isize),
@@ -310,6 +330,10 @@ pub(crate) fn spawn_winop_worker(rx: Receiver<WinOp>) {
                 match op {
                     WinOp::PlaceDashboard { hwnd, bounds, maximized, always_on_top } => {
                         win32_window::place_dashboard(hwnd, bounds, maximized, always_on_top);
+                    }
+                    WinOp::PlaceDashboardAndDrag { hwnd, bounds, always_on_top } => {
+                        win32_window::place_dashboard(hwnd, bounds, false, always_on_top);
+                        win32_window::start_window_drag(hwnd);
                     }
                     WinOp::MaximizeDashboard { hwnd, always_on_top } => {
                         win32_window::maximize_to_work_area(hwnd, always_on_top);
@@ -400,7 +424,6 @@ pub fn run_gpui_app(
 
             let core = cx.new(|_| {
                 RustyShareCore::new(
-                    start_minimized_override,
                     pending_startup_cli,
                     wake_tx.clone(),
                     Arc::clone(&app_exited),
@@ -436,6 +459,12 @@ pub fn run_gpui_app(
                         if core.dashboard_window.is_some_and(|h| h.window_id() == window_id) {
                             core.dashboard_window = None;
                             core.dashboard_hwnd = None;
+
+                            // Playback must not continue without a visible player.
+                            core.viewer = None;
+                            if matches!(core.dashboard_page, DashboardPage::Viewer(_)) {
+                                core.dashboard_page = DashboardPage::History(crate::history::MediaFilter::All);
+                            }
                             changed = true;
                         }
                         if core.overlay_window.is_some_and(|h| h.window_id() == window_id) {
@@ -467,7 +496,9 @@ pub fn run_gpui_app(
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let _window_closed_guard = window_closed_sub;
 
-                if !start_minimized_override {
+                let start_minimized = start_minimized_override
+                    || cx.update(|cx| core.read(cx).settings.start_minimized_to_tray);
+                if !start_minimized {
                     if let Err(err) = open_or_focus_dashboard(&core, cx).await {
                         log::error!("Failed to open initial GPUI dashboard: {err:#}");
                     }
@@ -481,6 +512,36 @@ pub fn run_gpui_app(
                 }
                 if let Err(err) = sync_windows(&core, cx).await {
                     log::error!("Window sync error: {err:#}");
+                }
+
+                // Debug-only QA hook: open a capture overlay shortly after startup.
+                #[cfg(debug_assertions)]
+                if let Ok(kind) = std::env::var("RUSTYSHARE_QA_OVERLAY") {
+                    use crate::ui::capture_overlay_gpui::CapturePurpose as QaPurpose;
+                    let purpose = match kind.as_str() {
+                        "pin" => QaPurpose::PinRegion,
+                        "light" => QaPurpose::SnapshotLight,
+                        "ruler" => QaPurpose::ScreenRuler,
+                        "gif" => QaPurpose::PickGifRegion,
+                        "video" => QaPurpose::PickVideoRegion,
+                        "ocr" => QaPurpose::OcrRegion,
+                        "color" => QaPurpose::ColorPicker,
+                        "qr" => QaPurpose::ScanQrRegion,
+                        _ => QaPurpose::SnapshotAnnotate,
+                    };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+                    cx.update(|cx| {
+                        core.update(cx, |core, cx| {
+                            core.schedule_or_open_capture_overlay(purpose);
+                            cx.notify();
+                        });
+                    });
+                    if let Err(err) = sync_windows(&core, cx).await {
+                        log::error!("QA overlay sync error: {err:#}");
+                    }
+                    qa_overlay_script(&core, cx).await;
                 }
 
                 while let Ok(first_signal) = wake_rx.recv().await {
@@ -550,6 +611,8 @@ pub(crate) async fn open_or_focus_dashboard(
     cx: &mut AsyncApp,
 ) -> anyhow::Result<()> {
     let (existing, hwnd_opt, always_on_top, saved, is_maximized, winop_tx) = cx.update(|cx| {
+        // Keep the position the user last moved the window to.
+        core.update(cx, |core, _| core.remember_dashboard_placement());
         let c = core.read(cx);
         (
             c.dashboard_window,
@@ -904,7 +967,9 @@ async fn sync_hud_window(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) -> an
             send_hud_bounds(core, hwnd, countdown, mode, cx);
         }
     } else if needed {
-        if let Some(hwnd) = hwnd {
+        // Reposition only when the layout changes, so the user can drag the HUD elsewhere.
+        let is_placed = cx.update(|cx| core.read(cx).hud_layout == Some((countdown, mode)));
+        if let Some(hwnd) = hwnd.filter(|_| !is_placed) {
             send_hud_bounds(core, hwnd, countdown, mode, cx);
         }
     } else if let Some(old) = handle {
@@ -927,29 +992,36 @@ fn send_hud_bounds(
     mode: Option<RecordingMode>,
     cx: &mut AsyncApp,
 ) {
-    let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
+    let winop_tx = cx.update(|cx| {
+        core.update(cx, |core, _| core.hud_layout = Some((countdown, mode)));
+        core.read(cx).winop_tx.clone()
+    });
     if countdown {
         let (rect, w, h) = cx.update(|cx| {
             let c = core.read(cx);
             let rect = c.pending_video_countdown.as_ref().map(|cd| cd.rect).unwrap_or_else(get_primary_monitor_rect);
-            (rect, 270i32, 185i32)
+            (rect, 270.0f32, 185.0f32)
         });
         let mon = enumerate_monitors()
             .into_iter()
             .find(|m| m.rect.contains_point(rect.x + (rect.width / 2) as i32, rect.y + (rect.height / 2) as i32))
             .map_or_else(get_primary_monitor_rect, |m| m.rect);
+        let scale = win32_window::monitor_scale_at(mon.x + 1, mon.y + 1);
+        let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
         let x = mon.x + (mon.width as i32 - w) / 2;
         let y = mon.y + (mon.height as i32 - h) / 2;
         let _ = winop_tx.send(WinOp::HudBounds { hwnd, x, y, width: w as u32, height: h as u32, exclude: true });
     } else {
         let (w, h) = match mode.unwrap_or(RecordingMode::Video) {
-            RecordingMode::Video => (640u32, 46u32),
-            RecordingMode::Audio => (480, 46),
-            RecordingMode::Gif => (300, 46),
+            RecordingMode::Video => (640.0f32, 46.0f32),
+            RecordingMode::Audio => (480.0, 46.0),
+            RecordingMode::Gif => (300.0, 46.0),
         };
         let mon = get_primary_monitor_rect();
+        let scale = win32_window::monitor_scale_at(mon.x + 1, mon.y + 1);
+        let (w, h) = ((w * scale).round() as u32, (h * scale).round() as u32);
         let x = mon.x + (mon.width as i32 - w as i32) / 2;
-        let y = mon.y + 12;
+        let y = mon.y + (12.0 * scale) as i32;
         let _ = winop_tx.send(WinOp::HudBounds { hwnd, x, y, width: w, height: h, exclude: true });
     }
 }
@@ -1020,7 +1092,7 @@ async fn open_pin_window(
     });
     let winop_tx = cx.update(|cx| core.read(cx).winop_tx.clone());
     if let Some(hwnd) = hwnd {
-        let dpi_scale = 1.0f32;
+        let dpi_scale = win32_window::monitor_scale_at(0, 0);
         let _ = winop_tx.send(WinOp::PinSetup {
             hwnd,
             x: (x * dpi_scale) as i32,
@@ -1102,7 +1174,11 @@ pub struct RustyShareCore {
     pub last_capture_region: Option<CaptureRect>,
     pub active_hotkey_override: Option<HotkeyTaskOverride>,
     pub scrolling_rx: Option<Receiver<crate::capture::ScrollingCaptureUpdate>>,
-    pub scrolling_preview: Option<RgbaImage>,
+    pub scrolling_preview: Option<Arc<RgbaImage>>,
+    /// Settings changed by typing or dragging, written on the next timer tick.
+    pub settings_save_pending: bool,
+    /// Countdown flag and recording mode the HUD window was last sized for.
+    hud_layout: Option<(bool, Option<RecordingMode>)>,
     pub auto_capture_region: Option<CaptureRect>,
     pub auto_capture_next_at: Option<Instant>,
     pub auto_capture_count: u32,
@@ -1186,16 +1262,12 @@ pub struct RustyShareCore {
 
 impl RustyShareCore {
     pub(crate) fn new(
-        start_minimized_override: bool,
         pending_startup_cli: Option<(bool, PathBuf)>,
         wake_tx: async_channel::Sender<WakeSignal>,
         app_exited: Arc<AtomicBool>,
         winop_tx: Sender<WinOp>,
     ) -> Self {
-        let mut settings = AppSettings::load();
-        if start_minimized_override {
-            settings.start_minimized_to_tray = true;
-        }
+        let settings = AppSettings::load();
         let saved_window_layout = settings.window_layout.clone();
         let is_dashboard_maximized = saved_window_layout.dashboard.is_none_or(|d| d.maximized);
         let palette = apply_theme_preset_with_custom(settings.active_theme_preset(), Some(&settings.custom_theme));
@@ -1332,6 +1404,8 @@ impl RustyShareCore {
             active_hotkey_override: None,
             scrolling_rx: None,
             scrolling_preview: None,
+            settings_save_pending: false,
+            hud_layout: None,
             auto_capture_region: None,
             auto_capture_next_at: None,
             auto_capture_count: 0,
@@ -1455,6 +1529,21 @@ impl RustyShareCore {
     pub fn shutdown(&mut self) {
         self.exiting = true;
         self.app_exited.store(true, Ordering::Release);
+
+        // Finalize a running recording; an MP4 without its index cannot be played.
+        self.pending_video_countdown = None;
+        self.recording_border = None;
+        if self.recorder.is_recording() {
+            match self.recorder.stop() {
+                Ok(done) => {
+                    self.add_recording_to_history(done);
+                }
+                Err(err) => log::error!("Could not finish the recording on exit: {err}"),
+            }
+        }
+        if std::mem::take(&mut self.settings_save_pending) {
+            self.persist_settings();
+        }
         self.save_dashboard_placement();
         if let Some(tray) = self.tray.take() {
             tray.remove_icon();
@@ -1489,6 +1578,17 @@ impl RustyShareCore {
         if win32_window::is_window_zoomed(hwnd) || win32_window::bounds_fill_work_area(bounds) {
             self.is_dashboard_maximized = true;
         }
+        self.record_dashboard_bounds(bounds);
+    }
+
+    /// Drops the stored placement while Windows still has to centre a restored dashboard.
+    fn forget_dashboard_bounds(&mut self) {
+        self.saved_window_layout.dashboard = None;
+        self.settings.window_layout.dashboard = None;
+    }
+
+    /// Stores `bounds` as the dashboard placement for its current maximized state.
+    fn record_dashboard_bounds(&mut self, bounds: CaptureRect) {
         let previous = self.saved_window_layout.dashboard;
         let placement = DashboardPlacement {
             bounds,
@@ -1505,6 +1605,49 @@ impl RustyShareCore {
         self.settings.window_layout.dashboard = Some(placement);
     }
 
+    /// Restores a maximized dashboard to its saved bounds and hands the gesture to a native header drag.
+    ///
+    /// The saved restored size is reused and placed so the header stays under the pointer.
+    pub fn restore_dashboard_for_drag(&mut self) {
+        if !self.is_dashboard_maximized {
+            return;
+        }
+        let Some(hwnd) = self.dashboard_hwnd else { return };
+        self.is_dashboard_maximized = false;
+        let always_on_top = self.settings.always_on_top;
+        let saved = self
+            .settings
+            .window_layout
+            .dashboard
+            .and_then(|placement| placement.restored_bounds)
+            .filter(|bounds| !win32_window::bounds_fill_work_area(*bounds));
+        if let Some(saved_bounds) = saved {
+            let bounds = win32_window::restored_bounds_under_cursor(hwnd, saved_bounds);
+            win32_window::release_mouse_capture();
+            let _ = self.winop_tx.send(WinOp::PlaceDashboardAndDrag {
+                hwnd,
+                bounds,
+                always_on_top,
+            });
+            let placement = DashboardPlacement {
+                bounds,
+                restored_bounds: Some(bounds),
+                maximized: false,
+            };
+            self.settings.window_layout.dashboard = Some(placement);
+            self.saved_window_layout.dashboard = Some(placement);
+        } else {
+            let _ = self.winop_tx.send(WinOp::RestoreCentered {
+                hwnd,
+                width: 1200,
+                height: 780,
+                always_on_top,
+            });
+            self.forget_dashboard_bounds();
+        }
+        let _ = self.settings.save();
+    }
+
     /// Maximizes the dashboard to the monitor work area or restores the previous bounds.
     pub fn set_dashboard_maximized(&mut self, maximized: bool) {
         self.remember_dashboard_placement();
@@ -1515,6 +1658,9 @@ impl RustyShareCore {
                 let _ = self
                     .winop_tx
                     .send(WinOp::MaximizeDashboard { hwnd, always_on_top });
+                if let Some(bounds) = win32_window::dashboard_bounds(hwnd) {
+                    self.record_dashboard_bounds(bounds);
+                }
             } else if let Some(bounds) = self
                 .settings
                 .window_layout
@@ -1528,6 +1674,10 @@ impl RustyShareCore {
                     maximized: false,
                     always_on_top,
                 });
+
+                // The window is still maximized until the worker has placed it, so record the
+                // requested bounds. Reading them back now would mark it as maximized again.
+                self.record_dashboard_bounds(bounds);
             } else {
                 let _ = self.winop_tx.send(WinOp::RestoreCentered {
                     hwnd,
@@ -1535,9 +1685,9 @@ impl RustyShareCore {
                     height: 780,
                     always_on_top,
                 });
+                self.forget_dashboard_bounds();
             }
         }
-        self.remember_dashboard_placement();
         let _ = self.settings.save();
     }
 
@@ -1644,6 +1794,10 @@ impl RustyShareCore {
     fn tick(&mut self) -> bool {
         let now = Instant::now();
         let mut dirty = false;
+
+        if std::mem::take(&mut self.settings_save_pending) {
+            self.persist_settings();
+        }
 
         if let Some((_, at)) = &self.status_message {
             if now.duration_since(*at) > Duration::from_secs(9) {
@@ -2056,6 +2210,12 @@ impl RustyShareCore {
                 self.ocr_busy = false;
                 self.show_ocr_dialog = true;
                 self.ocr_source_name = name;
+                let is_text_copied = self.ocr_auto_copy_pending
+                    && result.as_ref().is_ok_and(|ocr| !ocr.full_text.trim().is_empty());
+                if !is_text_copied {
+                    // The result dialog lives in the dashboard.
+                    self.show_dashboard(self.dashboard_page.clone());
+                }
                 if let Ok(res) = &result {
                     if self.ocr_auto_copy_pending && !res.full_text.trim().is_empty() {
                         let _ = copy_text_to_clipboard(&res.full_text);
@@ -2091,7 +2251,8 @@ impl RustyShareCore {
 
     /// Applies edited text to the state identified by the inline edit key.
     pub fn apply_inline_edit(&mut self, text: &str) {
-        let Some(edit) = self.inline_edit.as_ref() else { return };
+        let Some(edit) = self.inline_edit.as_mut() else { return };
+        edit.value = text.to_string();
         let key = edit.key.clone();
         if key == "modal.upload_text" {
             if let Some(slot) = self.upload_text_modal.as_mut() {
@@ -2151,4 +2312,193 @@ fn resolve_rect(rect: Option<CaptureRect>, monitor_index: Option<usize>) -> Capt
         .find(|m| m.index == index)
         .map(|m| m.rect)
         .unwrap_or_else(get_primary_monitor_rect)
+}
+
+/// Debug-only scripted pointer input for exercising the capture overlay without OS input.
+#[cfg(debug_assertions)]
+async fn qa_overlay_script(core: &Entity<RustyShareCore>, cx: &mut AsyncApp) {
+    let Ok(script) = std::env::var("RUSTYSHARE_QA_OVERLAY_SCRIPT") else {
+        return;
+    };
+    let mut handle = None;
+    for _ in 0..80 {
+        cx.background_executor()
+            .timer(Duration::from_millis(120))
+            .await;
+        handle = cx.update(|cx| core.read(cx).overlay_window);
+        if handle.is_some() {
+            break;
+        }
+    }
+    let Some(handle) = handle else {
+        log::warn!("QA script: overlay window never opened");
+        return;
+    };
+    log::info!("QA script: running {script}");
+    cx.background_executor()
+        .timer(Duration::from_millis(700))
+        .await;
+    for step in script.split(';') {
+        let step = step.trim();
+        if step.is_empty() {
+            continue;
+        }
+        let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
+        let nums: Vec<f32> = arg
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        match cmd {
+            "wait" => {
+                let ms = nums.first().copied().unwrap_or(100.0) as u64;
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+            }
+            "m" if nums.len() >= 2 => {
+                qa_dispatch(cx, handle, qa_move_event(nums[0], nums[1], None));
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+            }
+            "d" if nums.len() >= 2 => {
+                qa_dispatch(cx, handle, qa_down_event(nums[0], nums[1]));
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            "u" if nums.len() >= 2 => {
+                qa_dispatch(cx, handle, qa_up_event(nums[0], nums[1]));
+                cx.background_executor().timer(Duration::from_millis(180)).await;
+            }
+            "click" if nums.len() >= 2 => {
+                qa_dispatch(cx, handle, qa_move_event(nums[0], nums[1], None));
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                qa_dispatch(cx, handle, qa_down_event(nums[0], nums[1]));
+                cx.background_executor().timer(Duration::from_millis(90)).await;
+                qa_dispatch(cx, handle, qa_up_event(nums[0], nums[1]));
+                cx.background_executor().timer(Duration::from_millis(220)).await;
+            }
+            "drag" if nums.len() >= 4 => {
+                let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
+                qa_dispatch(cx, handle, qa_move_event(x1, y1, None));
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                qa_dispatch(cx, handle, qa_down_event(x1, y1));
+                cx.background_executor().timer(Duration::from_millis(90)).await;
+                for i in 1..=8 {
+                    let t = i as f32 / 8.0;
+                    let x = x1 + (x2 - x1) * t;
+                    let y = y1 + (y2 - y1) * t;
+                    qa_dispatch(cx, handle, qa_move_event(x, y, Some(gpui::MouseButton::Left)));
+                    cx.background_executor().timer(Duration::from_millis(45)).await;
+                }
+                qa_dispatch(cx, handle, qa_up_event(x2, y2));
+                cx.background_executor().timer(Duration::from_millis(260)).await;
+            }
+            // Drags for about 1.5 s with a mouse-like event rate and logs the frame rate.
+            "bench" if nums.len() >= 4 => {
+                use crate::ui::capture_overlay_gpui::RENDERED_FRAMES;
+                let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
+                qa_dispatch(cx, handle, qa_move_event(x1, y1, None));
+                qa_dispatch(cx, handle, qa_down_event(x1, y1));
+                let first_frame = RENDERED_FRAMES.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let mut slowest_step = Duration::ZERO;
+                while started.elapsed() < Duration::from_millis(1500) {
+                    let step_started = Instant::now();
+                    let t = (started.elapsed().as_secs_f32() / 1.5).min(1.0);
+                    let x = x1 + (x2 - x1) * t;
+                    let y = y1 + (y2 - y1) * t;
+                    qa_dispatch(cx, handle, qa_move_event(x, y, Some(gpui::MouseButton::Left)));
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                    slowest_step = slowest_step.max(step_started.elapsed());
+                }
+                let frames = RENDERED_FRAMES.load(Ordering::Relaxed) - first_frame;
+                log::info!(
+                    "QA bench: {:.0} frames/s, slowest step {} ms",
+                    frames as f32 / started.elapsed().as_secs_f32(),
+                    slowest_step.as_millis()
+                );
+                qa_dispatch(cx, handle, qa_up_event(x2, y2));
+                cx.background_executor().timer(Duration::from_millis(260)).await;
+            }
+            _ => {
+                log::warn!("QA script: unknown step {step}");
+            }
+        }
+    }
+    log::info!("QA script: done");
+}
+
+#[cfg(debug_assertions)]
+fn qa_dispatch(cx: &mut AsyncApp, handle: AnyWindowHandle, event: gpui::PlatformInput) {
+    cx.update(|cx| {
+        let _ = handle.update(cx, |_view, window, cx| {
+            window.dispatch_event(event, cx);
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+fn qa_move_event(x: f32, y: f32, pressed: Option<gpui::MouseButton>) -> gpui::PlatformInput {
+    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+        position: gpui::point(gpui::px(x), gpui::px(y)),
+        pressed_button: pressed,
+        modifiers: gpui::Modifiers::default(),
+    })
+}
+
+#[cfg(debug_assertions)]
+fn qa_down_event(x: f32, y: f32) -> gpui::PlatformInput {
+    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: gpui::point(gpui::px(x), gpui::px(y)),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    })
+}
+
+#[cfg(debug_assertions)]
+fn qa_up_event(x: f32, y: f32) -> gpui::PlatformInput {
+    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: gpui::point(gpui::px(x), gpui::px(y)),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+    })
+}
+
+#[cfg(test)]
+mod overlay_launch_tests {
+    use super::*;
+
+    fn window(title: &str, rect: CaptureRect) -> WindowInfo {
+        WindowInfo { title: title.to_string(), rect }
+    }
+
+    #[test]
+    fn a_window_stretched_over_all_monitors_is_not_a_click_target() {
+        let left_monitor = CaptureRect::new(-1920, 0, 1920, 1080);
+        let right_monitor = CaptureRect::new(0, 0, 1920, 1080);
+        let monitors = [left_monitor, right_monitor]
+            .into_iter()
+            .enumerate()
+            .map(|(index, rect)| MonitorInfo {
+                index,
+                name: format!("Monitor {index}"),
+                rect,
+                is_primary: rect.x == 0,
+            })
+            .collect();
+        let launch = OverlayLaunch {
+            id: 1,
+            purpose: CapturePurpose::SnapshotAnnotate,
+            image: Arc::new(RgbaImage::new(1, 1)),
+            virtual_rect: CaptureRect::new(-1920, 0, 3840, 1080),
+            monitors,
+            windows: vec![
+                window("Helper layer", CaptureRect::new(-1920, 0, 3840, 1080)),
+                window("Maximized editor", CaptureRect::new(0, 0, 1920, 1080)),
+            ],
+        };
+
+        let target_title = |x, y| launch.window_under(x, y).map(|target| target.title.as_str());
+        assert_eq!(target_title(400, 300), Some("Maximized editor"));
+        assert_eq!(target_title(-400, 300), None);
+    }
 }

@@ -281,19 +281,32 @@ impl DashboardView {
         // ---- Determine playback needs & advance GIF/video frames ----
         let mut needs_animation = false;
         let mut audio_needs_refresh = false;
+        let mut needs_paused_frames = false;
         {
             let c = self.core.read(cx);
             if let Some(v) = c.viewer.as_ref().filter(|v| v.entry.id == entry.id) {
                 match &v.media {
                     ViewerMedia::Gif(_) => needs_animation = v.gif_playing,
-                    ViewerMedia::Video(p) => needs_animation = p.is_playing(),
+                    ViewerMedia::Video(p) => {
+                        needs_animation = p.is_playing();
+                        needs_paused_frames = !needs_animation;
+                    }
                     ViewerMedia::Audio(p) => audio_needs_refresh = p.waveform_pending() || p.is_playing(),
                     _ => {}
                 }
             }
         }
 
-        if needs_animation {
+
+        // A paused video still delivers a frame after seeking, and Play only takes effect a
+        // moment after the click. Replacing the task keeps a single poll pending.
+        self.paused_video_poll = needs_paused_frames.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
+        if needs_animation || needs_paused_frames {
             let eid = entry.id.clone();
             let mut new_frame: Option<RgbaImage> = None;
             let mut new_gen: Option<u64> = None;
@@ -317,7 +330,9 @@ impl DashboardView {
                         _ => {}
                     }
                 }
-                cx.notify();
+                if needs_animation {
+                    cx.notify();
+                }
             });
             if let Some(generation) = new_gen {
                 self.viewer_frame_gen = generation;

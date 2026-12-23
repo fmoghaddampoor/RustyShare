@@ -134,6 +134,12 @@ impl DxgiRegionCapturer {
 
     /// Captures a bottom-up BGRA slice for the target region (reusing previous frame on idle timeout).
     pub fn capture_bgra_bottom_up(&mut self) -> Result<&[u8], String> {
+        self.refresh_frame()?;
+        Ok(&self.bgra_bottom_up)
+    }
+
+    /// Copies the newest desktop image into `bgra_bottom_up`, keeping the old one while idle.
+    fn refresh_frame(&mut self) -> Result<(), String> {
         let timeout_ms = if self.has_cached_frame { 8 } else { 120 };
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -177,10 +183,10 @@ impl DxgiRegionCapturer {
                         }
                     }
                     let _ = self.duplication.ReleaseFrame();
-                    Ok(&self.bgra_bottom_up)
+                    Ok(())
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT && self.has_cached_frame => {
-                    Ok(&self.bgra_bottom_up)
+                    Ok(())
                 }
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                     Err("DXGI desktop duplication access lost".to_string())
@@ -191,12 +197,16 @@ impl DxgiRegionCapturer {
     }
 }
 
+/// Failed reconnections in a row after which a recording stays on GDI.
+const MAX_FAILED_RECONNECTIONS: u32 = 3;
+
 /// Unified screen region capturer using DXGI Desktop Duplication with automatic GDI fallback.
 pub enum ScreenRegionCapturer {
     Dxgi {
         dxgi: DxgiRegionCapturer,
         fallback_gdi: GdiRegionCapturer,
         use_fallback: bool,
+        failed_reconnections: u32,
     },
     Gdi(GdiRegionCapturer),
 }
@@ -213,6 +223,7 @@ impl ScreenRegionCapturer {
                         dxgi,
                         fallback_gdi: gdi,
                         use_fallback: false,
+                        failed_reconnections: 0,
                     });
                 }
                 Err(err) => {
@@ -236,13 +247,34 @@ impl ScreenRegionCapturer {
                 dxgi,
                 fallback_gdi,
                 use_fallback,
+                failed_reconnections,
             } => {
                 if !*use_fallback {
-                    match dxgi.capture_bgra_bottom_up() {
-                        Ok(slice) => return Ok(slice),
+                    match dxgi.refresh_frame() {
+                        Ok(()) => {
+                            *failed_reconnections = 0;
+                            return Ok(&dxgi.bgra_bottom_up);
+                        }
+
+                        // Windows drops the duplication on every display change, such as an overlay
+                        // closing or a resolution switch, and expects the capturer to reconnect.
                         Err(err) => {
-                            log::warn!("DXGI frame failed ({err}); switching seamlessly to GDI");
-                            *use_fallback = true;
+                            *failed_reconnections += 1;
+                            let reconnected = if *failed_reconnections <= MAX_FAILED_RECONNECTIONS {
+                                DxgiRegionCapturer::new(dxgi.rect)
+                            } else {
+                                Err("too many failed reconnections".to_string())
+                            };
+                            match reconnected {
+                                Ok(new_dxgi) => {
+                                    log::info!("DXGI frame failed ({err}); reconnected to the desktop");
+                                    *dxgi = new_dxgi;
+                                }
+                                Err(reconnect_err) => {
+                                    log::warn!("DXGI frame failed ({err}; {reconnect_err}); switching seamlessly to GDI");
+                                    *use_fallback = true;
+                                }
+                            }
                         }
                     }
                 }

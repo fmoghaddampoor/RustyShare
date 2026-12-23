@@ -11,7 +11,7 @@ use crate::ui::widgets::{
 };
 use gpui::{
     div, prelude::*, px, AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, SharedString, Stateful, Subscription, Window,
+    KeyDownEvent, MouseButton, SharedString, Stateful, Subscription, Window, WindowControlArea,
 };
 
 /// Root view of the main RustyShare dashboard window.
@@ -25,9 +25,14 @@ pub struct DashboardView {
     pub(crate) _search_sub: Subscription,
     pub(crate) last_edit_seq: u64,
     pub(crate) last_search_text: String,
+    pub(crate) requested_thumbnails: std::collections::HashSet<String>,
+    pub(crate) paused_video_poll: Option<gpui::Task<()>>,
+    pub(crate) scrolling_preview_cache: Option<(usize, std::sync::Arc<gpui::RenderImage>)>,
     pub(crate) thumb_cache: crate::ui::gpui_image::ThumbnailCache,
     pub(crate) editor_drag: Option<crate::ui::editor_page::EditorDrag>,
     pub(crate) editor_preview: Option<crate::ui::editor_page::EditorPreview>,
+    /// Layers shown instead of `editor_preview` while an annotation is being moved.
+    pub(crate) editor_move_preview: Option<crate::ui::annotation_preview::AnnotationPreview>,
     pub(crate) editor_view: std::rc::Rc<
         std::cell::Cell<Option<crate::ui::editor_page::EditorViewTransform>>,
     >,
@@ -35,13 +40,17 @@ pub struct DashboardView {
     pub(crate) viewer_frame_gen: u64,
     pub(crate) viewer_frame_entry: String,
     pub(crate) viewer_last_tick: std::time::Instant,
-    pub(crate) tool_preview_cache: Option<(u64, std::sync::Arc<gpui::RenderImage>)>,
+    pub(crate) tool_preview_cache: Option<((crate::app::ToolsTab, u64), std::sync::Arc<gpui::RenderImage>)>,
     pub(crate) hotkey_override_open: Option<crate::config::HotkeyAction>,
     pub(crate) workflow_override_open: Option<String>,
     pub(crate) about_status: Option<String>,
     pub(crate) theme_menu_open: bool,
     pub(crate) theme_menu_anchor: Option<gpui::Bounds<gpui::Pixels>>,
     pub(crate) theme_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// Header press on a maximized dashboard that becomes a restore-and-move once it travels.
+    pub(crate) maximized_drag_press: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
+    /// Expiry deadline for ignoring the echo of our own posted `WM_NCLBUTTONDOWN` caption drag.
+    pub(crate) drag_echo_until: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
 }
 
 impl DashboardView {
@@ -105,9 +114,13 @@ impl DashboardView {
             _search_sub: search_sub,
             last_edit_seq: 0,
             last_search_text: String::new(),
+            requested_thumbnails: std::collections::HashSet::new(),
+            paused_video_poll: None,
+            scrolling_preview_cache: None,
             thumb_cache: crate::ui::gpui_image::ThumbnailCache::new(),
             editor_drag: None,
             editor_preview: None,
+            editor_move_preview: None,
             editor_view: std::rc::Rc::new(std::cell::Cell::new(None)),
             viewer_frame: None,
             viewer_frame_gen: 0,
@@ -120,10 +133,12 @@ impl DashboardView {
             theme_menu_open: false,
             theme_menu_anchor: None,
             theme_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            maximized_drag_press: std::rc::Rc::new(std::cell::Cell::new(None)),
+            drag_echo_until: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
-    fn sync_inputs(&mut self, cx: &mut Context<Self>) {
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (seq, edit_snapshot, search_text) = {
             let c = self.core.read(cx);
             (c.edit_seq, c.inline_edit.clone(), c.history_search.clone())
@@ -136,6 +151,7 @@ impl DashboardView {
                     input.set_placeholder(edit.hint.clone(), cx);
                     input.set_value(edit.value.clone(), cx);
                 });
+                window.focus(&self.edit_focus, cx);
             }
         }
         if search_text != self.last_search_text {
@@ -285,6 +301,30 @@ impl DashboardView {
             .into_any_element()
     }
 
+    /// Restores a maximized dashboard and starts moving it once a header press has travelled.
+    fn continue_maximized_drag(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(press_position) = self.maximized_drag_press.get() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.maximized_drag_press.set(None);
+            return;
+        }
+        let horizontal_travel = (event.position.x - press_position.x).as_f32();
+        let vertical_travel = (event.position.y - press_position.y).as_f32();
+        if horizontal_travel.hypot(vertical_travel) < 4.0 {
+            return;
+        }
+        self.maximized_drag_press.set(None);
+        self.drag_echo_until.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(600),
+        ));
+        self.core.update(cx, |core, cx| {
+            core.restore_dashboard_for_drag();
+            cx.notify();
+        });
+    }
+
     fn render_titlebar(
         &self,
         palette: &AppPalette,
@@ -306,6 +346,8 @@ impl DashboardView {
         let core_pin = self.core.clone();
         let core_about = self.core.clone();
         let core_drag = self.core.clone();
+        let drag_echo = self.drag_echo_until.clone();
+        let maximized_drag_press = self.maximized_drag_press.clone();
         let tip_palette_max = palette.clone();
         let tip_palette_min = palette.clone();
         let tip_palette_pin = palette.clone();
@@ -340,22 +382,33 @@ impl DashboardView {
                     .gap(px(8.0))
                     .h_full()
                     .min_w(px(0.0))
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    // Windows moves the window itself while the pointer is over a caption area. A
+                    // maximized dashboard keeps the press in the client area instead, so it can
+                    // be restored under the pointer before the native move starts.
+                    .when(!is_maximized, |area| {
+                        area.window_control_area(WindowControlArea::Drag)
+                    })
+                    .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                        maximized_drag_press.set(None);
+
+                        // The caption press posted after restoring a maximized window only starts
+                        // the native move loop; it is not a user click.
+                        if let Some(echo_deadline) = drag_echo.take() {
+                            if std::time::Instant::now() <= echo_deadline {
+                                return;
+                            }
+                        }
                         if event.click_count >= 2 {
                             core_drag.update(cx, |core, cx| {
                                 let next = !core.is_dashboard_maximized;
                                 core.set_dashboard_maximized(next);
                                 cx.notify();
                             });
-                        } else {
-                            // Dragging a maximized window first restores it, then continues the move.
-                            core_drag.update(cx, |core, cx| {
-                                if core.is_dashboard_maximized {
-                                    core.set_dashboard_maximized(false);
-                                    cx.notify();
-                                }
-                            });
-                            window.start_window_move();
+
+                            // Keep DefWindowProc from also toggling the native maximized state.
+                            cx.stop_propagation();
+                        } else if core_drag.read(cx).is_dashboard_maximized {
+                            maximized_drag_press.set(Some(event.position));
                         }
                     })
                     .child(rustyshare_emblem(26.0))
@@ -569,7 +622,17 @@ impl Focusable for DashboardView {
 
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_inputs(cx);
+        self.sync_inputs(window, cx);
+
+        // Leaving the viewer ends its playback; reopening an item loads it again.
+        let has_left_viewer = {
+            let core = self.core.read(cx);
+            core.viewer.is_some() && !matches!(core.dashboard_page, DashboardPage::Viewer(_))
+        };
+        if has_left_viewer {
+            self.core.update(cx, |core, _| core.viewer = None);
+            self.paused_video_poll = None;
+        }
         let (palette, page, is_maximized, status_msg) = {
             let c = self.core.read(cx);
             (
@@ -621,6 +684,9 @@ impl Render for DashboardView {
             .track_focus(&self.root_focus)
             .key_context("Dashboard")
             .on_key_down(cx.listener(Self::on_root_key_down))
+            .on_mouse_move(cx.listener(|this, event, _window, cx| {
+                this.continue_maximized_drag(event, cx);
+            }))
             .child(self.render_titlebar(&palette, is_maximized, cx))
             .child(
                 div()

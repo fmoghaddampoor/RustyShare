@@ -64,8 +64,39 @@ impl RustyShareCore {
         }
     }
 
+    fn is_capture_overlay_open(&self) -> bool {
+        self.overlay_window.is_some() || self.overlay_launch.is_some()
+    }
+
+    /// Keeps the toast, and the dashboard when requested, out of the next screen grab.
+    ///
+    /// Hiding a window needs its UI thread, which is busy while it captures, so the windows are
+    /// excluded from capture instead. Pass the result to [`Self::end_capture_exclusion`].
+    fn begin_capture_exclusion(&self, exclude_dashboard: bool) -> Vec<isize> {
+        let dashboard = self.dashboard_hwnd.filter(|_| exclude_dashboard);
+        let excluded: Vec<isize> = self.toast_hwnd.into_iter().chain(dashboard).collect();
+        for &hwnd in &excluded {
+            win32_window::set_exclude_from_capture(hwnd, true);
+        }
+        if !excluded.is_empty() {
+            win32_window::flush_dwm();
+            win32_window::flush_dwm();
+        }
+        excluded
+    }
+
+    fn end_capture_exclusion(&self, excluded: Vec<isize>) {
+        for hwnd in excluded {
+            win32_window::set_exclude_from_capture(hwnd, false);
+        }
+    }
+
     /// Freezes the virtual desktop and launches the GPUI capture overlay window.
     pub fn open_capture_overlay(&mut self, purpose: CapturePurpose) {
+        if self.is_capture_overlay_open() {
+            log::info!("Ignoring {purpose:?}: a capture overlay is already open");
+            return;
+        }
         self.remember_dashboard_placement();
         let keep_rustyshare_visible = self.settings.capture_rustyshare_window
             && !matches!(purpose, Purpose::PickVideoRegion | Purpose::PickGifRegion);
@@ -91,7 +122,26 @@ impl RustyShareCore {
         let monitors = crate::capture::enumerate_monitors();
         let exclude_hwnd = if keep_rustyshare_visible { None } else { self.dashboard_hwnd };
         let windows = crate::capture::enumerate_visible_windows(exclude_hwnd);
-        match capture_virtual_screen().and_then(|f| f.into_rgba_image()) {
+        let excluded = self.begin_capture_exclusion(!keep_rustyshare_visible);
+        let captured = {
+            #[cfg(debug_assertions)]
+            {
+                if std::env::var_os("RUSTYSHARE_QA_FAKE_DESKTOP").is_some() {
+                    Ok(synth_qa_desktop(
+                        virtual_rect.width.max(64),
+                        virtual_rect.height.max(64),
+                    ))
+                } else {
+                    capture_virtual_screen().and_then(|f| f.into_rgba_image())
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                capture_virtual_screen().and_then(|f| f.into_rgba_image())
+            }
+        };
+        self.end_capture_exclusion(excluded);
+        match captured {
             Ok(mut img) => {
                 if self.should_capture_cursor()
                     && matches!(
@@ -138,6 +188,7 @@ impl RustyShareCore {
 
     /// Handles overlay cancellation (Esc / right-click / window closed externally).
     pub fn cancel_capture_overlay(&mut self) {
+        self.active_hotkey_override = None;
         self.overlay_window = None;
         self.overlay_hwnd = None;
         self.overlay_launch = None;
@@ -146,6 +197,7 @@ impl RustyShareCore {
 
     /// Completes a color-picker overlay click with the sampled `#RRGGBB` value.
     pub fn complete_overlay_color_picked(&mut self, hex: String) {
+        self.active_hotkey_override = None;
         self.overlay_window = None;
         self.overlay_hwnd = None;
         self.overlay_launch = None;
@@ -159,6 +211,7 @@ impl RustyShareCore {
 
     /// Completes a screen-ruler overlay drag with its measurement summary.
     pub fn complete_overlay_ruler(&mut self, summary: String) {
+        self.active_hotkey_override = None;
         self.overlay_window = None;
         self.overlay_hwnd = None;
         self.overlay_launch = None;
@@ -172,6 +225,11 @@ impl RustyShareCore {
         self.overlay_hwnd = None;
         self.overlay_launch = None;
         self.last_capture_region = Some(rect);
+
+        // Task overrides only apply to saved snapshots; never leak them into a later capture.
+        if !matches!(purpose, Purpose::SnapshotLight | Purpose::PickScrollingRegion) {
+            self.active_hotkey_override = None;
+        }
         match purpose {
             Purpose::SnapshotAnnotate => {
                 // Region snapshots open directly in the annotation editor so the capture
@@ -223,11 +281,14 @@ impl RustyShareCore {
             Purpose::PinRegion => {
                 self.pin_image(image, "Pinned region".to_string());
                 self.set_status("Pinned region to screen");
+                self.restore_dashboard_after_overlay();
             }
             Purpose::OcrRegion => {
+                self.restore_dashboard_after_overlay();
                 self.run_ocr_on_image("Region selection".to_string(), image);
             }
             Purpose::PickScrollingRegion => {
+                self.restore_dashboard_after_overlay();
                 self.begin_scrolling_capture(rect);
             }
             Purpose::ScanQrRegion => {
@@ -243,12 +304,54 @@ impl RustyShareCore {
                 self.show_dashboard(DashboardPage::Tools);
             }
             Purpose::PickVideoRegion => {
+                self.restore_dashboard_after_overlay();
                 self.begin_video_recording(rect, None);
             }
             Purpose::PickGifRegion => {
+                self.restore_dashboard_after_overlay();
                 self.begin_gif_recording(rect, None);
             }
             Purpose::ColorPicker | Purpose::ScreenRuler => {}
+        }
+    }
+
+    /// Completes an overlay annotation snapshot (Save / Copy / Enter) with explicit copy and save flags.
+    pub fn complete_overlay_snapshot(
+        &mut self,
+        rect: crate::capture::CaptureRect,
+        image: RgbaImage,
+        copy_to_clipboard: bool,
+        save_to_file: bool,
+    ) {
+        self.overlay_window = None;
+        self.overlay_hwnd = None;
+        self.overlay_launch = None;
+        self.last_capture_region = Some(rect);
+        let open_ed_final = self
+            .active_hotkey_override
+            .as_ref()
+            .and_then(|o| o.open_in_editor)
+            .unwrap_or(self.settings.after_capture.open_in_editor);
+        let stay_on_dashboard =
+            self.overlay_opened_from_dashboard && self.settings.capture_rustyshare_window;
+        log::info!(
+            "complete_overlay_snapshot ({}x{}, copy={}, save={}, open_editor={})",
+            image.width(),
+            image.height(),
+            copy_to_clipboard,
+            save_to_file,
+            open_ed_final
+        );
+        self.restore_dashboard_after_overlay();
+        match self.save_snapshot_image(&image, copy_to_clipboard, save_to_file) {
+            Ok(entry) => {
+                self.set_status(format!("Saved {}", entry.file_name));
+                self.finish_snapshot_capture(entry, image, open_ed_final, stay_on_dashboard);
+            }
+            Err(err) => {
+                log::error!("Snapshot save error: {err}");
+                self.set_status(format!("Snapshot error: {err}"));
+            }
         }
     }
 
@@ -259,17 +362,35 @@ impl RustyShareCore {
         rect: Option<crate::capture::CaptureRect>,
         monitor_index: Option<usize>,
     ) {
+        if self.is_capture_overlay_open() {
+            log::info!("Ignoring {mode} capture: a capture overlay is already open");
+            return;
+        }
+        self.remember_dashboard_placement();
         let was_dashboard = self.dashboard_window.is_some();
         let hide_before_capture = was_dashboard && !self.settings.capture_rustyshare_window;
-        let mut hid = false;
+        self.toast_data = None;
+        self.toast_hide_at = None;
+
+        // The dashboard is hidden after this handler returns, so "active window" means the
+        // window behind it.
+        let (mut mode, mut rect) = (mode, rect);
+        if mode == "active_window" && hide_before_capture {
+            if let Some(hwnd) = self.dashboard_hwnd.filter(|&hwnd| win32_window::is_window_foreground(hwnd)) {
+                let window_behind = crate::capture::enumerate_visible_windows(Some(hwnd))
+                    .into_iter()
+                    .find(|window| !window.title.trim().is_empty());
+                if let Some(window_behind) = window_behind {
+                    mode = "region";
+                    rect = Some(window_behind.rect);
+                }
+            }
+        }
+        let excluded = self.begin_capture_exclusion(hide_before_capture);
         if hide_before_capture {
-            self.toast_data = None;
-            self.toast_hide_at = None;
             if let Some(hwnd) = self.dashboard_hwnd {
                 let _ = self.winop_tx.send(WinOp::HideWindow(hwnd));
-                hid = true;
             }
-            thread::sleep(Duration::from_millis(140));
         }
 
         let ov = self.active_hotkey_override.take();
@@ -283,7 +404,10 @@ impl RustyShareCore {
             .unwrap_or(self.settings.after_capture.open_in_editor);
         self.active_hotkey_override = ov;
 
-        match self.capture_snapshot_with_image(mode, rect, monitor_index, copy_clip_final, &[]) {
+        let captured = self.capture_snapshot_with_image(mode, rect, monitor_index, copy_clip_final, &[]);
+        self.end_capture_exclusion(excluded);
+        self.active_hotkey_override = None;
+        match captured {
             Ok((entry, img)) => {
                 self.set_status(format!("Captured {}", entry.file_name));
                 let stay_on_dashboard = was_dashboard && self.settings.capture_rustyshare_window;
@@ -295,8 +419,6 @@ impl RustyShareCore {
                     if let Some(hwnd) = self.dashboard_hwnd {
                         let _ = self.winop_tx.send(WinOp::BringToForeground(hwnd));
                     }
-                } else if hid {
-                    // nothing else to restore
                 }
             }
         }
@@ -648,8 +770,7 @@ impl RustyShareCore {
         }
         if let Some(img) = completed_img {
             if self.settings.scroll_preview {
-                let thumb = image::imageops::thumbnail(&img, 1600, 4096);
-                self.scrolling_preview = Some(thumb);
+                self.scrolling_preview = Some(Arc::new(img));
                 self.show_dashboard(DashboardPage::History(crate::history::MediaFilter::All));
                 self.set_status("Scrolling capture complete — review and save or discard");
             } else {
@@ -689,12 +810,26 @@ impl RustyShareCore {
     // Recording
     // ------------------------------------------------------------------
 
+    /// Reports and refuses a new recording while one is running or counting down.
+    fn refuse_second_recording(&mut self) -> bool {
+        let busy = self.recorder.is_recording() || self.pending_video_countdown.is_some();
+        if busy {
+            self.set_status("A recording is already in progress");
+        }
+        busy
+    }
+
     /// Starts a video recording, honoring the configured countdown.
     pub fn begin_video_recording(&mut self, rect: crate::capture::CaptureRect, max_duration_secs: Option<f64>) {
+        self.active_hotkey_override = None;
+        if self.refuse_second_recording() {
+            return;
+        }
         let cd = self.settings.video.countdown_secs;
         if cd > 0 && max_duration_secs.is_none() {
             let start_at = Instant::now() + Duration::from_secs(u64::from(cd));
             let even_rect = rect.clamp_to_even();
+            log::info!("Video recording of {even_rect:?} starts in {cd}s");
             self.recording_border = Some(RecordingBorderOverlay::start(even_rect, true));
             self.pending_video_countdown = Some(crate::app::PendingVideoCountdown {
                 rect: even_rect,
@@ -731,6 +866,10 @@ impl RustyShareCore {
 
     /// Starts an animated GIF recording.
     pub fn begin_gif_recording(&mut self, rect: crate::capture::CaptureRect, max_duration_secs: Option<f64>) {
+        self.active_hotkey_override = None;
+        if self.refuse_second_recording() {
+            return;
+        }
         log::info!(
             "begin_gif_recording: {}x{} at ({},{})",
             rect.width,
@@ -756,6 +895,9 @@ impl RustyShareCore {
         log::info!("begin_audio_recording");
         set_crash_breadcrumb("begin_audio_recording");
         self.active_hotkey_override = None;
+        if self.refuse_second_recording() {
+            return;
+        }
         self.recording_border = None;
         match self.recorder.start_audio_only(&self.settings, None) {
             Ok(_) => self.on_recording_started(
@@ -803,6 +945,10 @@ impl RustyShareCore {
 
     /// Requests the active recording to stop and save.
     pub fn stop_active_recording(&mut self) {
+        if self.pending_video_countdown.is_some() {
+            self.cancel_recording_countdown();
+            return;
+        }
         if self.recorder.request_stop() {
             self.set_status("Saving recording...");
         }
@@ -836,6 +982,7 @@ impl RustyShareCore {
                 }
             }
             Err(err) => {
+                log::error!("Recording failed: {err}");
                 if let Some(tray) = &self.tray {
                     tray.set_recording(false, "Ready");
                 }
@@ -848,15 +995,8 @@ impl RustyShareCore {
         }
     }
 
-    /// Adds a completed recording to history and opens it in the viewer.
-    pub fn finalize_completed_recording(&mut self, done: CompletedRecording) -> HistoryEntry {
-        self.recording_border = None;
-        if self.settings.play_capture_sound {
-            crate::audio::sounds::play_record_stop();
-        }
-        if let Some(tray) = &self.tray {
-            tray.set_recording(false, "Ready");
-        }
+    /// Adds a finished recording to the history.
+    pub(crate) fn add_recording_to_history(&mut self, done: CompletedRecording) -> HistoryEntry {
         let kind = match done.mode {
             RecordingMode::Video => MediaKind::Video,
             RecordingMode::Gif => MediaKind::Gif,
@@ -871,6 +1011,19 @@ impl RustyShareCore {
             Some(done.duration_secs),
         );
         let _ = self.history.add_entry(entry.clone());
+        entry
+    }
+
+    /// Adds a completed recording to history and opens it in the viewer.
+    pub fn finalize_completed_recording(&mut self, done: CompletedRecording) -> HistoryEntry {
+        self.recording_border = None;
+        if self.settings.play_capture_sound {
+            crate::audio::sounds::play_record_stop();
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_recording(false, "Ready");
+        }
+        let entry = self.add_recording_to_history(done);
         if self.settings.after_capture.auto_upload {
             self.spawn_upload_job(
                 entry.id.clone(),
@@ -1030,6 +1183,7 @@ impl RustyShareCore {
         let upload = PendingUpload { entry_id, file_path, copy_url, provider, preferences };
         if self.settings.confirm_before_upload && provider != UploaderProvider::None {
             self.pending_uploads.push_back(upload);
+            self.show_dashboard(self.dashboard_page.clone());
         } else {
             self.queue_upload(upload);
         }
@@ -1437,17 +1591,28 @@ impl RustyShareCore {
 
     /// Opens a file picker and uploads the chosen file.
     pub fn prompt_and_upload_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
-            match self.ingest_external_file(&path, true) {
-                Ok(entry) => self.set_status(format!("Uploading {}", entry.file_name)),
-                Err(err) => self.set_status(format!("Upload failed: {err}")),
-            }
-        }
+        self.prompt_upload_path(false);
+    }
+
+    fn prompt_upload_path(&self, is_folder: bool) {
+        let tx = self.bg_job_tx.clone();
+        let wake = self.wake_tx.clone();
+        crate::ui::file_dialog::choose_on_thread(
+            rfd::FileDialog::new(),
+            move |dialog| if is_folder { dialog.pick_folder() } else { dialog.pick_file() },
+            move |path| {
+                let _ = tx.send(BackgroundJobResult::UploadPathChosen { path, is_folder });
+                let _ = wake.try_send(WakeSignal::BackgroundJob);
+            },
+        );
     }
 
     /// Archives a chosen folder to ZIP and uploads the archive.
     pub fn prompt_and_upload_folder(&mut self) {
-        let Some(folder) = rfd::FileDialog::new().pick_folder() else { return };
+        self.prompt_upload_path(true);
+    }
+
+    fn archive_and_upload_folder(&mut self, folder: PathBuf) {
         let Ok(output) = self.settings.generate_output_path("zip") else {
             self.set_status("Could not create an output path for the folder archive");
             return;
@@ -1635,6 +1800,7 @@ impl RustyShareCore {
                         }
                         if preferences.after_upload.show_result {
                             self.upload_results.push_back((file_name.clone(), res.final_url));
+                            self.show_dashboard(self.dashboard_page.clone());
                         }
                         if let Some(dest_dir) = preferences.move_to_folder {
                             if let Some(ref src_p) = local_path {
@@ -1778,6 +1944,11 @@ impl RustyShareCore {
                     Err(err) => self.set_status(format!("Could not shorten clipboard URL: {err}")),
                 }
             }
+            BackgroundJobResult::UploadPathChosen { path, is_folder: true } => self.archive_and_upload_folder(path),
+            BackgroundJobResult::UploadPathChosen { path, is_folder: false } => match self.ingest_external_file(&path, true) {
+                Ok(entry) => self.set_status(format!("Uploading {}", entry.file_name)),
+                Err(err) => self.set_status(format!("Upload failed: {err}")),
+            },
             BackgroundJobResult::FolderArchived(result) => {
                 match result.and_then(|path| self.ingest_external_file(&path, true)) {
                     Ok(entry) => self.set_status(format!("Queued {}", entry.file_name)),
@@ -2059,7 +2230,16 @@ impl RustyShareCore {
             "tools.hash_compare" => {}
             "tools.code_text" => self.tools_code_text = text.to_string(),
             "tools.code_title" => self.tools_code_title = value,
-            _ => {}
+            _ => {
+                let workflow_id = key.strip_prefix("wf.").and_then(|rest| rest.strip_suffix(".name"));
+                let workflows = &mut self.settings.hotkeys.custom_workflows;
+                if let Some(workflow) = workflows.iter_mut().find(|workflow| Some(workflow.id.as_str()) == workflow_id) {
+                    workflow.name = value;
+                }
+            }
+        }
+        if !key.starts_with("tools.") && !key.starts_with("editor.") {
+            self.settings_save_pending = true;
         }
     }
     /// Commits the active inline edit (Enter pressed) and performs any follow-up action.
@@ -2139,4 +2319,33 @@ impl RustyShareCore {
         self.cancel_edit();
     }
 
+}
+
+/// Debug-only synthetic desktop used for overlay QA on headless/disconnected sessions.
+#[cfg(debug_assertions)]
+fn synth_qa_desktop(w: u32, h: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let r = (30 + (x * 60 / w.max(1))) as u8;
+            let g = (40 + (y * 50 / h.max(1))) as u8;
+            let b = (70 + ((x + y) * 50 / (w + h).max(1))) as u8;
+            let grid = if x % 160 == 0 || y % 120 == 0 { 28 } else { 0 };
+            img.put_pixel(x, y, image::Rgba([r.saturating_add(grid), g.saturating_add(grid), b.saturating_add(grid), 255]));
+        }
+    }
+    let boxes: [(u32, u32, u32, u32, [u8; 3]); 4] = [
+        (120, 120, 520, 300, [200, 80, 70]),
+        (760, 180, 420, 240, [70, 160, 200]),
+        (300, 560, 640, 320, [230, 190, 70]),
+        (1100, 500, 500, 380, [120, 200, 120]),
+    ];
+    for (bx, by, bw, bh, color) in boxes {
+        for y in by..(by + bh).min(h) {
+            for x in bx..(bx + bw).min(w) {
+                img.put_pixel(x, y, image::Rgba([color[0], color[1], color[2], 255]));
+            }
+        }
+    }
+    img
 }

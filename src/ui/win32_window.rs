@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 
@@ -63,13 +64,13 @@ extern "system" {
     fn ILFree(pidl: *const std::ffi::c_void);
 }
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_NOTOPMOST,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT, HTCAPTION, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPLACEMENT, WM_CLOSE, WS_EX_APPWINDOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPLACEMENT, WM_CLOSE, WM_NCLBUTTONDOWN, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -77,6 +78,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Returns the display scale (1.0 = 96 DPI) of the monitor nearest to a physical screen point.
+pub fn monitor_scale_at(screen_x: i32, screen_y: i32) -> f32 {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: screen_x, y: screen_y }, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
+            dpi_x = GetDpiForSystem();
+        }
+        dpi_x.max(96) as f32 / 96.0
     }
 }
 
@@ -458,6 +471,18 @@ mod dashboard_placement_tests {
     use super::*;
 
     #[test]
+    fn dragging_a_maximized_dashboard_restores_it_under_the_pointer() {
+        let maximized = CaptureRect::new(-1920, 0, 1920, 1040);
+        let saved = CaptureRect::new(300, 200, 1200, 780);
+        for pointer_x in [-1920, -1500, -960, -1] {
+            let restored = bounds_under_pointer(maximized, saved, pointer_x);
+            assert_eq!((restored.y, restored.width, restored.height), (0, 1200, 780));
+            assert!(restored.contains_point(pointer_x, 10), "pointer {pointer_x}");
+            assert!(restored.x >= -1920 && restored.x + 1200 <= 0);
+        }
+    }
+
+    #[test]
     fn keeps_exact_dashboard_bounds_on_a_secondary_monitor() {
         let saved = RECT { left: -1480, top: 100, right: -470, bottom: 720 };
         let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
@@ -628,6 +653,94 @@ pub fn bring_to_foreground(raw_hwnd: isize) {
         apply_borderless_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Places `saved` inside the maximized window rectangle so its header stays under the pointer.
+fn bounds_under_pointer(maximized: CaptureRect, saved: CaptureRect, pointer_x: i32) -> CaptureRect {
+    let pointer_fraction =
+        f64::from(pointer_x - maximized.x) / f64::from(maximized.width.max(1));
+    let pointer_offset = (pointer_fraction * f64::from(saved.width)).round() as i32;
+    let rightmost_x =
+        (maximized.x + maximized.width as i32 - saved.width as i32).max(maximized.x);
+    CaptureRect::new(
+        (pointer_x - pointer_offset).clamp(maximized.x, rightmost_x),
+        maximized.y,
+        saved.width,
+        saved.height,
+    )
+}
+
+/// Returns `saved` moved under the pointer for a maximized window that is being dragged.
+pub(crate) fn restored_bounds_under_cursor(raw_hwnd: isize, saved: CaptureRect) -> CaptureRect {
+    let mut pointer = POINT::default();
+    let mut window_rect = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut pointer).is_err()
+            || GetWindowRect(to_hwnd(raw_hwnd), &mut window_rect).is_err()
+        {
+            return saved;
+        }
+    }
+    let maximized = CaptureRect::new(
+        window_rect.left,
+        window_rect.top,
+        (window_rect.right - window_rect.left).max(1) as u32,
+        (window_rect.bottom - window_rect.top).max(1) as u32,
+    );
+    bounds_under_pointer(maximized, saved, pointer.x)
+}
+
+/// Continues a header drag as a native move loop by posting a caption press.
+///
+/// Does nothing once the primary button is up: the move loop would otherwise keep the window
+/// attached to the pointer until the next click.
+pub fn start_window_drag(raw_hwnd: isize) {
+    if raw_hwnd == 0 || !is_primary_button_down() {
+        return;
+    }
+    let mut pt = POINT::default();
+    let (x, y) = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        (pt.x, pt.y)
+    } else {
+        (0, 0)
+    };
+    let lparam = LPARAM((((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF)) as isize);
+    unsafe {
+        let hwnd = to_hwnd(raw_hwnd);
+        let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), lparam);
+    }
+}
+
+/// Releases the mouse capture a client-area press took, so a native move loop can take it over.
+///
+/// Must run on the thread that owns the window.
+pub(crate) fn release_mouse_capture() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ReleaseCapture() -> i32;
+    }
+    unsafe {
+        ReleaseCapture();
+    }
+}
+
+/// Reports whether the primary mouse button is physically held, honouring swapped buttons.
+fn is_primary_button_down() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(virtual_key: i32) -> i16;
+    }
+    const LEFT_BUTTON: i32 = 1;
+    const RIGHT_BUTTON: i32 = 2;
+    unsafe {
+        let primary_button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            RIGHT_BUTTON
+        } else {
+            LEFT_BUTTON
+        };
+        GetAsyncKeyState(primary_button) < 0
     }
 }
 
@@ -895,11 +1008,8 @@ pub fn focus_existing_rustyshare_window() {
                     .filter(|h| !h.0.is_null())
             });
         if let Some(hwnd) = hwnd {
-            if signaled {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    wake_hidden_window_offscreen(hwnd.0 as isize);
-                }
-            } else {
+            // A signalled instance shows and places its own window.
+            if !signaled {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);

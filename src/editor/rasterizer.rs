@@ -369,7 +369,115 @@ fn make_stroke(width: f32) -> Stroke {
     }
 }
 
+/// Returns the pixel region `(left, top, width, height)` that drawing `annotation` can touch.
+///
+/// The region is generous (strokes, arrow heads, shadows, overflowing text) and clamped to the
+/// image. Returns `None` when the annotation lies completely outside it.
+fn painted_region(
+    annotation: &Annotation,
+    image_width: u32,
+    image_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (mut left, mut top, mut right, mut bottom) = annotation.bounding_box();
+    let mut include_text = |text: &str, text_x: f32, text_y: f32, font_size: f32| {
+        let longest_line = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        let line_count = text.lines().count().max(1);
+        left = left.min(text_x - font_size);
+        top = top.min(text_y - font_size);
+        right = right.max(text_x + (longest_line as f32 + 1.0) * font_size * 1.3);
+        bottom = bottom.max(text_y + (line_count as f32 + 1.0) * font_size * 1.6);
+    };
+    let stroke_width = match annotation {
+        // The spotlight dims everything around its rectangle.
+        Annotation::Spotlight { .. } => return Some((0, 0, image_width, image_height)),
+        Annotation::Rectangle { stroke_width, .. }
+        | Annotation::Ellipse { stroke_width, .. }
+        | Annotation::Line { stroke_width, .. }
+        | Annotation::Arrow { stroke_width, .. }
+        | Annotation::CurvedArrow { stroke_width, .. }
+        | Annotation::Freehand { stroke_width, .. }
+        | Annotation::Highlighter { stroke_width, .. } => *stroke_width,
+        Annotation::Text { x, y, text, font_size, .. }
+        | Annotation::StyledText { x, y, text, font_size, .. } => {
+            include_text(text, *x, *y, *font_size);
+            0.0
+        }
+        Annotation::SpeechBalloon {
+            x, y, width, height, tail_x, tail_y, text, stroke_width, font_size, ..
+        } => {
+            include_text(text, x.min(x + width), y.min(y + height), *font_size);
+            left = left.min(*tail_x);
+            top = top.min(*tail_y);
+            right = right.max(*tail_x).max(left + 40.0);
+            bottom = bottom.max(*tail_y).max(top + 28.0);
+            *stroke_width
+        }
+        Annotation::StepLabel { x, y, label, radius, .. } => {
+            let half_text_width = label.chars().count() as f32 * radius * 1.5;
+            left = left.min(x - half_text_width);
+            right = right.max(x + half_text_width);
+            top = top.min(y - radius * 2.0);
+            bottom = bottom.max(y + radius * 2.0);
+            0.0
+        }
+        Annotation::StepBadge { x, number, radius, .. } => {
+            let half_text_width = number.to_string().len() as f32 * radius * 1.5;
+            left = left.min(x - half_text_width);
+            right = right.max(x + half_text_width);
+            0.0
+        }
+        Annotation::Sticker { size, .. } => *size * 0.25,
+        Annotation::Blur { .. }
+        | Annotation::Pixelate { .. }
+        | Annotation::Magnifier { .. }
+        | Annotation::SmartEraser { .. }
+        | Annotation::ImageOverlay { .. } => 0.0,
+    };
+    let margin = 16.0 + stroke_width * 3.0;
+    let (region_left, region_top, region_right, region_bottom) = clamp_region(
+        image_width,
+        image_height,
+        left - margin,
+        top - margin,
+        right - left + margin * 2.0,
+        bottom - top + margin * 2.0,
+    )?;
+    Some((region_left, region_top, region_right - region_left, region_bottom - region_top))
+}
+
+/// Draws one annotation over the part of `base` it touches.
+///
+/// Returns the patch with its top-left corner in image pixels, or `None` when the annotation is
+/// completely outside the image.
+pub fn render_annotation_patch(
+    base: &RgbaImage,
+    annotation: &Annotation,
+) -> Option<(u32, u32, RgbaImage)> {
+    let (left, top, width, height) = painted_region(annotation, base.width(), base.height())?;
+    let background = imageops::crop_imm(base, left, top, width, height).to_image();
+    let mut local_annotation = annotation.clone();
+    local_annotation.translate(-(left as f32), -(top as f32));
+    Some((left, top, rasterize_annotations(&background, &[local_annotation])))
+}
+
+/// Draws a vector or text annotation, converting only the pixels it can touch.
 fn rasterize_vector_or_text(img: &mut RgbaImage, annotation: &Annotation) {
+    let Some((left, top, width, height)) = painted_region(annotation, img.width(), img.height())
+    else {
+        return;
+    };
+    if (width, height) == img.dimensions() {
+        rasterize_vector_or_text_region(img, annotation);
+        return;
+    }
+    let mut region = imageops::crop_imm(img, left, top, width, height).to_image();
+    let mut local_annotation = annotation.clone();
+    local_annotation.translate(-(left as f32), -(top as f32));
+    rasterize_vector_or_text_region(&mut region, &local_annotation);
+    imageops::replace(img, &region, i64::from(left), i64::from(top));
+}
+
+fn rasterize_vector_or_text_region(img: &mut RgbaImage, annotation: &Annotation) {
     let width = img.width();
     let height = img.height();
     let Some(mut pixmap) = Pixmap::new(width, height) else {
@@ -1007,5 +1115,99 @@ fn draw_fallback_blocks(
         for px in x0..(x0 + w).min(img.width() as i32) {
             img.put_pixel(px as u32, py as u32, Rgba(color));
         }
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    use crate::editor::StickerKind;
+
+    fn textured_base() -> RgbaImage {
+        RgbaImage::from_fn(420, 320, |x, y| {
+            Rgba([(x % 251) as u8, (y % 241) as u8, ((x * 3 + y * 5) % 256) as u8, 255])
+        })
+    }
+
+    fn sample_annotations() -> Vec<Annotation> {
+        let color = [235, 64, 52, 200];
+        let points = vec![[90.5, 90.0], [150.0, 130.5], [200.0, 95.0]];
+        vec![
+            Annotation::Rectangle { x: 90.5, y: 80.25, width: 90.0, height: 60.0, stroke_color: color, fill_color: Some([20, 200, 90, 70]), stroke_width: 20.0 },
+            Annotation::Ellipse { x: 180.0, y: 140.0, width: -90.0, height: -60.0, stroke_color: color, fill_color: None, stroke_width: 5.0 },
+            Annotation::Line { x1: 80.0, y1: 80.0, x2: 200.0, y2: 80.0, color, stroke_width: 20.0 },
+            Annotation::Arrow { x1: 80.0, y1: 100.0, x2: 240.0, y2: 100.0, color, stroke_width: 20.0 },
+            Annotation::CurvedArrow { x1: 80.0, y1: 100.0, cx: 150.0, cy: 60.0, x2: 220.0, y2: 140.0, color, stroke_width: 12.0 },
+            Annotation::Freehand { points: points.clone(), color, stroke_width: 8.0 },
+            Annotation::Highlighter { points, color, stroke_width: 18.0 },
+            Annotation::Text { x: 90.0, y: 90.0, text: "WWWW\nWide".into(), color, font_size: 28.0, background_color: Some([0, 0, 0, 160]) },
+            Annotation::StyledText { x: 90.0, y: 90.0, text: "WWMM gj".into(), color, font_size: 24.0, background_color: None, font_family: FontFamilyChoice::Inter, bold: true, italic: true, drop_shadow: true, custom_font_name: None },
+            Annotation::SpeechBalloon { x: 110.0, y: 80.0, width: 20.0, height: 10.0, tail_x: 60.0, tail_y: 200.0, text: "Overflowing".into(), stroke_color: color, fill_color: [255, 255, 255, 240], text_color: [0, 0, 0, 255], stroke_width: 2.0, font_size: 20.0 },
+            Annotation::StepBadge { x: 160.0, y: 120.0, number: 128, radius: 16.0, fill_color: color, text_color: [255; 4] },
+            Annotation::StepLabel { x: 160.0, y: 120.0, label: "WWW".into(), radius: 16.0, fill_color: color, text_color: [255; 4] },
+            Annotation::Blur { x: 90.0, y: 80.0, width: 60.0, height: 50.0, radius: 6 },
+            Annotation::Pixelate { x: 90.0, y: 80.0, width: 60.0, height: 50.0, block_size: 9 },
+            Annotation::Spotlight { x: 90.0, y: 80.0, width: 60.0, height: 50.0, dim_alpha: 140 },
+            Annotation::Magnifier { x: 160.0, y: 120.0, radius: 50.0, zoom: 2.0 },
+            Annotation::SmartEraser { x: 90.0, y: 80.0, width: 60.0, height: 50.0, fill_color: [9, 8, 7, 255] },
+            Annotation::ImageOverlay { x: 90.0, y: 80.0, width: 60.0, height: 50.0, image_width: 2, image_height: 1, rgba_pixels: vec![255, 0, 0, 255, 0, 0, 255, 128] },
+        ]
+        .into_iter()
+        .chain(StickerKind::all().iter().map(|kind| Annotation::Sticker {
+            x: 160.0, y: 120.0, size: 48.0, kind: *kind, color,
+        }))
+        .collect()
+    }
+
+    fn assert_images_match(actual: &RgbaImage, expected: &RgbaImage, description: &str) {
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        for (x, y, expected_pixel) in expected.enumerate_pixels() {
+            let actual_pixel = actual.get_pixel(x, y);
+            let largest_difference = (0..4)
+                .map(|channel| actual_pixel[channel].abs_diff(expected_pixel[channel]))
+                .max();
+
+            // Curves are flattened relative to their origin, so an anti-aliased edge pixel may
+            // round differently. A clipped stroke or glyph differs by far more than this.
+            assert!(
+                largest_difference <= Some(16),
+                "{description} at {x},{y}: {actual_pixel:?} instead of {expected_pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drawing_only_the_touched_region_matches_drawing_on_the_whole_image() {
+        let base = textured_base();
+        for annotation in sample_annotations() {
+            let mut whole_image = base.clone();
+            rasterize_vector_or_text_region(&mut whole_image, &annotation);
+            let mut touched_region = base.clone();
+            rasterize_vector_or_text(&mut touched_region, &annotation);
+            assert_images_match(&touched_region, &whole_image, &format!("{annotation:?}"));
+        }
+    }
+
+    #[test]
+    fn a_live_patch_matches_the_flattened_annotation_even_across_the_image_edge() {
+        let base = textured_base();
+        for annotation in sample_annotations() {
+            for (offset_x, offset_y) in [(0.0, 0.0), (-110.0, -100.0), (200.0, 170.0)] {
+                let mut moved_annotation = annotation.clone();
+                moved_annotation.translate(offset_x, offset_y);
+                let flattened = rasterize_annotations(&base, std::slice::from_ref(&moved_annotation));
+                let mut patched = base.clone();
+                if let Some((left, top, patch)) = render_annotation_patch(&base, &moved_annotation) {
+                    imageops::replace(&mut patched, &patch, i64::from(left), i64::from(top));
+                }
+                assert_images_match(&patched, &flattened, &format!("{moved_annotation:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_annotation_outside_the_image_has_no_patch() {
+        let annotation = Annotation::Blur { x: 900.0, y: 900.0, width: 20.0, height: 20.0, radius: 4 };
+        assert!(render_annotation_patch(&textured_base(), &annotation).is_none());
     }
 }
